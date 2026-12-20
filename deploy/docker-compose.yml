@@ -1,0 +1,64 @@
+# Olobase geliştirme ortamı: PostgreSQL + QLever.
+# olobase servisinin kendisi aşama 7'de eklenecek; şimdilik `cargo run` ile çalışır.
+#
+#   docker compose -f deploy/docker-compose.yml up -d
+#
+# QLever update token'ı yalnızca senkronizasyon işçisinde bulunur (kural 1).
+# Geliştirme dışında OLOBASE_QLEVER_TOKEN'ı mutlaka değiştir.
+name: olobase
+
+services:
+  postgres:
+    image: postgres:17
+    environment:
+      POSTGRES_USER: olobase
+      POSTGRES_PASSWORD: olobase
+      POSTGRES_DB: olobase
+    ports:
+      - "127.0.0.1:55432:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U olobase"]
+      interval: 2s
+      timeout: 3s
+      retries: 20
+
+  # Türetilmiş SPARQL indeksi. İlk açılışta boş bir indeks kurar; içeriği
+  # işçi PostgreSQL'den doldurur (`olobase sync-reset 0` ile baştan).
+  qlever:
+    image: adfreiburg/qlever:latest
+    # Resmî giriş betiği UID/GID ayarı yapıyor; doğrudan ikili dosyaları
+    # çağırıyoruz. Adlandırılmış volume root'a ait olduğu için root.
+    user: root
+    environment:
+      QLEVER_ACCESS_TOKEN: ${OLOBASE_QLEVER_TOKEN:-dev-qlever-token-change-me}
+    entrypoint: ["bash", "-c"]
+    command:
+      - |
+        set -e
+        cd /data
+        if [ ! -f olobase.meta-data.json ]; then
+          : > empty.nt
+          /qlever/qlever-index -i olobase -f empty.nt -F nt
+        fi
+        exec /qlever/qlever-server -i olobase -p 7019 \
+          -a "$$QLEVER_ACCESS_TOKEN" \
+          --persist-updates \
+          --rebuild-index-strategy automatic:10000:1000000:0.1 \
+          --service-allowed-iri-prefixes - \
+          -m 2G
+    ports:
+      # Yalnızca yerel: QLever UI / hata ayıklama. Herkese açık uç olobase'in /sparql'i.
+      - "127.0.0.1:7019:7019"
+    volumes:
+      - qlever:/data
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fs 'http://localhost:7019/?cmd=stats' > /dev/null"]
+      interval: 3s
+      timeout: 3s
+      retries: 30
+
+volumes:
+  pgdata:
+  qlever:

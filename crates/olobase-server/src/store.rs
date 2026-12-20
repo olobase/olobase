@@ -1,0 +1,691 @@
+//! PostgreSQL store (docs/ARCHITECTURE.md §7, §8 "Yazma").
+//!
+//! A write is one transaction: fetch what validation needs ("collect, fetch,
+//! validate"), then update `entity`, add a `revision`, rebuild `term`,
+//! `entity_link` and `external_id`, and append to `change_log` (outbox).
+
+use std::collections::{BTreeMap, HashMap};
+
+use chrono::{DateTime, Utc};
+use olobase_core::lang::normalize;
+use olobase_core::{
+    Datatype, Entity, EntityDoc, EntityId, EntityKind, PropertyId, Rank, Resolved, StatementId,
+    ValidationConfig, ValidationError, Value, referenced_ids, validate,
+};
+use serde::Serialize;
+use sqlx::{PgPool, Postgres, Transaction};
+use uuid::Uuid;
+
+use crate::auth::Actor;
+use crate::catalog::{CHANNEL, Catalog};
+use crate::error::ApiError;
+
+/// Maximum length of a change comment.
+pub const MAX_COMMENT_LEN: usize = 500;
+
+pub struct WriteInput<'a> {
+    pub doc: EntityDoc,
+    pub comment: Option<String>,
+    pub actor: &'a Actor,
+}
+
+// ---------------------------------------------------------------------------
+// Reads
+// ---------------------------------------------------------------------------
+
+/// Advisory lock key that orders `change_log` inserts ("olobase" in ASCII).
+const OUTBOX_LOCK: i64 = 0x006f_6c6f_6261_7365;
+
+pub async fn get_entity(pool: &PgPool, id: EntityId) -> Result<Option<Entity>, ApiError> {
+    let row: Option<(i64, serde_json::Value)> =
+        sqlx::query_as("SELECT rev, doc FROM entity WHERE id = $1")
+            .bind(id.to_string())
+            .fetch_optional(pool)
+            .await?;
+    row.map(|(rev, doc)| to_entity(id, rev, doc)).transpose()
+}
+
+fn to_entity(id: EntityId, rev: i64, doc: serde_json::Value) -> Result<Entity, ApiError> {
+    Ok(Entity {
+        id,
+        rev: rev as u64,
+        doc: serde_json::from_value(doc)?,
+    })
+}
+
+#[derive(Debug, Serialize)]
+pub struct RevisionInfo {
+    pub rev: u64,
+    pub author: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub author_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub comment: Option<String>,
+    pub created_at: DateTime<Utc>,
+}
+
+/// `revision` row: `(rev | doc, author, author_name, comment, created_at)`.
+type RevRow<T> = (T, String, Option<String>, Option<String>, DateTime<Utc>);
+
+pub async fn history(pool: &PgPool, id: EntityId) -> Result<Vec<RevisionInfo>, ApiError> {
+    let rows: Vec<RevRow<i64>> = sqlx::query_as(
+        "SELECT rev, author, author_name, comment, created_at FROM revision
+         WHERE entity_id = $1 ORDER BY rev DESC",
+    )
+    .bind(id.to_string())
+    .fetch_all(pool)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(
+            |(rev, author, author_name, comment, created_at)| RevisionInfo {
+                rev: rev as u64,
+                author,
+                author_name,
+                comment,
+                created_at,
+            },
+        )
+        .collect())
+}
+
+pub async fn revision(
+    pool: &PgPool,
+    id: EntityId,
+    rev: u64,
+) -> Result<Option<(Entity, RevisionInfo)>, ApiError> {
+    let row: Option<RevRow<serde_json::Value>> = sqlx::query_as(
+        "SELECT doc, author, author_name, comment, created_at FROM revision
+             WHERE entity_id = $1 AND rev = $2",
+    )
+    .bind(id.to_string())
+    .bind(rev as i64)
+    .fetch_optional(pool)
+    .await?;
+    row.map(|(doc, author, author_name, comment, created_at)| {
+        Ok((
+            to_entity(id, rev as i64, doc)?,
+            RevisionInfo {
+                rev,
+                author,
+                author_name,
+                comment,
+                created_at,
+            },
+        ))
+    })
+    .transpose()
+}
+
+/// Entities that link to `id` (`entity_link`).
+pub async fn incoming_links(pool: &PgPool, id: EntityId) -> Result<Vec<String>, ApiError> {
+    let rows: Vec<(String,)> =
+        sqlx::query_as("SELECT from_id FROM entity_link WHERE to_id = $1 ORDER BY from_id")
+            .bind(id.to_string())
+            .fetch_all(pool)
+            .await?;
+    Ok(rows.into_iter().map(|(id,)| id).collect())
+}
+
+/// Entities with the given external id value.
+pub async fn find_by_external_id(
+    pool: &PgPool,
+    property: PropertyId,
+    value: &str,
+) -> Result<Vec<String>, ApiError> {
+    let rows: Vec<(String,)> = sqlx::query_as(
+        "SELECT entity_id FROM external_id WHERE property = $1 AND value = $2 ORDER BY entity_id",
+    )
+    .bind(property.to_string())
+    .bind(value)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows.into_iter().map(|(id,)| id).collect())
+}
+
+/// Labels of the given entities, per language (one query).
+pub async fn labels(
+    pool: &PgPool,
+    ids: &[String],
+) -> Result<HashMap<String, BTreeMap<olobase_core::LangTag, String>>, ApiError> {
+    let rows: Vec<(String, String, String)> = sqlx::query_as(
+        "SELECT entity_id, lang, value FROM term WHERE kind = 'label' AND entity_id = ANY($1)",
+    )
+    .bind(ids)
+    .fetch_all(pool)
+    .await?;
+    let mut out: HashMap<String, BTreeMap<_, _>> = HashMap::new();
+    for (id, lang, value) in rows {
+        if let Ok(lang) = lang.parse() {
+            out.entry(id).or_default().insert(lang, value);
+        }
+    }
+    Ok(out)
+}
+
+// ---------------------------------------------------------------------------
+// Validation without writing (POST /validate)
+// ---------------------------------------------------------------------------
+
+pub async fn check(
+    pool: &PgPool,
+    catalog: &Catalog,
+    vconfig: &ValidationConfig,
+    doc: &EntityDoc,
+    existing: Option<EntityId>,
+) -> Result<(), ApiError> {
+    let mut tx = pool.begin().await?;
+    let stored = match existing {
+        Some(id) => Some(
+            lock_entity(&mut tx, id)
+                .await?
+                .ok_or_else(|| ApiError::NotFound(id.to_string()))?,
+        ),
+        None => None,
+    };
+    let stored_statements = stored
+        .as_ref()
+        .map(|s| statement_index(&s.doc))
+        .unwrap_or_default();
+    let mut errors = validation_errors(&mut tx, catalog, vconfig, doc, stored_statements).await?;
+    errors.extend(term_uniqueness(&mut tx, doc, existing).await?);
+    tx.rollback().await?;
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(ApiError::Validation(errors))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Writes
+// ---------------------------------------------------------------------------
+
+pub async fn create_entity(
+    pool: &PgPool,
+    catalog: &Catalog,
+    vconfig: &ValidationConfig,
+    input: WriteInput<'_>,
+) -> Result<Entity, ApiError> {
+    check_comment(&input.comment)?;
+    let mut tx = pool.begin().await?;
+
+    let mut errors =
+        validation_errors(&mut tx, catalog, vconfig, &input.doc, HashMap::new()).await?;
+    errors.extend(term_uniqueness(&mut tx, &input.doc, None).await?);
+    if !errors.is_empty() {
+        return Err(ApiError::Validation(errors));
+    }
+
+    let (seq, prefix) = match input.doc.kind {
+        EntityKind::Item => ("item_id_seq", "E"),
+        EntityKind::Property => ("property_id_seq", "P"),
+    };
+    let (n,): (i64,) = sqlx::query_as(&format!("SELECT nextval('{seq}')"))
+        .fetch_one(&mut *tx)
+        .await?;
+    let id: EntityId = format!("{prefix}{n}")
+        .parse()
+        .expect("sequence values are positive");
+
+    let mut doc = input.doc;
+    assign_statement_ids(&mut doc);
+    let doc_json = serde_json::to_value(&doc)?;
+
+    sqlx::query("INSERT INTO entity (id, kind, datatype, rev, doc) VALUES ($1, $2, $3, 1, $4)")
+        .bind(id.to_string())
+        .bind(kind_str(doc.kind))
+        .bind(doc.datatype.map(datatype_str))
+        .bind(&doc_json)
+        .execute(&mut *tx)
+        .await?;
+    write_derived(
+        &mut tx,
+        id,
+        1,
+        &doc,
+        &doc_json,
+        input.actor,
+        input.comment.as_deref(),
+        false,
+    )
+    .await?;
+    tx.commit().await.map_err(map_constraint)?;
+    Ok(Entity { id, rev: 1, doc })
+}
+
+pub async fn update_entity(
+    pool: &PgPool,
+    catalog: &Catalog,
+    vconfig: &ValidationConfig,
+    id: EntityId,
+    base_rev: Option<u64>,
+    input: WriteInput<'_>,
+) -> Result<Entity, ApiError> {
+    check_comment(&input.comment)?;
+    let base_rev = base_rev.ok_or_else(|| {
+        ApiError::violation(
+            "base_rev",
+            "missing_field",
+            "`base_rev` is required for updates",
+        )
+    })?;
+    let mut tx = pool.begin().await?;
+    let stored = lock_entity(&mut tx, id)
+        .await?
+        .ok_or_else(|| ApiError::NotFound(id.to_string()))?;
+
+    if stored.rev != base_rev {
+        return Err(ApiError::EditConflict {
+            base_rev,
+            current_rev: stored.rev,
+        });
+    }
+    let mut immutable = Vec::new();
+    if input.doc.kind != stored.doc.kind {
+        immutable.push(immutable_error(
+            "kind",
+            "the kind of an entity cannot change",
+        ));
+    }
+    if input.doc.datatype != stored.doc.datatype {
+        immutable.push(immutable_error(
+            "datatype",
+            "the datatype of a property cannot change",
+        ));
+    }
+    if !immutable.is_empty() {
+        return Err(ApiError::Validation(immutable));
+    }
+
+    let mut errors = validation_errors(
+        &mut tx,
+        catalog,
+        vconfig,
+        &input.doc,
+        statement_index(&stored.doc),
+    )
+    .await?;
+    errors.extend(term_uniqueness(&mut tx, &input.doc, Some(id)).await?);
+    if !errors.is_empty() {
+        return Err(ApiError::Validation(errors));
+    }
+
+    let mut doc = input.doc;
+    assign_statement_ids(&mut doc);
+    if doc == stored.doc {
+        // Null edit: nothing changed, no new revision.
+        tx.rollback().await?;
+        return Ok(stored);
+    }
+    let rev = stored.rev + 1;
+    let doc_json = serde_json::to_value(&doc)?;
+    sqlx::query("UPDATE entity SET rev = $2, doc = $3, updated_at = now() WHERE id = $1")
+        .bind(id.to_string())
+        .bind(rev as i64)
+        .bind(&doc_json)
+        .execute(&mut *tx)
+        .await?;
+    write_derived(
+        &mut tx,
+        id,
+        rev,
+        &doc,
+        &doc_json,
+        input.actor,
+        input.comment.as_deref(),
+        true,
+    )
+    .await?;
+    tx.commit().await.map_err(map_constraint)?;
+    Ok(Entity { id, rev, doc })
+}
+
+async fn lock_entity(
+    tx: &mut Transaction<'_, Postgres>,
+    id: EntityId,
+) -> Result<Option<Entity>, ApiError> {
+    let row: Option<(i64, serde_json::Value)> =
+        sqlx::query_as("SELECT rev, doc FROM entity WHERE id = $1 FOR UPDATE")
+            .bind(id.to_string())
+            .fetch_optional(&mut **tx)
+            .await?;
+    row.map(|(rev, doc)| to_entity(id, rev, doc)).transpose()
+}
+
+/// "Collect, fetch, validate": one query for every referenced id, property
+/// datatypes from the cache (falling back to the query result, in case this
+/// copy has not seen a just-created property yet).
+async fn validation_errors(
+    tx: &mut Transaction<'_, Postgres>,
+    catalog: &Catalog,
+    vconfig: &ValidationConfig,
+    doc: &EntityDoc,
+    stored_statements: HashMap<StatementId, PropertyId>,
+) -> Result<Vec<ValidationError>, ApiError> {
+    let refs = referenced_ids(doc);
+    let ids: Vec<String> = refs.all().iter().map(ToString::to_string).collect();
+    let rows: Vec<(String, Option<String>)> =
+        sqlx::query_as("SELECT id, datatype FROM entity WHERE id = ANY($1)")
+            .bind(&ids)
+            .fetch_all(&mut **tx)
+            .await?;
+
+    let mut resolved = Resolved {
+        stored_statements,
+        ..Default::default()
+    };
+    let cache = catalog.snapshot();
+    for (id, datatype) in rows {
+        let Ok(id) = id.parse::<EntityId>() else {
+            continue;
+        };
+        if let EntityId::Property(p) = id {
+            let dt = cache.get(&p).map(|i| i.datatype).or_else(|| {
+                datatype.and_then(|d| serde_json::from_value(serde_json::Value::String(d)).ok())
+            });
+            if let Some(dt) = dt {
+                resolved.properties.insert(p, dt);
+            }
+        }
+        resolved.entities.insert(id);
+    }
+    Ok(validate(doc, vconfig, &resolved).err().unwrap_or_default())
+}
+
+/// Term rules that need the database: property labels are unique per
+/// language; an item's label + description pair is unique per language.
+async fn term_uniqueness(
+    tx: &mut Transaction<'_, Postgres>,
+    doc: &EntityDoc,
+    self_id: Option<EntityId>,
+) -> Result<Vec<ValidationError>, ApiError> {
+    let self_id = self_id.map(|i| i.to_string()).unwrap_or_default();
+    let mut errors = Vec::new();
+    match doc.kind {
+        EntityKind::Property => {
+            let (langs, norms): (Vec<String>, Vec<String>) = doc
+                .labels
+                .iter()
+                .map(|(l, v)| (l.to_string(), normalize(v, l)))
+                .unzip();
+            let rows: Vec<(String, String)> = sqlx::query_as(
+                "SELECT t.lang, t.entity_id FROM term t
+                 JOIN UNNEST($1::text[], $2::text[]) AS x(lang, norm) ON t.lang = x.lang AND t.norm = x.norm
+                 WHERE t.kind = 'label' AND t.entity_kind = 'property' AND t.entity_id <> $3",
+            )
+            .bind(&langs)
+            .bind(&norms)
+            .bind(&self_id)
+            .fetch_all(&mut **tx)
+            .await?;
+            for (lang, other) in rows {
+                errors.push(uniqueness_error(
+                    format!("labels.{lang}"),
+                    "property_label_not_unique",
+                    format!("property {other} already has this label"),
+                    other,
+                ));
+            }
+        }
+        EntityKind::Item => {
+            let mut langs = Vec::new();
+            let mut labels = Vec::new();
+            let mut descriptions = Vec::new();
+            for (lang, label) in &doc.labels {
+                if let Some(desc) = doc.descriptions.get(lang) {
+                    langs.push(lang.to_string());
+                    labels.push(normalize(label, lang));
+                    descriptions.push(normalize(desc, lang));
+                }
+            }
+            let rows: Vec<(String, String)> = sqlx::query_as(
+                "SELECT l.lang, l.entity_id FROM term l
+                 JOIN term d ON d.entity_id = l.entity_id AND d.lang = l.lang AND d.kind = 'description'
+                 JOIN UNNEST($1::text[], $2::text[], $3::text[]) AS x(lang, label, description)
+                   ON l.lang = x.lang AND l.norm = x.label AND d.norm = x.description
+                 WHERE l.kind = 'label' AND l.entity_kind = 'item' AND l.entity_id <> $4",
+            )
+            .bind(&langs)
+            .bind(&labels)
+            .bind(&descriptions)
+            .bind(&self_id)
+            .fetch_all(&mut **tx)
+            .await?;
+            for (lang, other) in rows {
+                errors.push(uniqueness_error(
+                    format!("labels.{lang}"),
+                    "label_description_not_unique",
+                    format!("item {other} already has this label and description"),
+                    other,
+                ));
+            }
+        }
+    }
+    Ok(errors)
+}
+
+/// Rebuilds the derived rows of an entity and appends to the outbox.
+#[allow(clippy::too_many_arguments)]
+async fn write_derived(
+    tx: &mut Transaction<'_, Postgres>,
+    id: EntityId,
+    rev: u64,
+    doc: &EntityDoc,
+    doc_json: &serde_json::Value,
+    actor: &Actor,
+    comment: Option<&str>,
+    replace: bool,
+) -> Result<(), ApiError> {
+    let id_str = id.to_string();
+    sqlx::query(
+        "INSERT INTO revision (entity_id, rev, doc, author, author_name, comment) VALUES ($1, $2, $3, $4, $5, $6)",
+    )
+    .bind(&id_str)
+    .bind(rev as i64)
+    .bind(doc_json)
+    .bind(&actor.id)
+    .bind(&actor.name)
+    .bind(comment)
+    .execute(&mut **tx)
+    .await?;
+
+    if replace {
+        for table in ["term", "external_id"] {
+            sqlx::query(&format!("DELETE FROM {table} WHERE entity_id = $1"))
+                .bind(&id_str)
+                .execute(&mut **tx)
+                .await?;
+        }
+        sqlx::query("DELETE FROM entity_link WHERE from_id = $1")
+            .bind(&id_str)
+            .execute(&mut **tx)
+            .await?;
+    }
+
+    // term
+    let (mut langs, mut kinds, mut values, mut norms) =
+        (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    let mut push = |lang: &olobase_core::LangTag, kind: &str, value: &str| {
+        langs.push(lang.to_string());
+        kinds.push(kind.to_owned());
+        values.push(value.to_owned());
+        norms.push(normalize(value, lang));
+    };
+    for (l, v) in &doc.labels {
+        push(l, "label", v);
+    }
+    for (l, v) in &doc.descriptions {
+        push(l, "description", v);
+    }
+    for (l, vs) in &doc.aliases {
+        vs.iter().for_each(|v| push(l, "alias", v));
+    }
+    sqlx::query(
+        "INSERT INTO term (entity_id, entity_kind, lang, kind, value, norm)
+         SELECT $1, $2, * FROM UNNEST($3::text[], $4::text[], $5::text[], $6::text[])",
+    )
+    .bind(&id_str)
+    .bind(kind_str(doc.kind))
+    .bind(&langs)
+    .bind(&kinds)
+    .bind(&values)
+    .bind(&norms)
+    .execute(&mut **tx)
+    .await?;
+
+    // entity_link: every referenced entity, property keys included.
+    let links: Vec<String> = referenced_ids(doc)
+        .all()
+        .iter()
+        .map(ToString::to_string)
+        .collect();
+    sqlx::query("INSERT INTO entity_link (from_id, to_id) SELECT $1, UNNEST($2::text[])")
+        .bind(&id_str)
+        .bind(&links)
+        .execute(&mut **tx)
+        .await
+        .map_err(map_constraint)?;
+
+    // external_id: main values of non-deprecated statements.
+    let (mut props, mut ext_values) = (Vec::new(), Vec::new());
+    for (property, statements) in &doc.statements {
+        for s in statements.iter().filter(|s| s.rank != Rank::Deprecated) {
+            if let Some(Value::ExternalId { value }) = s.value.value() {
+                props.push(property.to_string());
+                ext_values.push(value.clone());
+            }
+        }
+    }
+    sqlx::query(
+        "INSERT INTO external_id (entity_id, property, value)
+         SELECT DISTINCT $1, * FROM UNNEST($2::text[], $3::text[])",
+    )
+    .bind(&id_str)
+    .bind(&props)
+    .bind(&ext_values)
+    .execute(&mut **tx)
+    .await?;
+
+    // Outbox (rule 2) and property cache notification (delivered on commit).
+    // The lock makes `seq` order equal commit order: it is held from here to
+    // commit, so a smaller seq can never become visible after a larger one
+    // (the sync worker would otherwise skip it for good). Taken last, so
+    // writers only serialize for the final insert + commit.
+    sqlx::query("SELECT pg_advisory_xact_lock($1)")
+        .bind(OUTBOX_LOCK)
+        .execute(&mut **tx)
+        .await?;
+    sqlx::query("INSERT INTO change_log (entity_id, rev) VALUES ($1, $2)")
+        .bind(&id_str)
+        .bind(rev as i64)
+        .execute(&mut **tx)
+        .await?;
+    sqlx::query("SELECT pg_notify($1, $2)")
+        .bind(crate::sync::CHANNEL)
+        .bind(&id_str)
+        .execute(&mut **tx)
+        .await?;
+    if doc.kind == EntityKind::Property {
+        sqlx::query("SELECT pg_notify($1, $2)")
+            .bind(CHANNEL)
+            .bind(&id_str)
+            .execute(&mut **tx)
+            .await?;
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+fn assign_statement_ids(doc: &mut EntityDoc) {
+    for statements in doc.statements.values_mut() {
+        for s in statements.iter_mut().filter(|s| s.id.is_none()) {
+            s.id = Some(StatementId(Uuid::new_v4()));
+        }
+    }
+}
+
+fn statement_index(doc: &EntityDoc) -> HashMap<StatementId, PropertyId> {
+    doc.statements
+        .iter()
+        .flat_map(|(p, ss)| ss.iter().filter_map(move |s| s.id.map(|id| (id, *p))))
+        .collect()
+}
+
+fn check_comment(comment: &Option<String>) -> Result<(), ApiError> {
+    match comment {
+        Some(c) if c.chars().count() > MAX_COMMENT_LEN => Err(ApiError::violation(
+            "comment",
+            "text_too_long",
+            format!("comment is longer than {MAX_COMMENT_LEN} characters"),
+        )),
+        _ => Ok(()),
+    }
+}
+
+fn immutable_error(path: &str, message: &str) -> ValidationError {
+    ValidationError {
+        path: path.into(),
+        statement_id: None,
+        code: "immutable_field",
+        message: message.into(),
+        params: Default::default(),
+    }
+}
+
+fn uniqueness_error(
+    path: String,
+    code: &'static str,
+    message: String,
+    other: String,
+) -> ValidationError {
+    ValidationError {
+        path,
+        statement_id: None,
+        code,
+        message,
+        params: [("conflicting_entity", serde_json::Value::String(other))].into(),
+    }
+}
+
+/// Constraint violations that can only happen in a race between validation and
+/// commit (a target deleted, a label taken) become 422, not 500.
+fn map_constraint(e: sqlx::Error) -> ApiError {
+    if let sqlx::Error::Database(db) = &e {
+        match db.constraint() {
+            Some("entity_link_to_id_fkey") => {
+                return ApiError::violation(
+                    "statements",
+                    "entity_not_found",
+                    "a referenced entity no longer exists",
+                );
+            }
+            Some("term_property_label_unique") => {
+                return ApiError::violation(
+                    "labels",
+                    "property_label_not_unique",
+                    "another property already has this label",
+                );
+            }
+            _ => {}
+        }
+    }
+    e.into()
+}
+
+fn kind_str(kind: EntityKind) -> &'static str {
+    match kind {
+        EntityKind::Item => "item",
+        EntityKind::Property => "property",
+    }
+}
+
+fn datatype_str(dt: Datatype) -> String {
+    serde_json::to_value(dt)
+        .ok()
+        .and_then(|v| v.as_str().map(str::to_owned))
+        .unwrap_or_default()
+}

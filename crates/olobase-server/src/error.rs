@@ -1,0 +1,114 @@
+//! HTTP error responses: `{ "error": { "code", "message", … } }`.
+
+use axum::Json;
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
+use olobase_core::ValidationError;
+use serde_json::json;
+
+#[derive(Debug, thiserror::Error)]
+pub enum ApiError {
+    #[error("{0}")]
+    BadRequest(String),
+    /// 400 with a specific error code (e.g. `update_not_allowed`).
+    #[error("{message}")]
+    Rejected { code: &'static str, message: String },
+    /// 503: an optional backend (QLever) is not configured or not reachable.
+    #[error("{0}")]
+    Unavailable(String),
+    #[error("authentication required")]
+    Unauthorized,
+    #[error("invalid credentials")]
+    InvalidCredentials,
+    #[error("{0} not found")]
+    NotFound(String),
+    #[error("document has {} validation errors", .0.len())]
+    Validation(Vec<ValidationError>),
+    #[error("the entity changed since revision {base_rev}; current revision is {current_rev}")]
+    EditConflict { base_rev: u64, current_rev: u64 },
+    #[error("internal error")]
+    Internal(#[from] InternalError),
+}
+
+/// Errors that are logged but not shown to clients.
+#[derive(Debug, thiserror::Error)]
+pub enum InternalError {
+    #[error(transparent)]
+    Db(#[from] sqlx::Error),
+    #[error(transparent)]
+    Json(#[from] serde_json::Error),
+}
+
+impl From<sqlx::Error> for ApiError {
+    fn from(e: sqlx::Error) -> Self {
+        ApiError::Internal(e.into())
+    }
+}
+
+impl From<serde_json::Error> for ApiError {
+    fn from(e: serde_json::Error) -> Self {
+        ApiError::Internal(e.into())
+    }
+}
+
+impl ApiError {
+    /// A single validation error not tied to a document path.
+    pub fn violation(path: &str, code: &'static str, message: impl Into<String>) -> Self {
+        ApiError::Validation(vec![ValidationError {
+            path: path.into(),
+            statement_id: None,
+            code,
+            message: message.into(),
+            params: Default::default(),
+        }])
+    }
+}
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        let message = self.to_string();
+        let (status, body) = match self {
+            ApiError::BadRequest(_) => (
+                StatusCode::BAD_REQUEST,
+                json!({ "code": "bad_request", "message": message }),
+            ),
+            ApiError::Rejected { code, .. } => (
+                StatusCode::BAD_REQUEST,
+                json!({ "code": code, "message": message }),
+            ),
+            ApiError::Unavailable(_) => (
+                StatusCode::SERVICE_UNAVAILABLE,
+                json!({ "code": "unavailable", "message": message }),
+            ),
+            ApiError::Unauthorized => (
+                StatusCode::UNAUTHORIZED,
+                json!({ "code": "unauthorized", "message": message }),
+            ),
+            ApiError::InvalidCredentials => (
+                StatusCode::UNAUTHORIZED,
+                json!({ "code": "invalid_credentials", "message": message }),
+            ),
+            ApiError::NotFound(_) => (
+                StatusCode::NOT_FOUND,
+                json!({ "code": "not_found", "message": message }),
+            ),
+            ApiError::Validation(violations) => (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                json!({ "code": "validation_failed", "message": message, "violations": violations }),
+            ),
+            ApiError::EditConflict { current_rev, .. } => (
+                StatusCode::CONFLICT,
+                // `conflicts` stays empty until the three-way merge (v0.2) fills it.
+                json!({ "code": "edit_conflict", "message": message, "current_rev": current_rev, "conflicts": [] }),
+            ),
+            ApiError::Internal(e) => {
+                tracing::error!(error = %e, "internal error");
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    json!({ "code": "internal", "message": message }),
+                )
+            }
+        };
+        (status, Json(json!({ "error": body }))).into_response()
+    }
+}

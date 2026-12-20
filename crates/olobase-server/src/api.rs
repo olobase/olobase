@@ -1,0 +1,495 @@
+//! REST API routes (docs/ARCHITECTURE.md §10).
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use axum::body::Bytes;
+use axum::extract::{Path, Query, State};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use olobase_core::lang::{fallback_chain, pick};
+use olobase_core::rdf::{RdfContext, entity_triples, to_turtle};
+use olobase_core::{Entity, EntityDoc, EntityId, LangTag, PropertyId, referenced_ids};
+use serde::Deserialize;
+use serde_json::json;
+
+use crate::AppState;
+use crate::auth::{Actor, AuthError};
+use crate::error::ApiError;
+use crate::store::{self, WriteInput};
+
+pub fn router(state: Arc<AppState>) -> Router {
+    Router::new()
+        .route("/health", get(health))
+        .route("/entities", post(create).get(find))
+        .route("/entities/{id}", get(read).put(update))
+        .route("/entities/{id}/history", get(history))
+        .route("/entities/{id}/revisions/{rev}", get(revision))
+        .route("/entities/{id}/links", get(links))
+        .route("/validate", post(validate))
+        .route("/sparql", get(sparql_get).post(sparql_post))
+        .with_state(state)
+}
+
+// ---------------------------------------------------------------------------
+// Request helpers
+// ---------------------------------------------------------------------------
+
+/// Write body: envelope fields (`id`, `base_rev`, `comment`) plus the entity
+/// document. Parsed by hand because `#[serde(flatten)]` would silently disable
+/// `deny_unknown_fields` on `EntityDoc`, letting typos like `"lables"` through.
+struct WriteRequest {
+    /// Optional; must match the path on `PUT`.
+    id: Option<EntityId>,
+    /// Required on `PUT` (optimistic locking).
+    base_rev: Option<u64>,
+    comment: Option<String>,
+    doc: EntityDoc,
+}
+
+fn parse_json<T: for<'de> Deserialize<'de>>(body: &Bytes) -> Result<T, ApiError> {
+    serde_json::from_slice(body)
+        .map_err(|e| ApiError::BadRequest(format!("invalid request body: {e}")))
+}
+
+fn parse_write(body: &Bytes) -> Result<WriteRequest, ApiError> {
+    let mut obj: serde_json::Map<String, serde_json::Value> = parse_json(body)?;
+    fn take<T: for<'de> Deserialize<'de>>(
+        obj: &mut serde_json::Map<String, serde_json::Value>,
+        key: &str,
+    ) -> Result<Option<T>, ApiError> {
+        match obj.remove(key) {
+            None | Some(serde_json::Value::Null) => Ok(None),
+            Some(v) => serde_json::from_value(v)
+                .map(Some)
+                .map_err(|e| ApiError::BadRequest(format!("invalid request body: `{key}`: {e}"))),
+        }
+    }
+    let id = take(&mut obj, "id")?;
+    let base_rev = take(&mut obj, "base_rev")?;
+    let comment = take(&mut obj, "comment")?;
+    let doc = serde_json::from_value(serde_json::Value::Object(obj))
+        .map_err(|e| ApiError::BadRequest(format!("invalid request body: {e}")))?;
+    Ok(WriteRequest {
+        id,
+        base_rev,
+        comment,
+        doc,
+    })
+}
+
+fn parse_id(s: &str) -> Result<EntityId, ApiError> {
+    s.parse().map_err(|_| ApiError::NotFound(s.to_owned()))
+}
+
+fn require_actor(state: &AppState, headers: &HeaderMap) -> Result<Actor, ApiError> {
+    match state.auth.authenticate(headers) {
+        Ok(Some(actor)) => Ok(actor),
+        Ok(None) => Err(ApiError::Unauthorized),
+        Err(AuthError::Invalid) => Err(ApiError::InvalidCredentials),
+    }
+}
+
+fn parse_langs(s: &Option<String>) -> Result<Option<Vec<LangTag>>, ApiError> {
+    s.as_deref()
+        .map(|s| {
+            s.split(',')
+                .map(str::trim)
+                .filter(|t| !t.is_empty())
+                .map(|t| {
+                    t.parse()
+                        .map_err(|e: olobase_core::ParseError| ApiError::BadRequest(e.to_string()))
+                })
+                .collect()
+        })
+        .transpose()
+}
+
+// ---------------------------------------------------------------------------
+// Handlers
+// ---------------------------------------------------------------------------
+
+/// Database and QLever reachability plus the sync lag (`change_log` rows
+/// not yet in QLever). Only the database decides the status code: QLever is
+/// a derived index and the API works without it.
+async fn health(State(state): State<Arc<AppState>>) -> Response {
+    let db = sqlx::query("SELECT 1").execute(&state.pool).await.is_ok();
+    let lag = if db {
+        crate::sync::lag(&state.pool).await.ok().flatten()
+    } else {
+        None
+    };
+    let qlever = match &state.qlever {
+        Some(q) => json!(q.ping().await),
+        None => json!(null),
+    };
+    let status = if db {
+        StatusCode::OK
+    } else {
+        StatusCode::SERVICE_UNAVAILABLE
+    };
+    (
+        status,
+        Json(json!({
+            "status": if db { "ok" } else { "degraded" },
+            "database": db,
+            "qlever": qlever,
+            "sync_lag": lag,
+        })),
+    )
+        .into_response()
+}
+
+async fn create(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Response, ApiError> {
+    let actor = require_actor(&state, &headers)?;
+    let req = parse_write(&body)?;
+    if req.id.is_some() || req.base_rev.is_some() {
+        return Err(ApiError::violation(
+            "id",
+            "unexpected_field",
+            "ids and base_rev are assigned by the server on create",
+        ));
+    }
+    let entity = store::create_entity(
+        &state.pool,
+        &state.catalog,
+        &state.validation,
+        WriteInput {
+            doc: req.doc,
+            comment: req.comment,
+            actor: &actor,
+        },
+    )
+    .await?;
+    let mut res = (StatusCode::CREATED, Json(&entity)).into_response();
+    if let Ok(v) = HeaderValue::from_str(&format!("/entities/{}", entity.id)) {
+        res.headers_mut().insert(header::LOCATION, v);
+    }
+    Ok(res)
+}
+
+async fn update(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Json<Entity>, ApiError> {
+    let actor = require_actor(&state, &headers)?;
+    let id = parse_id(&id)?;
+    let req = parse_write(&body)?;
+    if req.id.is_some_and(|body_id| body_id != id) {
+        return Err(ApiError::violation(
+            "id",
+            "id_mismatch",
+            "the id in the body does not match the URL",
+        ));
+    }
+    let entity = store::update_entity(
+        &state.pool,
+        &state.catalog,
+        &state.validation,
+        id,
+        req.base_rev,
+        WriteInput {
+            doc: req.doc,
+            comment: req.comment,
+            actor: &actor,
+        },
+    )
+    .await?;
+    Ok(Json(entity))
+}
+
+#[derive(Deserialize)]
+struct ReadParams {
+    /// `tr,en`: only these languages' terms.
+    languages: Option<String>,
+    /// `tr`: one term per kind, chosen along the fallback chain.
+    lang: Option<String>,
+    /// Add the labels of referenced entities.
+    #[serde(default)]
+    resolve_labels: bool,
+}
+
+/// `GET /entities/{id}` (JSON) and `GET /entities/{id}.ttl` (Turtle).
+async fn read(
+    State(state): State<Arc<AppState>>,
+    Path(raw): Path<String>,
+    Query(params): Query<ReadParams>,
+) -> Result<Response, ApiError> {
+    if let Some(id) = raw.strip_suffix(".ttl") {
+        return turtle(&state, parse_id(id)?).await;
+    }
+    let id = parse_id(&raw)?;
+    let mut entity = store::get_entity(&state.pool, id)
+        .await?
+        .ok_or_else(|| ApiError::NotFound(raw.clone()))?;
+
+    let lang: Option<LangTag> = parse_langs(&params.lang)?.and_then(|v| v.into_iter().next());
+    let chain = match &lang {
+        Some(l) => fallback_chain(l, &state.fallback),
+        None => state.fallback.clone(),
+    };
+    if let Some(langs) = parse_langs(&params.languages)? {
+        let keep = |l: &LangTag| langs.contains(l);
+        entity.doc.labels.retain(|l, _| keep(l));
+        entity.doc.descriptions.retain(|l, _| keep(l));
+        entity.doc.aliases.retain(|l, _| keep(l));
+    }
+    if lang.is_some() {
+        entity.doc.labels = single(&entity.doc.labels, &chain);
+        entity.doc.descriptions = single(&entity.doc.descriptions, &chain);
+        entity.doc.aliases = single(&entity.doc.aliases, &chain);
+    }
+
+    let mut body = serde_json::to_value(&entity)?;
+    if params.resolve_labels {
+        let ids: Vec<String> = referenced_ids(&entity.doc)
+            .all()
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        let labels = store::labels(&state.pool, &ids).await?;
+        let resolved: BTreeMap<String, serde_json::Value> = labels
+            .iter()
+            .filter_map(|(id, map)| {
+                pick(map, &chain).map(|(l, v)| (id.clone(), json!({ "lang": l, "value": v })))
+            })
+            .collect();
+        body["referenced_labels"] = json!(resolved);
+    }
+    Ok(Json(body).into_response())
+}
+
+fn single<V: Clone>(map: &BTreeMap<LangTag, V>, chain: &[LangTag]) -> BTreeMap<LangTag, V> {
+    pick(map, chain)
+        .map(|(l, v)| (l.clone(), v.clone()))
+        .into_iter()
+        .collect()
+}
+
+async fn turtle(state: &AppState, id: EntityId) -> Result<Response, ApiError> {
+    let entity = store::get_entity(&state.pool, id)
+        .await?
+        .ok_or_else(|| ApiError::NotFound(id.to_string()))?;
+    let mut ctx = RdfContext::new(&state.base_iri);
+    ctx.equivalent_iris = state
+        .catalog
+        .snapshot()
+        .iter()
+        .filter_map(|(p, info)| info.equivalent_iri.clone().map(|t| (*p, t)))
+        .collect();
+    let ttl = to_turtle(&entity_triples(&entity, &ctx), &ctx.ns);
+    Ok(([(header::CONTENT_TYPE, "text/turtle; charset=utf-8")], ttl).into_response())
+}
+
+async fn history(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+) -> Result<Response, ApiError> {
+    let eid = parse_id(&id)?;
+    let revisions = store::history(&state.pool, eid).await?;
+    if revisions.is_empty() {
+        return Err(ApiError::NotFound(id));
+    }
+    Ok(Json(json!({ "id": id, "revisions": revisions })).into_response())
+}
+
+async fn revision(
+    State(state): State<Arc<AppState>>,
+    Path((id, rev)): Path<(String, u64)>,
+) -> Result<Response, ApiError> {
+    let eid = parse_id(&id)?;
+    let (entity, info) = store::revision(&state.pool, eid, rev)
+        .await?
+        .ok_or_else(|| ApiError::NotFound(format!("{id} revision {rev}")))?;
+    let mut body = serde_json::to_value(&entity)?;
+    body["revision"] = serde_json::to_value(&info)?;
+    Ok(Json(body).into_response())
+}
+
+async fn links(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+) -> Result<Response, ApiError> {
+    let eid = parse_id(&id)?;
+    if store::get_entity(&state.pool, eid).await?.is_none() {
+        return Err(ApiError::NotFound(id));
+    }
+    let from = store::incoming_links(&state.pool, eid).await?;
+    Ok(Json(json!({ "id": id, "linked_from": from })).into_response())
+}
+
+#[derive(Deserialize)]
+struct FindParams {
+    /// `P5:Q42`
+    external: Option<String>,
+}
+
+/// `GET /entities?external=P5:Q42`
+async fn find(
+    State(state): State<Arc<AppState>>,
+    Query(params): Query<FindParams>,
+) -> Result<Response, ApiError> {
+    let Some(external) = params.external else {
+        return Err(ApiError::BadRequest(
+            "expected `?external={property}:{value}`".into(),
+        ));
+    };
+    let (p, value) = external
+        .split_once(':')
+        .ok_or_else(|| ApiError::BadRequest("expected `?external={property}:{value}`".into()))?;
+    let property: PropertyId = p
+        .parse()
+        .map_err(|e: olobase_core::ParseError| ApiError::BadRequest(e.to_string()))?;
+    let ids = store::find_by_external_id(&state.pool, property, value).await?;
+    Ok(Json(json!({ "property": property, "value": value, "entities": ids })).into_response())
+}
+
+#[derive(Deserialize)]
+struct ValidateParams {
+    /// Validate as an update of this entity (statement ids are checked against it).
+    #[serde(rename = "for")]
+    for_id: Option<String>,
+}
+
+/// `POST /validate`: validates without writing; same 422 shape as writes.
+async fn validate(
+    State(state): State<Arc<AppState>>,
+    Query(params): Query<ValidateParams>,
+    body: Bytes,
+) -> Result<Response, ApiError> {
+    let req = parse_write(&body)?;
+    let existing = params.for_id.as_deref().map(parse_id).transpose()?;
+    store::check(
+        &state.pool,
+        &state.catalog,
+        &state.validation,
+        &req.doc,
+        existing,
+    )
+    .await?;
+    Ok(Json(json!({ "valid": true })).into_response())
+}
+
+// ---------------------------------------------------------------------------
+// SPARQL (read-only proxy to QLever)
+// ---------------------------------------------------------------------------
+
+#[derive(Deserialize)]
+struct SparqlParams {
+    query: Option<String>,
+    update: Option<String>,
+}
+
+/// `GET /sparql?query=…` (SPARQL 1.1 Protocol).
+async fn sparql_get(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(p): Query<SparqlParams>,
+) -> Result<Response, ApiError> {
+    if p.update.is_some() {
+        return Err(update_not_allowed());
+    }
+    let query = p
+        .query
+        .ok_or_else(|| ApiError::BadRequest("missing `query` parameter".into()))?;
+    run_sparql(&state, &headers, &query).await
+}
+
+/// `POST /sparql` with `application/x-www-form-urlencoded` (`query=…`) or
+/// `application/sparql-query` (the query as body). Updates are refused.
+async fn sparql_post(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Response, ApiError> {
+    let ctype = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    let query = match ctype.as_str() {
+        "application/sparql-query" => String::from_utf8(body.to_vec())
+            .map_err(|_| ApiError::BadRequest("query is not UTF-8".into()))?,
+        "application/x-www-form-urlencoded" => {
+            let p: SparqlParams = serde_urlencoded_form(&body)?;
+            if p.update.is_some() {
+                return Err(update_not_allowed());
+            }
+            p.query
+                .ok_or_else(|| ApiError::BadRequest("missing `query` parameter".into()))?
+        }
+        "application/sparql-update" => return Err(update_not_allowed()),
+        _ => {
+            return Err(ApiError::BadRequest(
+                "use application/x-www-form-urlencoded or application/sparql-query".into(),
+            ));
+        }
+    };
+    run_sparql(&state, &headers, &query).await
+}
+
+fn serde_urlencoded_form(body: &Bytes) -> Result<SparqlParams, ApiError> {
+    axum::extract::Query::<SparqlParams>::try_from_uri(
+        &format!("/?{}", String::from_utf8_lossy(body))
+            .parse()
+            .map_err(|_| ApiError::BadRequest("malformed form body".into()))?,
+    )
+    .map(|q| q.0)
+    .map_err(|e| ApiError::BadRequest(format!("malformed form body: {e}")))
+}
+
+fn update_not_allowed() -> ApiError {
+    ApiError::Rejected {
+        code: "update_not_allowed",
+        message: "this endpoint is read-only; write through the REST API".into(),
+    }
+}
+
+async fn run_sparql(
+    state: &AppState,
+    headers: &HeaderMap,
+    query: &str,
+) -> Result<Response, ApiError> {
+    let qlever = state
+        .qlever
+        .as_ref()
+        .ok_or_else(|| ApiError::Unavailable("SPARQL is not configured on this server".into()))?;
+    if crate::sparql::uses_service(query) {
+        return Err(ApiError::Rejected {
+            code: "service_not_allowed",
+            message: "federated queries (SERVICE) are disabled".into(),
+        });
+    }
+    let accept = headers
+        .get(header::ACCEPT)
+        .and_then(|v| v.to_str().ok())
+        .filter(|a| !a.is_empty() && *a != "*/*")
+        .unwrap_or("application/sparql-results+json");
+    let ns = olobase_core::rdf::Namespaces::new(&state.base_iri);
+    let full = format!("{}{query}", crate::sparql::prologue(&ns));
+    let res = qlever.query(&full, accept).await.map_err(|e| {
+        tracing::warn!(error = %e, "sparql: QLever request failed");
+        ApiError::Unavailable("the SPARQL backend is not reachable".into())
+    })?;
+    let status = StatusCode::from_u16(res.status).unwrap_or(StatusCode::BAD_GATEWAY);
+    let mut out = (status, res.body).into_response();
+    if let Some(ct) = res
+        .content_type
+        .and_then(|c| HeaderValue::from_str(&c).ok())
+    {
+        out.headers_mut().insert(header::CONTENT_TYPE, ct);
+    }
+    Ok(out)
+}

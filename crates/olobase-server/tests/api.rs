@@ -1,0 +1,296 @@
+//! HTTP integration tests against a real PostgreSQL.
+//!
+//! Set `TEST_DATABASE_URL` to a server where the user may `CREATE DATABASE`
+//! (e.g. `postgres://olobase:olobase@127.0.0.1:55432/olobase`). Each test
+//! creates its own throwaway database; without the variable the tests are
+//! skipped so CI without PostgreSQL still passes.
+
+use olobase_server::config::Config;
+use reqwest::StatusCode;
+use serde_json::{Value, json};
+use sqlx::{Connection, Executor, PgConnection};
+
+const TOKEN: &str = "ayse-token-0123456789";
+
+struct App {
+    url: String,
+    http: reqwest::Client,
+}
+
+impl App {
+    async fn post(&self, path: &str, body: Value) -> (StatusCode, Value) {
+        let r = self
+            .http
+            .post(format!("{}{path}", self.url))
+            .bearer_auth(TOKEN)
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        (r.status(), r.json().await.unwrap_or(Value::Null))
+    }
+
+    async fn put(&self, path: &str, body: Value) -> (StatusCode, Value) {
+        let r = self
+            .http
+            .put(format!("{}{path}", self.url))
+            .bearer_auth(TOKEN)
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        (r.status(), r.json().await.unwrap_or(Value::Null))
+    }
+
+    async fn get(&self, path: &str) -> (StatusCode, Value) {
+        let r = self
+            .http
+            .get(format!("{}{path}", self.url))
+            .send()
+            .await
+            .unwrap();
+        (r.status(), r.json().await.unwrap_or(Value::Null))
+    }
+
+    async fn get_text(&self, path: &str) -> (StatusCode, String) {
+        let r = self
+            .http
+            .get(format!("{}{path}", self.url))
+            .send()
+            .await
+            .unwrap();
+        (r.status(), r.text().await.unwrap())
+    }
+
+    /// Creates `P1` (item) "instance of" and `E1` "human".
+    async fn seed(&self) {
+        let (s, _) = self
+            .post("/entities", json!({"kind":"property","datatype":"item","labels":{"en":"instance of","tr":"örneği"}}))
+            .await;
+        assert_eq!(s, StatusCode::CREATED);
+        let (s, _) = self
+            .post(
+                "/entities",
+                json!({"kind":"item","labels":{"en":"human","tr":"insan"}}),
+            )
+            .await;
+        assert_eq!(s, StatusCode::CREATED);
+    }
+}
+
+async fn app() -> Option<App> {
+    let Ok(admin_url) = std::env::var("TEST_DATABASE_URL") else {
+        eprintln!("TEST_DATABASE_URL not set; skipping");
+        return None;
+    };
+    let name = format!("olobase_test_{}", uuid::Uuid::new_v4().simple());
+    let mut conn = PgConnection::connect(&admin_url).await.unwrap();
+    conn.execute(format!("CREATE DATABASE {name}").as_str())
+        .await
+        .unwrap();
+    let db_url = match admin_url.rsplit_once('/') {
+        Some((base, _)) => format!("{base}/{name}"),
+        None => panic!("TEST_DATABASE_URL must end with /<database>"),
+    };
+
+    let config = Config {
+        database_url: db_url,
+        listen: "127.0.0.1:0".into(),
+        base_iri: "https://data.example.org".into(),
+        languages: Default::default(),
+        fallback: vec!["en".parse().unwrap()],
+        tokens: vec![("ayse".into(), TOKEN.into())],
+        qlever_url: None,
+        qlever_token: None,
+        sparql_timeout_secs: 30,
+    };
+    let router = olobase_server::build(&config).await.unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    Some(App {
+        url: format!("http://{addr}"),
+        http: reqwest::Client::new(),
+    })
+}
+
+#[tokio::test]
+async fn create_get_and_update_with_revisions() {
+    let Some(app) = app().await else { return };
+    app.seed().await;
+
+    let (s, e2) = app
+        .post(
+            "/entities",
+            json!({"kind":"item","labels":{"en":"Ada Lovelace"},
+                   "statements":{"P1":[{"value":{"type":"item","value":"E1"}}]}}),
+        )
+        .await;
+    assert_eq!(s, StatusCode::CREATED);
+    assert_eq!(e2["id"], "E2");
+    assert_eq!(e2["rev"], 1);
+    let sid = e2["statements"]["P1"][0]["id"].as_str().unwrap().to_owned();
+    assert_eq!(sid.len(), 36, "server assigns a UUID statement id");
+
+    // Update with the right base_rev.
+    let (s, body) = app
+        .put(
+            "/entities/E2",
+            json!({"base_rev":1,"comment":"add description","kind":"item",
+                   "labels":{"en":"Ada Lovelace"},"descriptions":{"en":"mathematician"},
+                   "statements":{"P1":[{"id":sid,"value":{"type":"item","value":"E1"}}]}}),
+        )
+        .await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    assert_eq!(body["rev"], 2);
+
+    // A stale base_rev is an edit conflict.
+    let (s, body) = app
+        .put("/entities/E2", json!({"base_rev":1,"kind":"item"}))
+        .await;
+    assert_eq!(s, StatusCode::CONFLICT);
+    assert_eq!(body["error"]["code"], "edit_conflict");
+    assert_eq!(body["error"]["current_rev"], 2);
+
+    // A null edit creates no revision.
+    let (s, body) = app
+        .put(
+            "/entities/E2",
+            json!({"base_rev":2,"kind":"item",
+                   "labels":{"en":"Ada Lovelace"},"descriptions":{"en":"mathematician"},
+                   "statements":{"P1":[{"id":sid,"value":{"type":"item","value":"E1"}}]}}),
+        )
+        .await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(body["rev"], 2);
+
+    let (_, h) = app.get("/entities/E2/history").await;
+    let revs = h["revisions"].as_array().unwrap();
+    assert_eq!(revs.len(), 2);
+    assert_eq!(revs[0]["comment"], "add description");
+    assert_eq!(revs[0]["author"], "static:ayse");
+
+    let (s, r1) = app.get("/entities/E2/revisions/1").await;
+    assert_eq!(s, StatusCode::OK);
+    assert!(r1.get("descriptions").is_none());
+
+    let (_, links) = app.get("/entities/E1/links").await;
+    assert_eq!(links["linked_from"], json!(["E2"]));
+
+    let (_, resolved) = app.get("/entities/E2?resolve_labels=true&lang=tr").await;
+    assert_eq!(resolved["referenced_labels"]["E1"]["value"], "insan");
+    assert_eq!(resolved["referenced_labels"]["P1"]["value"], "örneği");
+
+    let (s, ttl) = app.get_text("/entities/E2.ttl").await;
+    assert_eq!(s, StatusCode::OK);
+    assert!(ttl.contains("obd:P1 obe:E1"), "{ttl}");
+}
+
+#[tokio::test]
+async fn validation_collects_all_violations() {
+    let Some(app) = app().await else { return };
+    app.seed().await;
+
+    let (s, body) = app
+        .post(
+            "/entities",
+            json!({"kind":"item","labels":{"en":" padded"},
+                   "statements":{
+                       "P1":[{"value":{"type":"item","value":"E999"}},
+                             {"value":{"type":"string","value":"human"}}],
+                       "P77":[{"value":{"type":"somevalue"}}]}}),
+        )
+        .await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(body["error"]["code"], "validation_failed");
+    let codes: Vec<(&str, &str)> = body["error"]["violations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| (v["path"].as_str().unwrap(), v["code"].as_str().unwrap()))
+        .collect();
+    assert!(
+        codes.contains(&("labels.en", "surrounding_whitespace")),
+        "{codes:?}"
+    );
+    assert!(
+        codes.contains(&("statements.P1[0].value", "entity_not_found")),
+        "{codes:?}"
+    );
+    assert!(
+        codes.contains(&("statements.P1[1].value", "datatype_mismatch")),
+        "{codes:?}"
+    );
+    assert!(
+        codes.contains(&("statements.P77", "property_not_found")),
+        "{codes:?}"
+    );
+
+    // Nothing was written.
+    let (s, _) = app.get("/entities/E3").await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn property_labels_are_unique_per_language() {
+    let Some(app) = app().await else { return };
+    app.seed().await;
+    // Differs only by case; the Turkish normalization folds İ→i.
+    let (s, body) = app
+        .post(
+            "/entities",
+            json!({"kind":"property","datatype":"string","labels":{"tr":"ÖRNEĞİ"}}),
+        )
+        .await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(
+        body["error"]["violations"][0]["code"],
+        "property_label_not_unique"
+    );
+}
+
+#[tokio::test]
+async fn bad_requests_and_auth() {
+    let Some(app) = app().await else { return };
+
+    // Typos in field names are rejected, not ignored.
+    let (s, body) = app
+        .post("/entities", json!({"kind":"item","lables":{}}))
+        .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    assert!(
+        body["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("lables")
+    );
+
+    // ids are assigned by the server.
+    let (s, _) = app
+        .post("/entities", json!({"id":"E5","kind":"item"}))
+        .await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY);
+
+    // No token / wrong token.
+    let r = app
+        .http
+        .post(format!("{}/entities", app.url))
+        .json(&json!({"kind":"item"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
+    let r = app
+        .http
+        .post(format!("{}/entities", app.url))
+        .bearer_auth("wrong-token-000000000")
+        .json(&json!({"kind":"item"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
+
+    let (s, body) = app.get("/entities/E404").await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+    assert_eq!(body["error"]["code"], "not_found");
+}

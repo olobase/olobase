@@ -1,0 +1,19 @@
+//! Olobase core: data model, validation and RDF generation.
+//!
+//! This crate is pure and synchronous: no I/O, no web, database, HTTP client
+//! or async runtime dependencies. Everything validation needs from outside is
+//! handed in by the server ("collect, fetch, validate").
+
+pub mod error;
+pub mod lang;
+pub mod model;
+pub mod rdf;
+pub mod validate;
+
+pub use error::ParseError;
+pub use lang::LangTag;
+pub use model::*;
+pub use validate::{
+    RefSet, Resolved, ValidationConfig, ValidationError, check_references, check_structure,
+    referenced_ids, validate,
+};
