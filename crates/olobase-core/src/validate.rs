@@ -130,6 +130,21 @@ impl Checker<'_> {
             }
             _ => {}
         }
+        if doc.kind == EntityKind::Property && doc.key.is_none() {
+            self.error("key", "missing_key", "a property must have a key");
+        }
+        if let Some(key) = &doc.key {
+            if doc.kind != EntityKind::Property {
+                self.error("key", "unexpected_field", "only properties have a key");
+            } else if !is_valid_key(key) {
+                self.error(
+                    "key",
+                    "invalid_key",
+                    "a key is 1-64 characters `a-z`, `0-9` and `_`, starts with a letter \
+                     and does not look like an ID (`p12`, `e7`)",
+                );
+            }
+        }
         let is_external_id = doc.datatype == Some(Datatype::ExternalId);
         for (field, value) in [
             ("formatter_url", &doc.formatter_url),
@@ -743,4 +758,62 @@ fn form(p: TimePrecision) -> &'static str {
         TimePrecision::Second => "YYYY-MM-DDThh:mm:ssZ",
         _ => "YYYY",
     }
+}
+
+/// A property key: 1–64 characters `a-z`, `0-9`, `_`, starting with a letter,
+/// and not shaped like an entity ID in lower case (`p12`, `e7`), so that keys
+/// and IDs can never be confused.
+pub fn is_valid_key(key: &str) -> bool {
+    let b = key.as_bytes();
+    if b.is_empty() {
+        return false;
+    }
+    let well_formed = b.len() <= 64
+        && b[0].is_ascii_lowercase()
+        && b.iter()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'_');
+    let id_like =
+        matches!(b[0], b'p' | b'e') && b.len() > 1 && b[1..].iter().all(u8::is_ascii_digit);
+    well_formed && !id_like
+}
+
+/// Suggests a key from a property's labels: the English label if there is
+/// one, otherwise the first, transliterated to `a-z0-9_`
+/// (`"instance of"` → `instance_of`, `"doğum tarihi"` → `dogum_tarihi`).
+/// `None` if no label gives a valid key (e.g. only non-Latin scripts). The
+/// caller makes it unique.
+pub fn suggest_key(labels: &BTreeMap<LangTag, String>) -> Option<String> {
+    use unicode_normalization::UnicodeNormalization;
+    use unicode_normalization::char::is_combining_mark;
+
+    let en: LangTag = "en".parse().ok()?;
+    let label = labels.get(&en).or_else(|| labels.values().next())?;
+    let mut out = String::new();
+    for c in label.nfd().filter(|c| !is_combining_mark(*c)) {
+        let mapped: &str = match c {
+            'ı' | 'I' => "i",
+            'ß' => "ss",
+            'æ' | 'Æ' => "ae",
+            'œ' | 'Œ' => "oe",
+            'ø' | 'Ø' => "o",
+            'đ' | 'Đ' => "d",
+            'ł' | 'Ł' => "l",
+            'þ' | 'Þ' => "th",
+            _ => "",
+        };
+        if !mapped.is_empty() {
+            out.push_str(mapped);
+        } else if c.is_ascii_alphanumeric() {
+            out.push(c.to_ascii_lowercase());
+        } else if !out.ends_with('_') {
+            out.push('_');
+        }
+    }
+    let mut key = out.trim_matches('_').to_owned();
+    if key.starts_with(|c: char| c.is_ascii_digit()) {
+        key.insert_str(0, "p_");
+    }
+    key.truncate(56); // room for a `_123` suffix
+    let key = key.trim_end_matches('_').to_owned();
+    is_valid_key(&key).then_some(key)
 }

@@ -121,7 +121,7 @@ async fn create_get_and_update_with_revisions() {
 
     let (s, e2) = app
         .post(
-            "/entities",
+            "/entities?keys=false",
             json!({"kind":"item","labels":{"en":"Ada Lovelace"},
                    "statements":{"P1":[{"value":{"type":"item","value":"E1"}}]}}),
         )
@@ -135,7 +135,7 @@ async fn create_get_and_update_with_revisions() {
     // Update with the right base_rev.
     let (s, body) = app
         .put(
-            "/entities/E2",
+            "/entities/E2?keys=false",
             json!({"base_rev":1,"comment":"add description","kind":"item",
                    "labels":{"en":"Ada Lovelace"},"descriptions":{"en":"mathematician"},
                    "statements":{"P1":[{"id":sid,"value":{"type":"item","value":"E1"}}]}}),
@@ -146,7 +146,10 @@ async fn create_get_and_update_with_revisions() {
 
     // A stale base_rev is an edit conflict.
     let (s, body) = app
-        .put("/entities/E2", json!({"base_rev":1,"kind":"item"}))
+        .put(
+            "/entities/E2?keys=false",
+            json!({"base_rev":1,"kind":"item"}),
+        )
         .await;
     assert_eq!(s, StatusCode::CONFLICT);
     assert_eq!(body["error"]["code"], "edit_conflict");
@@ -155,7 +158,7 @@ async fn create_get_and_update_with_revisions() {
     // A null edit creates no revision.
     let (s, body) = app
         .put(
-            "/entities/E2",
+            "/entities/E2?keys=false",
             json!({"base_rev":2,"kind":"item",
                    "labels":{"en":"Ada Lovelace"},"descriptions":{"en":"mathematician"},
                    "statements":{"P1":[{"id":sid,"value":{"type":"item","value":"E1"}}]}}),
@@ -170,14 +173,16 @@ async fn create_get_and_update_with_revisions() {
     assert_eq!(revs[0]["comment"], "add description");
     assert_eq!(revs[0]["author"], "static:ayse");
 
-    let (s, r1) = app.get("/entities/E2/revisions/1").await;
+    let (s, r1) = app.get("/entities/E2/revisions/1?keys=false").await;
     assert_eq!(s, StatusCode::OK);
     assert!(r1.get("descriptions").is_none());
 
     let (_, links) = app.get("/entities/E1/links").await;
     assert_eq!(links["linked_from"], json!(["E2"]));
 
-    let (_, resolved) = app.get("/entities/E2?resolve_labels=true&lang=tr").await;
+    let (_, resolved) = app
+        .get("/entities/E2?resolve_labels=true&lang=tr&keys=false")
+        .await;
     assert_eq!(resolved["referenced_labels"]["E1"]["value"], "insan");
     assert_eq!(resolved["referenced_labels"]["P1"]["value"], "örneği");
 
@@ -293,4 +298,155 @@ async fn bad_requests_and_auth() {
     let (s, body) = app.get("/entities/E404").await;
     assert_eq!(s, StatusCode::NOT_FOUND);
     assert_eq!(body["error"]["code"], "not_found");
+}
+
+#[tokio::test]
+async fn property_keys() {
+    let Some(app) = app().await else { return };
+    let (s, p1) = app
+        .post(
+            "/entities",
+            json!({"kind":"property","datatype":"item","key":"instance_of","labels":{"en":"instance of"}}),
+        )
+        .await;
+    assert_eq!(s, StatusCode::CREATED, "{p1}");
+    assert_eq!(p1["key"], "instance_of");
+    let (s, _) = app
+        .post("/entities", json!({"kind":"property","datatype":"time","key":"start_time","labels":{"en":"start time"}}))
+        .await;
+    assert_eq!(s, StatusCode::CREATED);
+    let (_, _) = app
+        .post("/entities", json!({"kind":"item","labels":{"en":"human"}}))
+        .await;
+
+    // Keys instead of IDs, in statements and qualifiers; stored as IDs.
+    let (s, e2) = app
+        .post(
+            "/entities",
+            json!({"kind":"item","labels":{"en":"Ada Lovelace"},
+                   "statements":{"instance_of":[{"value":{"type":"item","value":"E1"},
+                       "qualifiers":{"start_time":[{"type":"time","value":"1815","precision":"year","calendar":"gregorian"}]}}]}}),
+        )
+        .await;
+    assert_eq!(s, StatusCode::CREATED, "{e2}");
+    assert!(
+        e2["statements"]["instance_of"][0]["qualifiers"]["start_time"].is_array(),
+        "responses name properties by key: {e2}"
+    );
+    let (_, ids) = app.get("/entities/E2?keys=false").await;
+    assert!(
+        ids["statements"]["P1"][0]["qualifiers"]["P2"].is_array(),
+        "stored as IDs: {ids}"
+    );
+
+    let (_, read) = app.get("/entities/E2").await;
+    assert!(
+        read["statements"]["instance_of"][0]["qualifiers"]["start_time"].is_array(),
+        "{read}"
+    );
+
+    // Errors use the names the client wrote.
+    let (s, body) = app
+        .post(
+            "/entities",
+            json!({"kind":"item","statements":{"instance_of":[{"value":{"type":"string","value":"x"}}]}}),
+        )
+        .await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(
+        body["error"]["violations"][0]["path"], "statements.instance_of[0].value",
+        "{body}"
+    );
+
+    // Unknown key; the same property twice.
+    let (s, body) = app
+        .post(
+            "/entities",
+            json!({"kind":"item","statements":{
+                "instance_off":[{"value":{"type":"novalue"}}],
+                "P1":[{"value":{"type":"novalue"}}],
+                "instance_of":[{"value":{"type":"novalue"}}]}}),
+        )
+        .await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY);
+    let codes: Vec<&str> = body["error"]["violations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v["code"].as_str().unwrap())
+        .collect();
+    assert!(codes.contains(&"property_not_found"), "{body}");
+    assert!(codes.contains(&"duplicate_property"), "{body}");
+
+    // Keys are unique, and a renamed key keeps working as an alias.
+    let (s, body) = app
+        .post("/entities", json!({"kind":"property","datatype":"item","key":"instance_of","labels":{"en":"other"}}))
+        .await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(body["error"]["violations"][0]["code"], "key_not_unique");
+    let (s, _) = app
+        .put(
+            "/entities/P1",
+            json!({"base_rev":1,"kind":"property","datatype":"item","key":"is_a","labels":{"en":"instance of"}}),
+        )
+        .await;
+    assert_eq!(s, StatusCode::OK);
+    let (s, _) = app
+        .post("/entities", json!({"kind":"item","statements":{"instance_of":[{"value":{"type":"item","value":"E1"}}]}}))
+        .await;
+    assert_eq!(s, StatusCode::CREATED, "old key still resolves");
+    let (_, read) = app.get("/entities/E2").await;
+    assert!(
+        read["statements"]["is_a"].is_array(),
+        "current key is used on reads: {read}"
+    );
+    let (s, body) = app
+        .post("/entities", json!({"kind":"property","datatype":"item","key":"instance_of","labels":{"en":"another"}}))
+        .await;
+    assert_eq!(
+        s,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "a former key is not reusable: {body}"
+    );
+
+    // A property without a key gets one suggested from its label, made
+    // unique; an update that omits the key keeps it.
+    let (s, p) = app
+        .post(
+            "/entities",
+            json!({"kind":"property","datatype":"string","labels":{"en":"Start-time"}}),
+        )
+        .await;
+    assert_eq!(s, StatusCode::CREATED, "{p}");
+    assert_eq!(p["key"], "start_time_2");
+    let (s, p) = app
+        .post(
+            "/entities",
+            json!({"kind":"property","datatype":"string","labels":{"tr":"Doğum yeri"}}),
+        )
+        .await;
+    assert_eq!(s, StatusCode::CREATED, "{p}");
+    assert_eq!(p["key"], "dogum_yeri");
+    let id = p["id"].as_str().unwrap().to_owned();
+    let (s, p) = app
+        .put(
+            &format!("/entities/{id}"),
+            json!({"base_rev":1,"kind":"property","datatype":"string","labels":{"tr":"Doğum yeri","en":"place of birth"}}),
+        )
+        .await;
+    assert_eq!(s, StatusCode::OK, "{p}");
+    assert_eq!(p["key"], "dogum_yeri");
+
+    // Items have no key; keys have a format.
+    let (s, _) = app
+        .post("/entities", json!({"kind":"item","key":"ada"}))
+        .await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY);
+    let (s, _) = app
+        .post(
+            "/entities",
+            json!({"kind":"property","datatype":"item","key":"P7","labels":{"en":"x"}}),
+        )
+        .await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY);
 }

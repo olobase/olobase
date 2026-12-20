@@ -198,6 +198,9 @@ pub fn entity_triples(entity: &Entity, ctx: &RdfContext) -> Vec<Triple> {
             Term::iri(format!("{OB}{}", datatype_class(dt))),
         );
     }
+    if let Some(key) = &doc.key {
+        g.add(&subject, &format!("{OB}key"), Term::string(key));
+    }
 
     for (lang, text) in &doc.labels {
         g.add(&subject, &format!("{RDFS}label"), Term::lang(text, lang));

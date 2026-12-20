@@ -19,14 +19,27 @@ pub struct PropertyInfo {
     pub datatype: Datatype,
     /// `equivalent_iri` template (external-id properties), for `owl:sameAs`.
     pub equivalent_iri: Option<String>,
+    /// The current key (`instance_of`), if any.
+    pub key: Option<String>,
 }
 
 #[derive(Default)]
 pub struct Catalog {
     properties: RwLock<Arc<HashMap<PropertyId, PropertyInfo>>>,
+    /// Every key ever given to a property, current and former (`property_key`).
+    keys: RwLock<Arc<HashMap<String, PropertyId>>>,
 }
 
 impl Catalog {
+    /// The property a key names (current or former key).
+    pub fn resolve_key(&self, key: &str) -> Option<PropertyId> {
+        self.keys
+            .read()
+            .expect("catalog lock poisoned")
+            .get(key)
+            .copied()
+    }
+
     pub fn get(&self, id: PropertyId) -> Option<PropertyInfo> {
         self.snapshot().get(&id).cloned()
     }
@@ -40,13 +53,15 @@ impl Catalog {
 
     /// Loads every property from the database, replacing the cache.
     pub async fn reload(&self, pool: &PgPool) -> Result<usize, sqlx::Error> {
-        let rows: Vec<(String, Option<String>, Option<String>)> = sqlx::query_as(
-            "SELECT id, datatype, doc->>'equivalent_iri' FROM entity WHERE kind = 'property'",
+        // (id, datatype, equivalent_iri, key)
+        type Row = (String, Option<String>, Option<String>, Option<String>);
+        let rows: Vec<Row> = sqlx::query_as(
+            "SELECT id, datatype, doc->>'equivalent_iri', doc->>'key' FROM entity WHERE kind = 'property'",
         )
         .fetch_all(pool)
         .await?;
         let mut map = HashMap::with_capacity(rows.len());
-        for (id, datatype, equivalent_iri) in rows {
+        for (id, datatype, equivalent_iri, key) in rows {
             let (Ok(id), Some(datatype)) = (id.parse(), datatype) else {
                 continue;
             };
@@ -58,11 +73,21 @@ impl Catalog {
                 PropertyInfo {
                     datatype,
                     equivalent_iri,
+                    key,
                 },
             );
         }
+        let key_rows: Vec<(String, String)> =
+            sqlx::query_as("SELECT key, property_id FROM property_key")
+                .fetch_all(pool)
+                .await?;
+        let keys: HashMap<String, PropertyId> = key_rows
+            .into_iter()
+            .filter_map(|(k, id)| id.parse().ok().map(|id| (k, id)))
+            .collect();
         let n = map.len();
         *self.properties.write().expect("catalog lock poisoned") = Arc::new(map);
+        *self.keys.write().expect("catalog lock poisoned") = Arc::new(keys);
         Ok(n)
     }
 }

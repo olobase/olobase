@@ -11,13 +11,14 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use olobase_core::lang::{fallback_chain, pick};
 use olobase_core::rdf::{RdfContext, entity_triples, to_turtle};
-use olobase_core::{Entity, EntityDoc, EntityId, LangTag, PropertyId, referenced_ids};
+use olobase_core::{Entity, EntityDoc, EntityId, EntityKind, LangTag, PropertyId, referenced_ids};
 use serde::Deserialize;
 use serde_json::json;
 
 use crate::AppState;
 use crate::auth::{Actor, AuthError};
 use crate::error::ApiError;
+use crate::keys;
 use crate::store::{self, WriteInput};
 
 pub fn router(state: Arc<AppState>) -> Router {
@@ -54,7 +55,12 @@ fn parse_json<T: for<'de> Deserialize<'de>>(body: &Bytes) -> Result<T, ApiError>
         .map_err(|e| ApiError::BadRequest(format!("invalid request body: {e}")))
 }
 
-fn parse_write(body: &Bytes) -> Result<WriteRequest, ApiError> {
+/// Parses a write body and resolves property keys to IDs. The returned
+/// [`WrittenKeys`](keys::WrittenKeys) put the client's names back into error paths.
+async fn parse_write(
+    state: &AppState,
+    body: &Bytes,
+) -> Result<(WriteRequest, keys::WrittenKeys), ApiError> {
     let mut obj: serde_json::Map<String, serde_json::Value> = parse_json(body)?;
     fn take<T: for<'de> Deserialize<'de>>(
         obj: &mut serde_json::Map<String, serde_json::Value>,
@@ -70,14 +76,18 @@ fn parse_write(body: &Bytes) -> Result<WriteRequest, ApiError> {
     let id = take(&mut obj, "id")?;
     let base_rev = take(&mut obj, "base_rev")?;
     let comment = take(&mut obj, "comment")?;
+    let written = keys::resolve(&state.pool, &state.catalog, &mut obj).await?;
     let doc = serde_json::from_value(serde_json::Value::Object(obj))
         .map_err(|e| ApiError::BadRequest(format!("invalid request body: {e}")))?;
-    Ok(WriteRequest {
-        id,
-        base_rev,
-        comment,
-        doc,
-    })
+    Ok((
+        WriteRequest {
+            id,
+            base_rev,
+            comment,
+            doc,
+        },
+        written,
+    ))
 }
 
 fn parse_id(s: &str) -> Result<EntityId, ApiError> {
@@ -144,11 +154,12 @@ async fn health(State(state): State<Arc<AppState>>) -> Response {
 
 async fn create(
     State(state): State<Arc<AppState>>,
+    Query(params): Query<KeysParam>,
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<Response, ApiError> {
     let actor = require_actor(&state, &headers)?;
-    let req = parse_write(&body)?;
+    let (req, written) = parse_write(&state, &body).await?;
     if req.id.is_some() || req.base_rev.is_some() {
         return Err(ApiError::violation(
             "id",
@@ -166,8 +177,14 @@ async fn create(
             actor: &actor,
         },
     )
-    .await?;
-    let mut res = (StatusCode::CREATED, Json(&entity)).into_response();
+    .await
+    .map_err(|e| written.rewrite(e))?;
+    refresh_catalog(&state, &entity).await?;
+    let mut res = (
+        StatusCode::CREATED,
+        Json(entity_body(&entity, &state, &params)?),
+    )
+        .into_response();
     if let Ok(v) = HeaderValue::from_str(&format!("/entities/{}", entity.id)) {
         res.headers_mut().insert(header::LOCATION, v);
     }
@@ -177,12 +194,13 @@ async fn create(
 async fn update(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
+    Query(params): Query<KeysParam>,
     headers: HeaderMap,
     body: Bytes,
-) -> Result<Json<Entity>, ApiError> {
+) -> Result<Json<serde_json::Value>, ApiError> {
     let actor = require_actor(&state, &headers)?;
     let id = parse_id(&id)?;
-    let req = parse_write(&body)?;
+    let (req, written) = parse_write(&state, &body).await?;
     if req.id.is_some_and(|body_id| body_id != id) {
         return Err(ApiError::violation(
             "id",
@@ -202,8 +220,10 @@ async fn update(
             actor: &actor,
         },
     )
-    .await?;
-    Ok(Json(entity))
+    .await
+    .map_err(|e| written.rewrite(e))?;
+    refresh_catalog(&state, &entity).await?;
+    Ok(Json(entity_body(&entity, &state, &params)?))
 }
 
 #[derive(Deserialize)]
@@ -215,6 +235,42 @@ struct ReadParams {
     /// Add the labels of referenced entities.
     #[serde(default)]
     resolve_labels: bool,
+    /// Name properties by their key (`instance_of`); `keys=false` gives IDs.
+    #[serde(default = "yes")]
+    keys: bool,
+}
+
+#[derive(Deserialize)]
+struct KeysParam {
+    #[serde(default = "yes")]
+    keys: bool,
+}
+
+/// A property write changes keys and datatypes: reload this replica's catalog
+/// now, so the response and the next request see it (other replicas follow
+/// through NOTIFY).
+async fn refresh_catalog(state: &AppState, entity: &Entity) -> Result<(), ApiError> {
+    if entity.doc.kind == EntityKind::Property {
+        state.catalog.reload(&state.pool).await?;
+    }
+    Ok(())
+}
+
+fn yes() -> bool {
+    true
+}
+
+/// Serializes a written entity, naming properties by key unless `keys=false`.
+fn entity_body(
+    entity: &Entity,
+    state: &AppState,
+    params: &KeysParam,
+) -> Result<serde_json::Value, ApiError> {
+    let mut body = serde_json::to_value(entity)?;
+    if params.keys {
+        keys::apply(&mut body, &state.catalog);
+    }
+    Ok(body)
 }
 
 /// `GET /entities/{id}` (JSON) and `GET /entities/{id}.ttl` (Turtle).
@@ -264,6 +320,9 @@ async fn read(
             .collect();
         body["referenced_labels"] = json!(resolved);
     }
+    if params.keys {
+        keys::apply(&mut body, &state.catalog);
+    }
     Ok(Json(body).into_response())
 }
 
@@ -304,12 +363,16 @@ async fn history(
 async fn revision(
     State(state): State<Arc<AppState>>,
     Path((id, rev)): Path<(String, u64)>,
+    Query(params): Query<KeysParam>,
 ) -> Result<Response, ApiError> {
     let eid = parse_id(&id)?;
     let (entity, info) = store::revision(&state.pool, eid, rev)
         .await?
         .ok_or_else(|| ApiError::NotFound(format!("{id} revision {rev}")))?;
     let mut body = serde_json::to_value(&entity)?;
+    if params.keys {
+        keys::apply(&mut body, &state.catalog);
+    }
     body["revision"] = serde_json::to_value(&info)?;
     Ok(Json(body).into_response())
 }
@@ -365,7 +428,7 @@ async fn validate(
     Query(params): Query<ValidateParams>,
     body: Bytes,
 ) -> Result<Response, ApiError> {
-    let req = parse_write(&body)?;
+    let (req, written) = parse_write(&state, &body).await?;
     let existing = params.for_id.as_deref().map(parse_id).transpose()?;
     store::check(
         &state.pool,
@@ -374,7 +437,8 @@ async fn validate(
         &req.doc,
         existing,
     )
-    .await?;
+    .await
+    .map_err(|e| written.rewrite(e))?;
     Ok(Json(json!({ "valid": true })).into_response())
 }
 

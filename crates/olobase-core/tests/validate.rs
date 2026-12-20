@@ -88,7 +88,7 @@ fn statement_id_is_reported() {
 #[test]
 fn kind_and_datatype() {
     assert_eq!(
-        errors(json!({ "kind": "property" })),
+        errors(json!({ "kind": "property", "key": "p_x" })),
         [("datatype".into(), "missing_datatype")]
     );
     assert_eq!(
@@ -97,19 +97,19 @@ fn kind_and_datatype() {
     );
     assert_eq!(
         errors(
-            json!({ "kind": "property", "datatype": "string", "formatter_url": "https://x.org/$1" })
+            json!({ "kind": "property", "key": "p_x", "datatype": "string", "formatter_url": "https://x.org/$1" })
         ),
         [("formatter_url".into(), "unexpected_field")]
     );
     assert_eq!(
         errors(
-            json!({ "kind": "property", "datatype": "external_id", "equivalent_iri": "http://www.wikidata.org/entity/" })
+            json!({ "kind": "property", "key": "p_x", "datatype": "external_id", "equivalent_iri": "http://www.wikidata.org/entity/" })
         ),
         [("equivalent_iri".into(), "invalid_url_template")]
     );
     assert!(
         errors(json!({
-            "kind": "property", "datatype": "external_id",
+            "kind": "property", "key": "p_x", "datatype": "external_id",
             "formatter_url": "https://www.wikidata.org/wiki/$1",
             "equivalent_iri": "http://www.wikidata.org/entity/$1"
         }))
@@ -270,4 +270,77 @@ fn time_formats() {
             "`{value}` {p:?} should be rejected"
         );
     }
+}
+
+#[test]
+fn property_keys() {
+    use olobase_core::validate::is_valid_key;
+    for ok in [
+        "instance_of",
+        "p",
+        "date_of_birth",
+        "wikidata_id",
+        "p1x",
+        "e_7",
+        "x2",
+    ] {
+        assert!(is_valid_key(ok), "{ok}");
+    }
+    for bad in [
+        "",
+        "Instance_of",
+        "1abc",
+        "_x",
+        "instance-of",
+        "instance of",
+        "p12",
+        "e7",
+        "ö",
+    ] {
+        assert!(!is_valid_key(bad), "{bad}");
+    }
+    assert!(!is_valid_key(&"a".repeat(65)));
+}
+
+#[test]
+fn suggested_keys() {
+    use olobase_core::validate::suggest_key;
+    use std::collections::BTreeMap;
+    let labels = |pairs: &[(&str, &str)]| -> BTreeMap<olobase_core::LangTag, String> {
+        pairs
+            .iter()
+            .map(|(l, v)| (l.parse().unwrap(), v.to_string()))
+            .collect()
+    };
+    assert_eq!(
+        suggest_key(&labels(&[("en", "instance of"), ("tr", "örneği")])).as_deref(),
+        Some("instance_of")
+    );
+    assert_eq!(
+        suggest_key(&labels(&[("tr", "doğum tarihi")])).as_deref(),
+        Some("dogum_tarihi")
+    );
+    assert_eq!(
+        suggest_key(&labels(&[("tr", "İl / ilçe")])).as_deref(),
+        Some("il_ilce")
+    );
+    assert_eq!(
+        suggest_key(&labels(&[("de", "Straße (Name)")])).as_deref(),
+        Some("strasse_name")
+    );
+    assert_eq!(
+        suggest_key(&labels(&[("en", "ISBN-13")])).as_deref(),
+        Some("isbn_13")
+    );
+    assert_eq!(
+        suggest_key(&labels(&[("en", "2nd author")])).as_deref(),
+        Some("p_2nd_author")
+    );
+    assert_eq!(
+        suggest_key(&labels(&[("en", "P12")])),
+        None,
+        "looks like an ID"
+    );
+    assert_eq!(suggest_key(&labels(&[("ja", "著者")])), None);
+    assert_eq!(suggest_key(&labels(&[])), None);
 }

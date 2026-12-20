@@ -8,6 +8,7 @@ pub mod auth;
 pub mod catalog;
 pub mod config;
 pub mod error;
+pub mod keys;
 pub mod qlever;
 pub mod sparql;
 pub mod store;

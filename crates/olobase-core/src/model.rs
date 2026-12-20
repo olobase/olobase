@@ -422,6 +422,12 @@ pub struct EntityDoc {
     /// Properties only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub datatype: Option<Datatype>,
+    /// Properties only: a stable, language-independent name for programs,
+    /// e.g. `instance_of`. Clients may write it instead of the ID in
+    /// `statements`, `qualifiers` and `references`; the server stores IDs.
+    /// See [`is_valid_key`](crate::validate::is_valid_key).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<String>,
     /// External-id properties only, e.g. `https://www.wikidata.org/wiki/$1`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub formatter_url: Option<String>,

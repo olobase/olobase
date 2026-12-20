@@ -4,7 +4,7 @@
 //! validate"), then update `entity`, add a `revision`, rebuild `term`,
 //! `entity_link` and `external_id`, and append to `change_log` (outbox).
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use chrono::{DateTime, Utc};
 use olobase_core::lang::normalize;
@@ -187,6 +187,9 @@ pub async fn check(
         .as_ref()
         .map(|s| statement_index(&s.doc))
         .unwrap_or_default();
+    let mut doc = doc.clone();
+    fill_key(&mut tx, &mut doc, stored.as_ref().map(|s| &s.doc)).await?;
+    let doc = &doc;
     let mut errors = validation_errors(&mut tx, catalog, vconfig, doc, stored_statements).await?;
     errors.extend(term_uniqueness(&mut tx, doc, existing).await?);
     tx.rollback().await?;
@@ -201,6 +204,38 @@ pub async fn check(
 // Writes
 // ---------------------------------------------------------------------------
 
+/// Every property has a key. If the document has none, the stored key is
+/// kept (a key is never removed); a new property gets one suggested from its
+/// labels (`instance of` → `instance_of`), made unique with `_2`, `_3`, ….
+async fn fill_key(
+    tx: &mut Transaction<'_, Postgres>,
+    doc: &mut EntityDoc,
+    stored: Option<&EntityDoc>,
+) -> Result<(), ApiError> {
+    if doc.kind != EntityKind::Property || doc.key.is_some() {
+        return Ok(());
+    }
+    if let Some(key) = stored.and_then(|s| s.key.clone()) {
+        doc.key = Some(key);
+        return Ok(());
+    }
+    let base =
+        olobase_core::validate::suggest_key(&doc.labels).unwrap_or_else(|| "property".into());
+    let taken: Vec<(String,)> = sqlx::query_as(
+        "SELECT key FROM property_key WHERE key = $1 OR left(key, length($1) + 1) = $1 || '_'",
+    )
+    .bind(&base)
+    .fetch_all(&mut **tx)
+    .await?;
+    let taken: HashSet<String> = taken.into_iter().map(|(k,)| k).collect();
+    let key = std::iter::once(base.clone())
+        .chain((2..).map(|n| format!("{base}_{n}")))
+        .find(|k| !taken.contains(k))
+        .expect("an unbounded sequence has a free key");
+    doc.key = Some(key);
+    Ok(())
+}
+
 pub async fn create_entity(
     pool: &PgPool,
     catalog: &Catalog,
@@ -210,14 +245,15 @@ pub async fn create_entity(
     check_comment(&input.comment)?;
     let mut tx = pool.begin().await?;
 
-    let mut errors =
-        validation_errors(&mut tx, catalog, vconfig, &input.doc, HashMap::new()).await?;
-    errors.extend(term_uniqueness(&mut tx, &input.doc, None).await?);
+    let mut doc = input.doc;
+    fill_key(&mut tx, &mut doc, None).await?;
+    let mut errors = validation_errors(&mut tx, catalog, vconfig, &doc, HashMap::new()).await?;
+    errors.extend(term_uniqueness(&mut tx, &doc, None).await?);
     if !errors.is_empty() {
         return Err(ApiError::Validation(errors));
     }
 
-    let (seq, prefix) = match input.doc.kind {
+    let (seq, prefix) = match doc.kind {
         EntityKind::Item => ("item_id_seq", "E"),
         EntityKind::Property => ("property_id_seq", "P"),
     };
@@ -228,7 +264,6 @@ pub async fn create_entity(
         .parse()
         .expect("sequence values are positive");
 
-    let mut doc = input.doc;
     assign_statement_ids(&mut doc);
     let doc_json = serde_json::to_value(&doc)?;
 
@@ -298,20 +333,21 @@ pub async fn update_entity(
         return Err(ApiError::Validation(immutable));
     }
 
+    let mut doc = input.doc;
+    fill_key(&mut tx, &mut doc, Some(&stored.doc)).await?;
     let mut errors = validation_errors(
         &mut tx,
         catalog,
         vconfig,
-        &input.doc,
+        &doc,
         statement_index(&stored.doc),
     )
     .await?;
-    errors.extend(term_uniqueness(&mut tx, &input.doc, Some(id)).await?);
+    errors.extend(term_uniqueness(&mut tx, &doc, Some(id)).await?);
     if !errors.is_empty() {
         return Err(ApiError::Validation(errors));
     }
 
-    let mut doc = input.doc;
     assign_statement_ids(&mut doc);
     if doc == stored.doc {
         // Null edit: nothing changed, no new revision.
@@ -427,6 +463,23 @@ async fn term_uniqueness(
                     other,
                 ));
             }
+            // A key, once given to a property, names it for good (also after a
+            // rename), so it is checked against every key ever used.
+            if let Some(key) = &doc.key {
+                let owner: Option<(String,)> =
+                    sqlx::query_as("SELECT property_id FROM property_key WHERE key = $1")
+                        .bind(key)
+                        .fetch_optional(&mut **tx)
+                        .await?;
+                if let Some((other,)) = owner.filter(|(o,)| *o != self_id) {
+                    errors.push(uniqueness_error(
+                        "key".into(),
+                        "key_not_unique",
+                        format!("the key `{key}` belongs to property {other}"),
+                        other,
+                    ));
+                }
+            }
         }
         EntityKind::Item => {
             let mut langs = Vec::new();
@@ -489,6 +542,29 @@ async fn write_derived(
     .bind(comment)
     .execute(&mut **tx)
     .await?;
+
+    // Property key: added to the keys of this property; former keys stay.
+    // The check before validation covers the normal case; this one covers a
+    // concurrent write that took the key in the meantime.
+    if let Some(key) = &doc.key {
+        sqlx::query("INSERT INTO property_key (key, property_id) VALUES ($1, $2) ON CONFLICT (key) DO NOTHING")
+            .bind(key)
+            .bind(&id_str)
+            .execute(&mut **tx)
+            .await?;
+        let (owner,): (String,) =
+            sqlx::query_as("SELECT property_id FROM property_key WHERE key = $1")
+                .bind(key)
+                .fetch_one(&mut **tx)
+                .await?;
+        if owner != id_str {
+            return Err(ApiError::violation(
+                "key",
+                "key_not_unique",
+                format!("the key `{key}` belongs to property {owner}"),
+            ));
+        }
+    }
 
     if replace {
         for table in ["term", "external_id"] {
