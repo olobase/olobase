@@ -9,8 +9,8 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use chrono::{DateTime, Utc};
 use olobase_core::lang::normalize;
 use olobase_core::{
-    Datatype, Entity, EntityDoc, EntityId, EntityKind, PropertyId, Rank, Resolved, StatementId,
-    ValidationConfig, ValidationError, Value, referenced_ids, validate,
+    Datatype, Entity, EntityDoc, EntityId, EntityKind, LangTag, PropertyId, Rank, Resolved,
+    StatementId, ValidationConfig, ValidationError, Value, referenced_ids, validate,
 };
 use serde::Serialize;
 use sqlx::{PgPool, Postgres, Transaction};
@@ -19,6 +19,7 @@ use uuid::Uuid;
 use crate::auth::Actor;
 use crate::catalog::{CHANNEL, Catalog};
 use crate::error::ApiError;
+use crate::keys::NewProperty;
 
 /// Maximum length of a change comment.
 pub const MAX_COMMENT_LEN: usize = 500;
@@ -27,6 +28,37 @@ pub struct WriteInput<'a> {
     pub doc: EntityDoc,
     pub comment: Option<String>,
     pub actor: &'a Actor,
+    pub new_properties: NewProperties<'a>,
+}
+
+/// Properties to create together with a write, because it uses their keys.
+#[derive(Clone, Copy)]
+pub struct NewProperties<'a> {
+    pub list: &'a [NewProperty],
+    /// Language of the label made from the key.
+    pub lang: &'a LangTag,
+}
+
+impl NewProperties<'_> {
+    /// `part_of` → a property labelled "part of".
+    fn doc(&self, p: &NewProperty) -> EntityDoc {
+        EntityDoc {
+            kind: EntityKind::Property,
+            datatype: Some(p.datatype),
+            key: Some(p.key.clone()),
+            formatter_url: None,
+            equivalent_iri: None,
+            labels: [(self.lang.clone(), key_label(&p.key))].into(),
+            descriptions: Default::default(),
+            aliases: Default::default(),
+            statements: Default::default(),
+        }
+    }
+}
+
+fn key_label(key: &str) -> String {
+    let words: Vec<&str> = key.split('_').filter(|w| !w.is_empty()).collect();
+    words.join(" ")
 }
 
 // ---------------------------------------------------------------------------
@@ -173,6 +205,7 @@ pub async fn check(
     vconfig: &ValidationConfig,
     doc: &EntityDoc,
     existing: Option<EntityId>,
+    new: NewProperties<'_>,
 ) -> Result<(), ApiError> {
     let mut tx = pool.begin().await?;
     let stored = match existing {
@@ -190,7 +223,8 @@ pub async fn check(
     let mut doc = doc.clone();
     fill_key(&mut tx, &mut doc, stored.as_ref().map(|s| &s.doc)).await?;
     let doc = &doc;
-    let mut errors = validation_errors(&mut tx, catalog, vconfig, doc, stored_statements).await?;
+    let mut errors =
+        validation_errors(&mut tx, catalog, vconfig, doc, stored_statements, new).await?;
     errors.extend(term_uniqueness(&mut tx, doc, existing).await?);
     tx.rollback().await?;
     if errors.is_empty() {
@@ -247,7 +281,15 @@ pub async fn create_entity(
 
     let mut doc = input.doc;
     fill_key(&mut tx, &mut doc, None).await?;
-    let mut errors = validation_errors(&mut tx, catalog, vconfig, &doc, HashMap::new()).await?;
+    let mut errors = validation_errors(
+        &mut tx,
+        catalog,
+        vconfig,
+        &doc,
+        HashMap::new(),
+        input.new_properties,
+    )
+    .await?;
     errors.extend(term_uniqueness(&mut tx, &doc, None).await?);
     if !errors.is_empty() {
         return Err(ApiError::Validation(errors));
@@ -265,15 +307,8 @@ pub async fn create_entity(
         .expect("sequence values are positive");
 
     assign_statement_ids(&mut doc);
-    let doc_json = serde_json::to_value(&doc)?;
-
-    sqlx::query("INSERT INTO entity (id, kind, datatype, rev, doc) VALUES ($1, $2, $3, 1, $4)")
-        .bind(id.to_string())
-        .bind(kind_str(doc.kind))
-        .bind(doc.datatype.map(datatype_str))
-        .bind(&doc_json)
-        .execute(&mut *tx)
-        .await?;
+    let mut written = create_properties(&mut tx, input.new_properties, input.actor, id).await?;
+    let doc_json = insert_entity(&mut tx, id, &doc).await?;
     write_derived(
         &mut tx,
         id,
@@ -285,6 +320,8 @@ pub async fn create_entity(
         false,
     )
     .await?;
+    written.push((id, 1));
+    append_outbox(&mut tx, &written).await?;
     tx.commit().await.map_err(map_constraint)?;
     Ok(Entity { id, rev: 1, doc })
 }
@@ -341,6 +378,7 @@ pub async fn update_entity(
         vconfig,
         &doc,
         statement_index(&stored.doc),
+        input.new_properties,
     )
     .await?;
     errors.extend(term_uniqueness(&mut tx, &doc, Some(id)).await?);
@@ -354,6 +392,7 @@ pub async fn update_entity(
         tx.rollback().await?;
         return Ok(stored);
     }
+    let mut written = create_properties(&mut tx, input.new_properties, input.actor, id).await?;
     let rev = stored.rev + 1;
     let doc_json = serde_json::to_value(&doc)?;
     sqlx::query("UPDATE entity SET rev = $2, doc = $3, updated_at = now() WHERE id = $1")
@@ -373,6 +412,8 @@ pub async fn update_entity(
         true,
     )
     .await?;
+    written.push((id, rev));
+    append_outbox(&mut tx, &written).await?;
     tx.commit().await.map_err(map_constraint)?;
     Ok(Entity { id, rev, doc })
 }
@@ -398,6 +439,7 @@ async fn validation_errors(
     vconfig: &ValidationConfig,
     doc: &EntityDoc,
     stored_statements: HashMap<StatementId, PropertyId>,
+    new: NewProperties<'_>,
 ) -> Result<Vec<ValidationError>, ApiError> {
     let refs = referenced_ids(doc);
     let ids: Vec<String> = refs.all().iter().map(ToString::to_string).collect();
@@ -426,7 +468,125 @@ async fn validation_errors(
         }
         resolved.entities.insert(id);
     }
-    Ok(validate(doc, vconfig, &resolved).err().unwrap_or_default())
+    // Properties this write creates count as existing.
+    for p in new.list {
+        resolved.properties.insert(p.id, p.datatype);
+        resolved.entities.insert(p.id.into());
+    }
+    let mut errors = validate(doc, vconfig, &resolved).err().unwrap_or_default();
+    errors.extend(new_property_errors(tx, doc, new).await?);
+    Ok(errors)
+}
+
+/// The label made from a new key must be free, like any property label: in the
+/// database, among the other new properties, and in `doc` itself.
+async fn new_property_errors(
+    tx: &mut Transaction<'_, Postgres>,
+    doc: &EntityDoc,
+    new: NewProperties<'_>,
+) -> Result<Vec<ValidationError>, ApiError> {
+    if new.list.is_empty() {
+        return Ok(Vec::new());
+    }
+    let norms: Vec<String> = new
+        .list
+        .iter()
+        .map(|p| normalize(&key_label(&p.key), new.lang))
+        .collect();
+    let rows: Vec<(String, String)> = sqlx::query_as(
+        "SELECT norm, entity_id FROM term
+         WHERE kind = 'label' AND entity_kind = 'property' AND lang = $1 AND norm = ANY($2)",
+    )
+    .bind(new.lang.to_string())
+    .bind(&norms)
+    .fetch_all(&mut **tx)
+    .await?;
+    let owners: HashMap<String, String> = rows.into_iter().collect();
+    let own_label = (doc.kind == EntityKind::Property)
+        .then(|| doc.labels.get(new.lang).map(|l| normalize(l, new.lang)))
+        .flatten();
+
+    let mut errors = Vec::new();
+    let mut seen: HashMap<&str, &str> = HashMap::new();
+    for (p, norm) in new.list.iter().zip(&norms) {
+        let label = key_label(&p.key);
+        if let Some(other) = owners.get(norm) {
+            errors.push(uniqueness_error(
+                p.path.clone(),
+                "property_label_not_unique",
+                format!(
+                    "cannot create property `{}`: {other} already has the label \"{label}\"",
+                    p.key
+                ),
+                other.clone(),
+            ));
+        } else if doc.key.as_deref() == Some(&p.key) || own_label.as_ref() == Some(norm) {
+            errors.push(ValidationError {
+                path: p.path.clone(),
+                statement_id: None,
+                code: "property_not_found",
+                message: format!(
+                    "`{}` is the property being written; it can be used once it exists",
+                    p.key
+                ),
+                params: Default::default(),
+            });
+        } else if let Some(first) = seen.insert(norm, &p.key) {
+            errors.push(ValidationError {
+                path: p.path.clone(),
+                statement_id: None,
+                code: "property_label_not_unique",
+                message: format!("the new keys `{first}` and `{}` are too similar", p.key),
+                params: Default::default(),
+            });
+        }
+    }
+    Ok(errors)
+}
+
+/// Creates the planned properties, each with its own first revision. Returns
+/// their outbox entries.
+async fn create_properties(
+    tx: &mut Transaction<'_, Postgres>,
+    new: NewProperties<'_>,
+    actor: &Actor,
+    used_by: EntityId,
+) -> Result<Vec<(EntityId, u64)>, ApiError> {
+    let comment = format!("created automatically for {used_by}");
+    let mut written = Vec::with_capacity(new.list.len());
+    for p in new.list {
+        let id = EntityId::from(p.id);
+        let doc = new.doc(p);
+        let doc_json = insert_entity(tx, id, &doc).await?;
+        write_derived(tx, id, 1, &doc, &doc_json, actor, Some(&comment), false)
+            .await
+            .map_err(|e| match e {
+                // Another write created the key after this one looked it up.
+                ApiError::Validation(v) if v.iter().any(|v| v.code == "key_not_unique") => {
+                    ApiError::KeyConflict(p.key.clone())
+                }
+                other => other,
+            })?;
+        written.push((id, 1));
+    }
+    Ok(written)
+}
+
+/// Inserts the `entity` row of a new entity; returns the stored document.
+async fn insert_entity(
+    tx: &mut Transaction<'_, Postgres>,
+    id: EntityId,
+    doc: &EntityDoc,
+) -> Result<serde_json::Value, ApiError> {
+    let doc_json = serde_json::to_value(doc)?;
+    sqlx::query("INSERT INTO entity (id, kind, datatype, rev, doc) VALUES ($1, $2, $3, 1, $4)")
+        .bind(id.to_string())
+        .bind(kind_str(doc.kind))
+        .bind(doc.datatype.map(datatype_str))
+        .bind(&doc_json)
+        .execute(&mut **tx)
+        .await?;
+    Ok(doc_json)
 }
 
 /// Term rules that need the database: property labels are unique per
@@ -518,7 +678,8 @@ async fn term_uniqueness(
     Ok(errors)
 }
 
-/// Rebuilds the derived rows of an entity and appends to the outbox.
+/// Adds the revision and rebuilds the derived rows of an entity. The caller
+/// finishes with [`append_outbox`].
 #[allow(clippy::too_many_arguments)]
 async fn write_derived(
     tx: &mut Transaction<'_, Postgres>,
@@ -608,7 +769,8 @@ async fn write_derived(
     .bind(&values)
     .bind(&norms)
     .execute(&mut **tx)
-    .await?;
+    .await
+    .map_err(map_constraint)?;
 
     // entity_link: every referenced entity, property keys included.
     let links: Vec<String> = referenced_ids(doc)
@@ -643,29 +805,44 @@ async fn write_derived(
     .execute(&mut **tx)
     .await?;
 
-    // Outbox (rule 2) and property cache notification (delivered on commit).
-    // The lock makes `seq` order equal commit order: it is held from here to
-    // commit, so a smaller seq can never become visible after a larger one
-    // (the sync worker would otherwise skip it for good). Taken last, so
-    // writers only serialize for the final insert + commit.
+    Ok(())
+}
+
+/// Outbox (rule 2) and notifications (delivered on commit) for every entity
+/// the transaction wrote.
+///
+/// Must come last. The lock makes `seq` order equal commit order: it is held
+/// from here to commit, so a smaller seq can never become visible after a
+/// larger one (the sync worker would otherwise skip it for good). Waiting for
+/// another row lock while holding it could deadlock with a writer that has
+/// that row and waits here.
+async fn append_outbox(
+    tx: &mut Transaction<'_, Postgres>,
+    written: &[(EntityId, u64)],
+) -> Result<(), ApiError> {
+    let ids: Vec<String> = written.iter().map(|(id, _)| id.to_string()).collect();
+    let revs: Vec<i64> = written.iter().map(|(_, rev)| *rev as i64).collect();
+    let properties: Vec<String> = written
+        .iter()
+        .filter(|(id, _)| id.kind() == EntityKind::Property)
+        .map(|(id, _)| id.to_string())
+        .collect();
     sqlx::query("SELECT pg_advisory_xact_lock($1)")
         .bind(OUTBOX_LOCK)
         .execute(&mut **tx)
         .await?;
-    sqlx::query("INSERT INTO change_log (entity_id, rev) VALUES ($1, $2)")
-        .bind(&id_str)
-        .bind(rev as i64)
-        .execute(&mut **tx)
-        .await?;
-    sqlx::query("SELECT pg_notify($1, $2)")
-        .bind(crate::sync::CHANNEL)
-        .bind(&id_str)
-        .execute(&mut **tx)
-        .await?;
-    if doc.kind == EntityKind::Property {
-        sqlx::query("SELECT pg_notify($1, $2)")
-            .bind(CHANNEL)
-            .bind(&id_str)
+    sqlx::query(
+        "INSERT INTO change_log (entity_id, rev)
+         SELECT id, rev FROM UNNEST($1::text[], $2::bigint[]) WITH ORDINALITY AS x(id, rev, n) ORDER BY n",
+    )
+    .bind(&ids)
+    .bind(&revs)
+    .execute(&mut **tx)
+    .await?;
+    for (channel, ids) in [(crate::sync::CHANNEL, &ids), (CHANNEL, &properties)] {
+        sqlx::query("SELECT pg_notify($1, id) FROM UNNEST($2::text[]) AS x(id)")
+            .bind(channel)
+            .bind(ids)
             .execute(&mut **tx)
             .await?;
     }

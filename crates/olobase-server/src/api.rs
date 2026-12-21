@@ -18,8 +18,8 @@ use serde_json::json;
 use crate::AppState;
 use crate::auth::{Actor, AuthError};
 use crate::error::ApiError;
-use crate::keys;
-use crate::store::{self, WriteInput};
+use crate::keys::{self, NewProperty, OnUnknown, ResolvedKeys};
+use crate::store::{self, NewProperties, WriteInput};
 
 pub fn router(state: Arc<AppState>) -> Router {
     Router::new()
@@ -55,12 +55,18 @@ fn parse_json<T: for<'de> Deserialize<'de>>(body: &Bytes) -> Result<T, ApiError>
         .map_err(|e| ApiError::BadRequest(format!("invalid request body: {e}")))
 }
 
+/// Attempts of a write that lost a race for a new property key. Each retry
+/// finds the key that the other write created.
+const KEY_CONFLICT_ATTEMPTS: usize = 5;
+
 /// Parses a write body and resolves property keys to IDs. The returned
-/// [`WrittenKeys`](keys::WrittenKeys) put the client's names back into error paths.
+/// [`ResolvedKeys`] put the client's names back into error paths and list the
+/// properties to create.
 async fn parse_write(
     state: &AppState,
     body: &Bytes,
-) -> Result<(WriteRequest, keys::WrittenKeys), ApiError> {
+    on_unknown: OnUnknown,
+) -> Result<(WriteRequest, ResolvedKeys), ApiError> {
     let mut obj: serde_json::Map<String, serde_json::Value> = parse_json(body)?;
     fn take<T: for<'de> Deserialize<'de>>(
         obj: &mut serde_json::Map<String, serde_json::Value>,
@@ -76,7 +82,12 @@ async fn parse_write(
     let id = take(&mut obj, "id")?;
     let base_rev = take(&mut obj, "base_rev")?;
     let comment = take(&mut obj, "comment")?;
-    let written = keys::resolve(&state.pool, &state.catalog, &mut obj).await?;
+    let on_unknown = if state.create_properties {
+        on_unknown
+    } else {
+        OnUnknown::Reject
+    };
+    let resolved = keys::resolve(&state.pool, &state.catalog, &mut obj, on_unknown).await?;
     let doc = serde_json::from_value(serde_json::Value::Object(obj))
         .map_err(|e| ApiError::BadRequest(format!("invalid request body: {e}")))?;
     Ok((
@@ -86,8 +97,21 @@ async fn parse_write(
             comment,
             doc,
         },
-        written,
+        resolved,
     ))
+}
+
+/// The language of labels made from keys: the first fallback language the
+/// installation accepts.
+fn key_label_lang(state: &AppState) -> LangTag {
+    let accepted = &state.validation.languages;
+    state
+        .fallback
+        .iter()
+        .find(|l| accepted.is_empty() || accepted.contains(l))
+        .or_else(|| accepted.iter().next())
+        .cloned()
+        .unwrap_or_else(|| "en".parse().expect("valid language tag"))
 }
 
 fn parse_id(s: &str) -> Result<EntityId, ApiError> {
@@ -159,30 +183,10 @@ async fn create(
     body: Bytes,
 ) -> Result<Response, ApiError> {
     let actor = require_actor(&state, &headers)?;
-    let (req, written) = parse_write(&state, &body).await?;
-    if req.id.is_some() || req.base_rev.is_some() {
-        return Err(ApiError::violation(
-            "id",
-            "unexpected_field",
-            "ids and base_rev are assigned by the server on create",
-        ));
-    }
-    let entity = store::create_entity(
-        &state.pool,
-        &state.catalog,
-        &state.validation,
-        WriteInput {
-            doc: req.doc,
-            comment: req.comment,
-            actor: &actor,
-        },
-    )
-    .await
-    .map_err(|e| written.rewrite(e))?;
-    refresh_catalog(&state, &entity).await?;
+    let (entity, created) = write(&state, None, &actor, &body).await?;
     let mut res = (
         StatusCode::CREATED,
-        Json(entity_body(&entity, &state, &params)?),
+        Json(entity_body(&entity, &created, &state, &params)?),
     )
         .into_response();
     if let Ok(v) = HeaderValue::from_str(&format!("/entities/{}", entity.id)) {
@@ -200,30 +204,76 @@ async fn update(
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let actor = require_actor(&state, &headers)?;
     let id = parse_id(&id)?;
-    let (req, written) = parse_write(&state, &body).await?;
-    if req.id.is_some_and(|body_id| body_id != id) {
-        return Err(ApiError::violation(
-            "id",
-            "id_mismatch",
-            "the id in the body does not match the URL",
-        ));
+    let (entity, created) = write(&state, Some(id), &actor, &body).await?;
+    Ok(Json(entity_body(&entity, &created, &state, &params)?))
+}
+
+/// Creates an entity (`id` is `None`) or updates one, together with the
+/// properties it needs. Returns the entity and the properties created.
+async fn write(
+    state: &AppState,
+    id: Option<EntityId>,
+    actor: &Actor,
+    body: &Bytes,
+) -> Result<(Entity, Vec<NewProperty>), ApiError> {
+    let mut attempt = 1;
+    let (entity, created) = loop {
+        match try_write(state, id, actor, body).await {
+            Err(ApiError::KeyConflict(_)) if attempt < KEY_CONFLICT_ATTEMPTS => attempt += 1,
+            result => break result?,
+        }
+    };
+    // A property write changes keys and datatypes: reload this replica's
+    // catalog now, so the response and the next request see it (other
+    // replicas follow through NOTIFY).
+    if entity.doc.kind == EntityKind::Property || !created.is_empty() {
+        state.catalog.reload(&state.pool).await?;
     }
-    let entity = store::update_entity(
-        &state.pool,
-        &state.catalog,
-        &state.validation,
-        id,
-        req.base_rev,
-        WriteInput {
-            doc: req.doc,
-            comment: req.comment,
-            actor: &actor,
+    Ok((entity, created))
+}
+
+async fn try_write(
+    state: &AppState,
+    id: Option<EntityId>,
+    actor: &Actor,
+    body: &Bytes,
+) -> Result<(Entity, Vec<NewProperty>), ApiError> {
+    let (req, resolved) = parse_write(state, body, OnUnknown::Create).await?;
+    let lang = key_label_lang(state);
+    let input = WriteInput {
+        doc: req.doc,
+        comment: req.comment,
+        actor,
+        new_properties: NewProperties {
+            list: &resolved.new,
+            lang: &lang,
         },
-    )
-    .await
-    .map_err(|e| written.rewrite(e))?;
-    refresh_catalog(&state, &entity).await?;
-    Ok(Json(entity_body(&entity, &state, &params)?))
+    };
+    let (pool, catalog, validation) = (&state.pool, &state.catalog, &state.validation);
+    let result = match id {
+        None => {
+            if req.id.is_some() || req.base_rev.is_some() {
+                return Err(ApiError::violation(
+                    "id",
+                    "unexpected_field",
+                    "ids and base_rev are assigned by the server on create",
+                ));
+            }
+            store::create_entity(pool, catalog, validation, input).await
+        }
+        Some(id) => {
+            if req.id.is_some_and(|body_id| body_id != id) {
+                return Err(ApiError::violation(
+                    "id",
+                    "id_mismatch",
+                    "the id in the body does not match the URL",
+                ));
+            }
+            store::update_entity(pool, catalog, validation, id, req.base_rev, input).await
+        }
+    };
+    let entity = result.map_err(|e| resolved.written.rewrite(e))?;
+    Ok((entity, resolved.new))
 }
 
 #[derive(Deserialize)]
@@ -246,29 +296,24 @@ struct KeysParam {
     keys: bool,
 }
 
-/// A property write changes keys and datatypes: reload this replica's catalog
-/// now, so the response and the next request see it (other replicas follow
-/// through NOTIFY).
-async fn refresh_catalog(state: &AppState, entity: &Entity) -> Result<(), ApiError> {
-    if entity.doc.kind == EntityKind::Property {
-        state.catalog.reload(&state.pool).await?;
-    }
-    Ok(())
-}
-
 fn yes() -> bool {
     true
 }
 
 /// Serializes a written entity, naming properties by key unless `keys=false`.
+/// `created_properties` lists the properties the write created, if any.
 fn entity_body(
     entity: &Entity,
+    created: &[NewProperty],
     state: &AppState,
     params: &KeysParam,
 ) -> Result<serde_json::Value, ApiError> {
     let mut body = serde_json::to_value(entity)?;
     if params.keys {
         keys::apply(&mut body, &state.catalog);
+    }
+    if !created.is_empty() {
+        body["created_properties"] = json!(created);
     }
     Ok(body)
 }
@@ -428,7 +473,7 @@ async fn validate(
     Query(params): Query<ValidateParams>,
     body: Bytes,
 ) -> Result<Response, ApiError> {
-    let (req, written) = parse_write(&state, &body).await?;
+    let (req, resolved) = parse_write(&state, &body, OnUnknown::Preview).await?;
     let existing = params.for_id.as_deref().map(parse_id).transpose()?;
     store::check(
         &state.pool,
@@ -436,10 +481,23 @@ async fn validate(
         &state.validation,
         &req.doc,
         existing,
+        NewProperties {
+            list: &resolved.new,
+            lang: &key_label_lang(&state),
+        },
     )
     .await
-    .map_err(|e| written.rewrite(e))?;
-    Ok(Json(json!({ "valid": true })).into_response())
+    .map_err(|e| resolved.written.rewrite(e))?;
+    let mut res = json!({ "valid": true });
+    if !resolved.new.is_empty() {
+        // No IDs: they are assigned when the properties are created.
+        res["new_properties"] = resolved
+            .new
+            .iter()
+            .map(|p| json!({ "key": p.key, "datatype": p.datatype }))
+            .collect();
+    }
+    Ok(Json(res).into_response())
 }
 
 // ---------------------------------------------------------------------------

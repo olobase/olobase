@@ -11,6 +11,7 @@
 //! | `OLOBASE_QLEVER_URL`  | (unset = no SPARQL)     | QLever endpoint, e.g. `http://qlever:7019`      |
 //! | `OLOBASE_QLEVER_TOKEN`| (unset = no worker)     | QLever access token; enables the sync worker    |
 //! | `OLOBASE_SPARQL_TIMEOUT` | `60`                 | `/sparql` timeout in seconds                    |
+//! | `OLOBASE_CREATE_PROPERTIES` | `true`            | Create unknown property keys on write           |
 
 use std::collections::BTreeSet;
 
@@ -29,6 +30,8 @@ pub struct Config {
     /// Only the sync worker uses it (rule 1).
     pub qlever_token: Option<String>,
     pub sparql_timeout_secs: u64,
+    /// Whether a write that uses an unknown property key creates the property.
+    pub create_properties: bool,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -100,6 +103,16 @@ impl Config {
                         var: "OLOBASE_SPARQL_TIMEOUT",
                         message: "expected a positive number of seconds".into(),
                     })?,
+            },
+            create_properties: match var("OLOBASE_CREATE_PROPERTIES").as_deref().map(str::trim) {
+                None | Some("true") => true,
+                Some("false") => false,
+                Some(_) => {
+                    return Err(ConfigError::Invalid {
+                        var: "OLOBASE_CREATE_PROPERTIES",
+                        message: "expected `true` or `false`".into(),
+                    });
+                }
             },
         })
     }

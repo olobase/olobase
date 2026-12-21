@@ -79,6 +79,10 @@ impl App {
 }
 
 async fn app() -> Option<App> {
+    app_with(true).await
+}
+
+async fn app_with(create_properties: bool) -> Option<App> {
     let Ok(admin_url) = std::env::var("TEST_DATABASE_URL") else {
         eprintln!("TEST_DATABASE_URL not set; skipping");
         return None;
@@ -103,6 +107,7 @@ async fn app() -> Option<App> {
         qlever_url: None,
         qlever_token: None,
         sparql_timeout_secs: 30,
+        create_properties,
     };
     let router = olobase_server::build(&config).await.unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -302,7 +307,9 @@ async fn bad_requests_and_auth() {
 
 #[tokio::test]
 async fn property_keys() {
-    let Some(app) = app().await else { return };
+    let Some(app) = app_with(false).await else {
+        return;
+    };
     let (s, p1) = app
         .post(
             "/entities",
@@ -449,4 +456,177 @@ async fn property_keys() {
         )
         .await;
     assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY);
+}
+
+#[tokio::test]
+async fn unknown_keys_create_properties() {
+    let Some(app) = app().await else { return };
+    let codes = |body: &Value| -> Vec<(String, String)> {
+        body["error"]["violations"]
+            .as_array()
+            .unwrap_or_else(|| panic!("{body}"))
+            .iter()
+            .map(|v| {
+                (
+                    v["path"].as_str().unwrap().to_owned(),
+                    v["code"].as_str().unwrap().to_owned(),
+                )
+            })
+            .collect()
+    };
+    app.post("/entities", json!({"kind":"item","labels":{"en":"human"}}))
+        .await;
+
+    // /validate announces the properties but creates nothing.
+    let ada = json!({"kind":"item","labels":{"en":"Ada"},"statements":{
+        "instance_of":[{"value":{"type":"item","value":"E1"},
+            "qualifiers":{"start_time":[{"type":"time","value":"1815","precision":"year","calendar":"gregorian"}]},
+            "references":[{"reference_url":[{"type":"url","value":"https://example.org/"}]}]}]}});
+    let (s, v) = app.post("/validate", ada.clone()).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["new_properties"].as_array().unwrap().len(), 3, "{v}");
+    let (s, _) = app.get("/entities/P1").await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+
+    // Statement, qualifier and reference keys, all in one write.
+    let (s, e2) = app.post("/entities", ada.clone()).await;
+    assert_eq!(s, StatusCode::CREATED, "{e2}");
+    assert_eq!(
+        e2["created_properties"],
+        json!([
+            {"id":"P1","key":"instance_of","datatype":"item"},
+            {"id":"P2","key":"reference_url","datatype":"url"},
+            {"id":"P3","key":"start_time","datatype":"time"},
+        ])
+    );
+    assert!(e2["statements"]["instance_of"][0]["qualifiers"]["start_time"].is_array());
+    let (_, p1) = app.get("/entities/P1").await;
+    assert_eq!(p1["labels"], json!({"en":"instance of"}));
+    let (_, h) = app.get("/entities/P1/history").await;
+    assert_eq!(h["revisions"][0]["comment"], "created automatically for E2");
+
+    // Existing keys are reused; an update can create properties too.
+    let mut doc = ada.clone();
+    doc["base_rev"] = json!(1);
+    doc["statements"]["part_of"] = json!([{"value":{"type":"item","value":"E1"}}]);
+    let (s, body) = app.put("/entities/E2", doc).await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    assert_eq!(body["created_properties"].as_array().unwrap().len(), 1);
+    assert_eq!(body["created_properties"][0]["key"], "part_of");
+
+    // An invalid document creates neither the item nor the property. The first
+    // value sets the datatype; a different one is a mismatch.
+    let (s, body) = app
+        .post(
+            "/entities",
+            json!({"kind":"item","statements":{"born":[
+                {"value":{"type":"string","value":"1815"}},
+                {"value":{"type":"item","value":"E1"}}]}}),
+        )
+        .await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(
+        codes(&body),
+        [(
+            "statements.born[1].value".into(),
+            "datatype_mismatch".into()
+        )]
+    );
+    let (_, v) = app
+        .post(
+            "/validate",
+            json!({"kind":"item","statements":{"born":[{"value":{"type":"string","value":"x"}}]}}),
+        )
+        .await;
+    assert_eq!(v["new_properties"][0]["key"], "born", "not created: {v}");
+
+    // No datatype to go by; not a valid key; an unknown ID.
+    let (s, body) = app
+        .post(
+            "/entities",
+            json!({"kind":"item","statements":{
+                "died":[{"value":{"type":"somevalue"}}],
+                "Part Of":[{"value":{"type":"item","value":"E1"}}]}}),
+        )
+        .await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY);
+    let c = codes(&body);
+    assert!(
+        c.contains(&("statements.died".into(), "unknown_datatype".into())),
+        "{c:?}"
+    );
+    assert!(
+        c.contains(&("statements.Part Of".into(), "invalid_key".into())),
+        "{c:?}"
+    );
+    let (_, body) = app
+        .post(
+            "/entities",
+            json!({"kind":"item","statements":{"P99":[{"value":{"type":"item","value":"E1"}}]}}),
+        )
+        .await;
+    assert!(codes(&body).contains(&("statements.P99".into(), "property_not_found".into())));
+
+    // The label is taken by a property with another key; a property cannot
+    // use itself while it is being created.
+    let (s, _) = app
+        .post("/entities", json!({"kind":"property","datatype":"item","key":"spouse","labels":{"en":"married to"}}))
+        .await;
+    assert_eq!(s, StatusCode::CREATED);
+    let (_, body) = app
+        .post("/entities", json!({"kind":"item","statements":{"married_to":[{"value":{"type":"item","value":"E1"}}]}}))
+        .await;
+    assert_eq!(
+        codes(&body),
+        [(
+            "statements.married_to".into(),
+            "property_label_not_unique".into()
+        )]
+    );
+    let (s, body) = app
+        .post(
+            "/entities",
+            json!({"kind":"property","datatype":"item","labels":{"en":"child of"},
+            "statements":{"child_of":[{"value":{"type":"item","value":"E1"}}]}}),
+        )
+        .await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+}
+
+/// Writes that introduce the same keys at the same time all succeed and share
+/// one property per key.
+#[tokio::test]
+async fn concurrent_writes_share_new_properties() {
+    let Some(app) = app().await else { return };
+    let writes = (0..16).map(|i| {
+        let mut st = serde_json::Map::new();
+        for k in ["alpha", "beta", "gamma"] {
+            st.insert(
+                k.into(),
+                json!([{"value":{"type":"string","value":i.to_string()}}]),
+            );
+        }
+        let body = json!({"kind":"item","statements":st});
+        let (http, url) = (app.http.clone(), format!("{}/entities?keys=false", app.url));
+        tokio::spawn(async move {
+            let r = http
+                .post(url)
+                .bearer_auth(TOKEN)
+                .json(&body)
+                .send()
+                .await
+                .unwrap();
+            (r.status(), r.json::<Value>().await.unwrap())
+        })
+    });
+    let mut used = std::collections::BTreeSet::new();
+    let mut created = 0;
+    for w in writes.collect::<Vec<_>>() {
+        let (s, body) = w.await.unwrap();
+        assert_eq!(s, StatusCode::CREATED, "{body}");
+        used.extend(body["statements"].as_object().unwrap().keys().cloned());
+        created += body["created_properties"].as_array().map_or(0, Vec::len);
+    }
+    assert_eq!(used.len(), 3, "{used:?}");
+    assert_eq!(created, 3);
 }

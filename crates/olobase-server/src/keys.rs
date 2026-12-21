@@ -5,11 +5,16 @@
 //! each reference. Keys are resolved to IDs before the document is parsed, so
 //! the core and the database only ever see IDs; revisions stay valid when a
 //! key is renamed. Validation errors are reported with the names the client
-//! wrote. `?keys=true` on reads does the opposite: IDs become current keys.
+//! wrote. Responses do the opposite: IDs become current keys ([`apply`]).
+//!
+//! A key no property has yet can create the property ([`OnUnknown`]). Its
+//! datatype is the `type` of the first value written under it.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, HashMap};
 
-use olobase_core::PropertyId;
+use olobase_core::validate::is_valid_key;
+use olobase_core::{Datatype, PropertyId};
+use serde::Serialize;
 use serde_json::{Map, Value};
 use sqlx::PgPool;
 
@@ -20,6 +25,57 @@ use olobase_core::ValidationError;
 /// The properties a request named by key: ID → the key as written.
 #[derive(Debug, Default)]
 pub struct WrittenKeys(HashMap<PropertyId, String>);
+
+/// What to do with a key that no property has.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OnUnknown {
+    /// Report `property_not_found`.
+    Reject,
+    /// Plan a new property with an ID from the sequence.
+    Create,
+    /// Plan a new property with a placeholder ID (`/validate`, which must not
+    /// use up IDs).
+    Preview,
+}
+
+/// A property the write has to create, because its key is new.
+#[derive(Debug, Clone, Serialize)]
+pub struct NewProperty {
+    pub id: PropertyId,
+    pub key: String,
+    pub datatype: Datatype,
+    /// Where the request first used the key, for error messages.
+    #[serde(skip)]
+    pub path: String,
+}
+
+/// Property names of a request, resolved.
+#[derive(Debug, Default)]
+pub struct ResolvedKeys {
+    pub written: WrittenKeys,
+    /// Sorted by key, so that concurrent writes create them in the same order.
+    pub new: Vec<NewProperty>,
+}
+
+/// Where a name was first used, and the datatype of the first value under it.
+struct Usage {
+    path: String,
+    datatype: Option<Datatype>,
+}
+
+/// The `type` of the first concrete value in the list of a property map.
+/// Statements hold it in `value`; qualifiers and references are values.
+fn first_datatype(prefix: &str, list: &Value) -> Option<Datatype> {
+    list.as_array()?.iter().find_map(|entry| {
+        let value = if prefix == "statements" {
+            entry.get("value")?
+        } else {
+            entry
+        };
+        // `somevalue` and `novalue` are not datatypes and are skipped here.
+        serde_json::from_value(value.get("type")?.clone()).ok()
+    })
+}
 
 /// Calls `f(path prefix, map)` for every map whose keys are properties:
 /// first the qualifiers and references of each statement, then `statements`
@@ -56,27 +112,37 @@ fn is_id(name: &str) -> bool {
 }
 
 /// Replaces property keys by IDs in `doc` (the request body without the
-/// envelope fields). Unknown keys and a property named twice in one map are
-/// reported together as validation errors.
+/// envelope fields). Names that cannot be resolved and a property named twice
+/// in one map are reported together as validation errors.
+///
+/// Nothing is written here: new properties are only planned, the store creates
+/// them in the transaction of the write.
 pub async fn resolve(
     pool: &PgPool,
     catalog: &Catalog,
     doc: &mut Map<String, Value>,
-) -> Result<WrittenKeys, ApiError> {
+    on_unknown: OnUnknown,
+) -> Result<ResolvedKeys, ApiError> {
     // 1. Collect every name that is not an ID.
-    let mut wanted = BTreeSet::new();
-    visit_property_maps(doc, &mut |_, map| {
-        wanted.extend(map.keys().filter(|k| !is_id(k)).cloned());
+    let mut wanted: BTreeMap<String, Usage> = BTreeMap::new();
+    visit_property_maps(doc, &mut |prefix, map| {
+        for (name, list) in map.iter().filter(|(k, _)| !is_id(k)) {
+            let usage = wanted.entry(name.clone()).or_insert_with(|| Usage {
+                path: format!("{prefix}.{name}"),
+                datatype: None,
+            });
+            usage.datatype = usage.datatype.or_else(|| first_datatype(prefix, list));
+        }
     });
     if wanted.is_empty() {
-        return Ok(WrittenKeys::default());
+        return Ok(ResolvedKeys::default());
     }
 
     // 2. Resolve them: the cache first, then one query for the rest (a key
     //    created on another server may not have reached this cache yet).
     let mut resolved: HashMap<String, PropertyId> = HashMap::new();
     let mut missing = Vec::new();
-    for k in &wanted {
+    for k in wanted.keys() {
         match catalog.resolve_key(k) {
             Some(id) => {
                 resolved.insert(k.clone(), id);
@@ -97,9 +163,48 @@ pub async fn resolve(
         }
     }
 
-    // 3. Rewrite.
-    let mut written = WrittenKeys::default();
+    // 3. Plan a property for each remaining key, or report it.
     let mut errors = Vec::new();
+    let mut planned: Vec<(String, Usage, Datatype)> = Vec::new();
+    for (key, usage) in wanted {
+        if resolved.contains_key(&key) {
+            continue;
+        }
+        if on_unknown == OnUnknown::Reject {
+            let message = format!("no property has the key `{key}`");
+            errors.push(violation(usage.path, "property_not_found", message));
+        } else if !is_valid_key(&key) {
+            let message = format!("`{key}` is neither a property ID nor a valid key");
+            errors.push(violation(usage.path, "invalid_key", message));
+        } else if let Some(datatype) = usage.datatype {
+            planned.push((key, usage, datatype));
+        } else {
+            let message = format!(
+                "no property has the key `{key}`, and it cannot be created without a value that shows its datatype"
+            );
+            errors.push(violation(usage.path, "unknown_datatype", message));
+        }
+    }
+    // IDs are taken from the sequence only if the request can still succeed.
+    let ids = if errors.is_empty() {
+        allocate(pool, planned.len(), on_unknown).await?
+    } else {
+        placeholders(planned.len())
+    };
+    let new: Vec<NewProperty> = planned
+        .into_iter()
+        .zip(ids)
+        .map(|((key, usage, datatype), id)| NewProperty {
+            id,
+            key,
+            datatype,
+            path: usage.path,
+        })
+        .collect();
+    resolved.extend(new.iter().map(|p| (p.key.clone(), p.id)));
+
+    // 4. Rewrite.
+    let mut written = WrittenKeys::default();
     visit_property_maps(doc, &mut |prefix, map| {
         let old = std::mem::take(map);
         let mut seen: HashMap<String, String> = HashMap::new();
@@ -110,12 +215,7 @@ pub async fn resolve(
                 written.0.insert(*id, name.clone());
                 id.to_string()
             } else {
-                errors.push(violation(
-                    format!("{prefix}.{name}"),
-                    "property_not_found",
-                    format!("no property has the key `{name}`"),
-                ));
-                continue;
+                continue; // reported in step 3
             };
             if let Some(first) = seen.get(&id) {
                 errors.push(violation(
@@ -130,10 +230,35 @@ pub async fn resolve(
         }
     });
     if errors.is_empty() {
-        Ok(written)
+        Ok(ResolvedKeys { written, new })
     } else {
         Err(ApiError::Validation(errors))
     }
+}
+
+async fn allocate(
+    pool: &PgPool,
+    n: usize,
+    on_unknown: OnUnknown,
+) -> Result<Vec<PropertyId>, ApiError> {
+    if n == 0 || on_unknown != OnUnknown::Create {
+        return Ok(placeholders(n));
+    }
+    let rows: Vec<(i64,)> =
+        sqlx::query_as("SELECT nextval('property_id_seq') FROM generate_series(1, $1)")
+            .bind(n as i64)
+            .fetch_all(pool)
+            .await?;
+    Ok(rows.into_iter().map(|(n,)| property_id(n)).collect())
+}
+
+/// IDs far above anything the sequence reaches; never stored.
+fn placeholders(n: usize) -> Vec<PropertyId> {
+    (0..n as i64).map(|i| property_id(i64::MAX - i)).collect()
+}
+
+fn property_id(n: i64) -> PropertyId {
+    format!("P{n}").parse().expect("positive number")
 }
 
 fn violation(path: String, code: &'static str, message: String) -> ValidationError {

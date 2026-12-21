@@ -26,6 +26,10 @@ pub enum ApiError {
     Validation(Vec<ValidationError>),
     #[error("the entity changed since revision {base_rev}; current revision is {current_rev}")]
     EditConflict { base_rev: u64, current_rev: u64 },
+    /// 409: a concurrent write created the same new property key. The API
+    /// retries, so clients see this only if it keeps happening.
+    #[error("the property key `{0}` was created by another write; try again")]
+    KeyConflict(String),
     #[error("internal error")]
     Internal(#[from] InternalError),
 }
@@ -100,6 +104,10 @@ impl IntoResponse for ApiError {
                 StatusCode::CONFLICT,
                 // `conflicts` stays empty until the three-way merge (v0.2) fills it.
                 json!({ "code": "edit_conflict", "message": message, "current_rev": current_rev, "conflicts": [] }),
+            ),
+            ApiError::KeyConflict(_) => (
+                StatusCode::CONFLICT,
+                json!({ "code": "key_conflict", "message": message }),
             ),
             ApiError::Internal(e) => {
                 tracing::error!(error = %e, "internal error");

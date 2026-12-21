@@ -106,6 +106,7 @@ async fn env() -> Option<Env> {
         // No worker in the app: the test drives `sync::pass` itself.
         qlever_token: None,
         sparql_timeout_secs: 30,
+        create_properties: true,
     };
     let pool = olobase_server::connect(&config).await.unwrap();
     sync::ensure_consumer(&pool).await.unwrap();

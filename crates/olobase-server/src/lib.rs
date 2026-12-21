@@ -36,6 +36,8 @@ pub struct AppState {
     pub validation: ValidationConfig,
     pub base_iri: String,
     pub fallback: Vec<LangTag>,
+    /// Create unknown property keys on write (`OLOBASE_CREATE_PROPERTIES`).
+    pub create_properties: bool,
     /// Read-only QLever client (no token) for `/sparql`.
     pub qlever: Option<Qlever>,
 }
@@ -83,6 +85,7 @@ pub async fn build_with_pool(pool: PgPool, config: &Config) -> Result<axum::Rout
         },
         base_iri: config.base_iri.clone(),
         fallback: config.fallback.clone(),
+        create_properties: config.create_properties,
         qlever: config
             .qlever_url
             .as_deref()
