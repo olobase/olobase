@@ -10,6 +10,7 @@ pub mod config;
 pub mod error;
 pub mod keys;
 pub mod qlever;
+pub mod search;
 pub mod sparql;
 pub mod store;
 pub mod sync;
@@ -40,6 +41,8 @@ pub struct AppState {
     pub create_properties: bool,
     /// Read-only QLever client (no token) for `/sparql`.
     pub qlever: Option<Qlever>,
+    /// `GET /search` (PostgreSQL in v0.1).
+    pub search: Arc<dyn search::SearchIndex>,
 }
 
 /// Connects to PostgreSQL and applies migrations.
@@ -77,6 +80,7 @@ pub async fn build_with_pool(pool: PgPool, config: &Config) -> Result<axum::Rout
     tokio::spawn(catalog::listen(pool.clone(), catalog.clone()));
 
     let state = Arc::new(AppState {
+        search: Arc::new(search::PgSearch { pool: pool.clone() }),
         pool,
         catalog,
         auth: Arc::new(StaticTokens::new(config.tokens.clone())),

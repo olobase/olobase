@@ -1040,3 +1040,250 @@ async fn mutual_links_update_concurrently() {
         assert_eq!(b.0, StatusCode::OK, "{}", b.1);
     }
 }
+
+#[tokio::test]
+async fn list_entities() {
+    let Some(app) = app().await else { return };
+    app.seed().await; // P1 instance_of, E1 human
+    // E2..E12: humans; E13: deprecated human; E14: no type.
+    for n in 2..=12 {
+        let (s, _) = app
+            .post(
+                "/entities",
+                json!({"kind":"item","labels":{"en":format!("person {n}"),"tr":format!("kişi {n}")},
+                       "descriptions":{"en":"a person"},
+                       "statements":{"instance_of":[{"value":{"type":"item","value":"E1"}}]}}),
+            )
+            .await;
+        assert_eq!(s, StatusCode::CREATED);
+    }
+    app.post(
+        "/entities",
+        json!({"kind":"item","labels":{"en":"not a human"},"statements":{
+            "instance_of":[{"rank":"deprecated","value":{"type":"item","value":"E1"}}]}}),
+    )
+    .await;
+    app.post("/entities", json!({"kind":"item","labels":{"en":"loose"}}))
+        .await;
+
+    // Numeric order (E2 < E10), kinds item < property, pages of 5.
+    let mut ids = Vec::new();
+    let mut after = String::new();
+    loop {
+        let (s, b) = app.get(&format!("/entities?limit=5{after}")).await;
+        assert_eq!(s, StatusCode::OK, "{b}");
+        ids.extend(
+            b["entities"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|e| e["id"].as_str().unwrap().to_owned()),
+        );
+        match b["next"].as_str() {
+            Some(n) => after = format!("&after={n}"),
+            None => break,
+        }
+    }
+    let expected: Vec<String> = (1..=14)
+        .map(|n| format!("E{n}"))
+        .chain(["P1".to_owned()])
+        .collect();
+    assert_eq!(ids, expected);
+
+    let (_, b) = app.get("/entities?kind=property").await;
+    assert_eq!(
+        b["entities"],
+        json!([{ "id": "P1", "kind": "property", "rev": 1, "key": "instance_of",
+                 "datatype": "item", "label": { "lang": "en", "value": "instance of" } }])
+    );
+    assert_eq!(b["next"], Value::Null);
+
+    // By type: deprecated statements do not count; one label per language chain.
+    let (_, b) = app.get("/entities?type=E1&lang=tr&limit=500").await;
+    let typed: Vec<&str> = b["entities"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(typed.len(), 11);
+    assert!(!typed.contains(&"E13"));
+    assert_eq!(
+        b["entities"][0]["label"],
+        json!({ "lang": "tr", "value": "kişi 2" })
+    );
+    assert_eq!(
+        b["entities"][0]["description"],
+        json!({ "lang": "en", "value": "a person" })
+    );
+
+    // Deleted entities are not listed.
+    let r = app
+        .http
+        .delete(format!("{}/entities/E14?base_rev=1", app.url))
+        .bearer_auth(TOKEN)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    let (_, b) = app.get("/entities?kind=item&after=E13").await;
+    assert_eq!(b["entities"], json!([]));
+
+    for bad in ["kind=thing", "limit=0", "limit=501", "after=X1", "type=P1"] {
+        let (s, _) = app.get(&format!("/entities?{bad}")).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{bad}");
+    }
+    // External ids also by key.
+    let (s, b) = app.get("/entities?external=instance_of:E1").await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+}
+
+#[tokio::test]
+async fn recent_changes() {
+    let Some(app) = app().await else { return };
+    app.seed().await; // P1 (rev 1), E1 (rev 1)
+    let (s, b) = app
+        .put(
+            "/entities/E1",
+            json!({"kind":"item","base_rev":1,"comment":"add tr","labels":{"en":"human","tr":"insan türü"}}),
+        )
+        .await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    let send = |m: reqwest::Method, path: &str| {
+        app.http
+            .request(m, format!("{}{path}", app.url))
+            .bearer_auth(TOKEN)
+            .send()
+    };
+    let r = send(reqwest::Method::DELETE, "/entities/E1?base_rev=2")
+        .await
+        .unwrap();
+    assert!(r.status().is_success(), "{:?}", r.text().await);
+    let r = send(reqwest::Method::POST, "/entities/E1/restore?base_rev=3")
+        .await
+        .unwrap();
+    assert!(r.status().is_success(), "{:?}", r.text().await);
+
+    let (s, b) = app.get("/recent-changes?lang=tr").await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    let rows: Vec<(String, u64, String)> = b["changes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| {
+            (
+                c["id"].as_str().unwrap().to_owned(),
+                c["rev"].as_u64().unwrap(),
+                c["action"].as_str().unwrap().to_owned(),
+            )
+        })
+        .collect();
+    let expected: Vec<(String, u64, String)> = [
+        ("E1", 4, "restore"),
+        ("E1", 3, "delete"),
+        ("E1", 2, "edit"),
+        ("E1", 1, "create"),
+        ("P1", 1, "create"),
+    ]
+    .iter()
+    .map(|(i, r, a)| (i.to_string(), *r, a.to_string()))
+    .collect();
+    assert_eq!(rows, expected);
+    assert_eq!(b["changes"][2]["comment"], "add tr");
+    assert_eq!(
+        b["changes"][2]["label"],
+        json!({ "lang": "tr", "value": "insan türü" })
+    );
+    assert_eq!(b["changes"][2]["author_name"], "ayse");
+    assert_eq!(b["next"], Value::Null);
+
+    // Pages and kind filter.
+    let (_, p1) = app.get("/recent-changes?limit=2").await;
+    assert_eq!(p1["changes"].as_array().unwrap().len(), 2);
+    let next = p1["next"].as_i64().unwrap();
+    let (_, p2) = app
+        .get(&format!("/recent-changes?limit=2&before={next}"))
+        .await;
+    assert_eq!(p2["changes"][0]["rev"], 2);
+    let (_, props) = app.get("/recent-changes?kind=property").await;
+    assert_eq!(props["changes"].as_array().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn search() {
+    let Some(app) = app().await else { return };
+    app.seed().await; // P1 instance_of ("instance of" / "örneği"), E1 human / insan
+    for doc in [
+        json!({"kind":"item","labels":{"tr":"İstanbul"},"descriptions":{"tr":"şehir"}}), // E2
+        json!({"kind":"item","labels":{"en":"Istanbul University"}}),                    // E3
+        json!({"kind":"item","labels":{"en":"Constantinople"},"aliases":{"en":["Old Istanbul"]}}), // E4
+        json!({"kind":"item","labels":{"en":"100% juice"}}), // E5
+    ] {
+        let (s, b) = app.post("/entities", doc).await;
+        assert_eq!(s, StatusCode::CREATED, "{b}");
+    }
+    let ids = |b: &Value| -> Vec<String> {
+        b["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["id"].as_str().unwrap().to_owned())
+            .collect()
+    };
+
+    // Turkish casing: "istanbul" finds "İstanbul"; exact before prefix
+    // before alias-contains.
+    let (s, b) = app.get("/search?q=istanbul&lang=tr").await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert_eq!(ids(&b), ["E2", "E3", "E4"]);
+    assert_eq!(
+        b["results"][0]["match"],
+        json!({ "type": "label", "lang": "tr", "text": "İstanbul" })
+    );
+    assert_eq!(
+        b["results"][0]["description"],
+        json!({ "lang": "tr", "value": "şehir" })
+    );
+    assert_eq!(b["results"][2]["match"]["type"], "alias");
+    assert_eq!(b["results"][2]["label"]["value"], "Constantinople");
+    let (_, b) = app.get("/search?q=İSTANBUL&lang=tr").await;
+    assert_eq!(ids(&b)[0], "E2");
+
+    // IDs and keys; kind filter; LIKE characters are literal.
+    let (_, b) = app.get("/search?q=instance_of").await;
+    assert_eq!(ids(&b), ["P1"]);
+    assert_eq!(b["results"][0]["match"]["type"], "key");
+    let (_, b) = app.get("/search?q=E3").await;
+    assert_eq!(ids(&b), ["E3"]);
+    let (_, b) = app.get("/search?q=örn&kind=property").await;
+    assert_eq!(ids(&b), ["P1"]);
+    let (_, b) = app.get("/search?q=hum&kind=property").await;
+    assert_eq!(ids(&b), Vec::<String>::new());
+    let (_, b) = app.get("/search?q=0%25").await; // "0%"
+    assert_eq!(ids(&b), ["E5"]);
+    let (_, b) = app.get("/search?q=_").await;
+    // `_` is not a wildcard: no label or alias contains it (keys match exactly).
+    assert_eq!(ids(&b), Vec::<String>::new());
+    // Pages.
+    let (_, b) = app.get("/search?q=istanbul&limit=2").await;
+    assert_eq!(b["next_offset"], 2);
+    let (_, b) = app.get("/search?q=istanbul&limit=2&offset=2").await;
+    assert_eq!(ids(&b), ["E4"]);
+    assert_eq!(b["next_offset"], Value::Null);
+
+    // Deleted entities are not found.
+    let r = app
+        .http
+        .delete(format!("{}/entities/E3?base_rev=1", app.url))
+        .bearer_auth(TOKEN)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    let (_, b) = app.get("/search?q=istanbul").await;
+    assert_eq!(ids(&b), ["E2", "E4"]);
+    for bad in ["", "q=", "q=x&limit=101", "q=x&offset=-1", "q=x&kind=thing"] {
+        let (s, _) = app.get(&format!("/search?{bad}")).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{bad}");
+    }
+}

@@ -204,6 +204,191 @@ pub async fn incoming_links(pool: &PgPool, id: EntityId) -> Result<Vec<String>, 
     Ok(rows.into_iter().map(|(id,)| id).collect())
 }
 
+/// One row of a listing: what a list shows, without the statements.
+pub struct ListRow {
+    pub id: EntityId,
+    pub kind: EntityKind,
+    pub rev: u64,
+    pub datatype: Option<Datatype>,
+    pub key: Option<String>,
+    pub labels: BTreeMap<LangTag, String>,
+    pub descriptions: BTreeMap<LangTag, String>,
+}
+
+/// What to list (`GET /entities`).
+pub struct ListQuery {
+    pub kind: Option<EntityKind>,
+    /// Items whose type property has this value (non-deprecated).
+    pub type_filter: Option<(PropertyId, ItemId)>,
+    /// Keyset cursor: entities after this one.
+    pub after: Option<EntityId>,
+    pub limit: i64,
+}
+
+/// Lists entities that are not deleted, in kind and ID number order
+/// (`P2 < P10`), with keyset pagination.
+pub async fn list_entities(pool: &PgPool, q: &ListQuery) -> Result<Vec<ListRow>, ApiError> {
+    // (kind, number) of the cursor; kinds sort as text: item < property < schema.
+    let (after_kind, after_num) = match q.after {
+        Some(id) => (kind_str(id.kind()), entity_number(id) as i64),
+        None => ("", 0),
+    };
+    // One fixed statement: empty strings switch the filters off.
+    let sql = "SELECT id, rev, datatype, doc->>'key', doc->'labels', doc->'descriptions'
+         FROM entity
+         WHERE NOT deleted
+           AND (kind, substring(id FROM 2)::bigint) > ($1, $2)
+           AND ($4 = '' OR kind = $4)
+           AND ($5 = '' OR (kind = 'item' AND jsonb_path_exists(
+                 coalesce(doc->'statements'->$6, '[]'),
+                 '$[*] ? (@.value.value == $v && @.rank != \"deprecated\")',
+                 jsonb_build_object('v', $5))))
+         ORDER BY kind, substring(id FROM 2)::bigint
+         LIMIT $3";
+    type Row = (
+        String,
+        i64,
+        Option<String>,
+        Option<String>,
+        Option<serde_json::Value>,
+        Option<serde_json::Value>,
+    );
+    let rows: Vec<Row> = sqlx::query_as(sql)
+        .bind(after_kind)
+        .bind(after_num)
+        .bind(q.limit)
+        .bind(q.kind.map(kind_str).unwrap_or_default())
+        .bind(
+            q.type_filter
+                .map(|(_, t)| t.to_string())
+                .unwrap_or_default(),
+        )
+        .bind(
+            q.type_filter
+                .map(|(p, _)| p.to_string())
+                .unwrap_or_default(),
+        )
+        .fetch_all(pool)
+        .await?;
+    let mut out = Vec::with_capacity(rows.len());
+    for (id, rev, datatype, key, labels, descriptions) in rows {
+        let Ok(id) = id.parse::<EntityId>() else {
+            continue;
+        };
+        let terms = |v: Option<serde_json::Value>| -> BTreeMap<LangTag, String> {
+            v.and_then(|v| serde_json::from_value(v).ok())
+                .unwrap_or_default()
+        };
+        out.push(ListRow {
+            id,
+            kind: id.kind(),
+            rev: rev as u64,
+            datatype: datatype
+                .and_then(|d| serde_json::from_value(serde_json::Value::String(d)).ok()),
+            key,
+            labels: terms(labels),
+            descriptions: terms(descriptions),
+        });
+    }
+    Ok(out)
+}
+
+fn entity_number(id: EntityId) -> u64 {
+    match id {
+        EntityId::Item(i) => i.number(),
+        EntityId::Property(p) => p.number(),
+        EntityId::Schema(s) => s.number(),
+    }
+}
+
+/// One entry of the recent changes.
+pub struct Change {
+    /// Position in `change_log`; the cursor of the next page.
+    pub seq: i64,
+    pub id: EntityId,
+    pub rev: u64,
+    /// `create`, `edit`, `delete` or `restore`.
+    pub action: &'static str,
+    pub info: RevisionInfo,
+    /// Labels as of this revision.
+    pub labels: BTreeMap<LangTag, String>,
+}
+
+/// The newest writes first, from `change_log` (every revision has a row,
+/// in commit order). `before` is the `seq` of the last entry of the previous
+/// page.
+pub async fn recent_changes(
+    pool: &PgPool,
+    kind: Option<EntityKind>,
+    before: Option<i64>,
+    limit: i64,
+) -> Result<Vec<Change>, ApiError> {
+    type Row = (
+        i64,
+        String,
+        i64,
+        String,
+        Option<String>,
+        Option<String>,
+        DateTime<Utc>,
+        bool,
+        bool,
+        Option<serde_json::Value>,
+    );
+    let rows: Vec<Row> = sqlx::query_as(
+        "SELECT c.seq, r.entity_id, r.rev, r.author, r.author_name, r.comment, r.created_at,
+                r.deleted,
+                EXISTS (SELECT 1 FROM revision p
+                        WHERE p.entity_id = r.entity_id AND p.rev = r.rev - 1 AND p.deleted),
+                r.doc->'labels'
+         FROM change_log c
+         JOIN revision r ON r.entity_id = c.entity_id AND r.rev = c.rev
+         JOIN entity e ON e.id = c.entity_id
+         WHERE c.seq < $1 AND ($2 = '' OR e.kind = $2)
+         ORDER BY c.seq DESC
+         LIMIT $3",
+    )
+    .bind(before.unwrap_or(i64::MAX))
+    .bind(kind.map(kind_str).unwrap_or_default())
+    .bind(limit)
+    .fetch_all(pool)
+    .await?;
+    let mut out = Vec::with_capacity(rows.len());
+    for (seq, id, rev, author, author_name, comment, created_at, deleted, restored, labels) in rows
+    {
+        let Ok(id) = id.parse::<EntityId>() else {
+            continue;
+        };
+        let action = if deleted {
+            "delete"
+        } else if restored {
+            "restore"
+        } else if rev == 1 {
+            "create"
+        } else {
+            "edit"
+        };
+        out.push(Change {
+            seq,
+            id,
+            rev: rev as u64,
+            action,
+            info: RevisionInfo {
+                rev: rev as u64,
+                author,
+                author_name,
+                comment,
+                created_at,
+                deleted,
+            },
+            labels: labels
+                .and_then(|v| serde_json::from_value(v).ok())
+                .unwrap_or_default(),
+        });
+    }
+    Ok(out)
+}
+
 /// Entities with the given external id value.
 pub async fn find_by_external_id(
     pool: &PgPool,
@@ -225,10 +410,21 @@ pub async fn labels(
     pool: &PgPool,
     ids: &[String],
 ) -> Result<HashMap<String, BTreeMap<olobase_core::LangTag, String>>, ApiError> {
+    terms(pool, ids, "label").await
+}
+
+/// Labels (`kind = "label"`) or descriptions of the given entities, per
+/// language (one query).
+pub async fn terms(
+    pool: &PgPool,
+    ids: &[String],
+    kind: &str,
+) -> Result<HashMap<String, BTreeMap<olobase_core::LangTag, String>>, ApiError> {
     let rows: Vec<(String, String, String)> = sqlx::query_as(
-        "SELECT entity_id, lang, value FROM term WHERE kind = 'label' AND entity_id = ANY($1)",
+        "SELECT entity_id, lang, value FROM term WHERE kind = $2 AND entity_id = ANY($1)",
     )
     .bind(ids)
+    .bind(kind)
     .fetch_all(pool)
     .await?;
     let mut out: HashMap<String, BTreeMap<_, _>> = HashMap::new();

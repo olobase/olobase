@@ -26,12 +26,14 @@ use crate::store::{self, NewProperties, WriteInput};
 pub fn router(state: Arc<AppState>) -> Router {
     Router::new()
         .route("/health", get(health))
-        .route("/entities", post(create).get(find))
+        .route("/entities", post(create).get(list))
         .route("/entities/{id}", get(read).put(update).delete(delete))
         .route("/entities/{id}/restore", post(restore))
         .route("/entities/{id}/history", get(history))
         .route("/entities/{id}/revisions/{rev}", get(revision))
         .route("/entities/{id}/links", get(links))
+        .route("/recent-changes", get(recent_changes))
+        .route("/search", get(search))
         .route("/validate", post(validate))
         .route("/sparql", get(sparql_get).post(sparql_post))
         .with_state(state)
@@ -623,27 +625,251 @@ async fn links(
 }
 
 #[derive(Deserialize)]
-struct FindParams {
-    /// `P5:Q42`
+struct ListParams {
+    /// `P5:Q42` or `wikidata_id:Q42`: find by external id instead of listing.
     external: Option<String>,
+    /// `item`, `property` or `schema`.
+    kind: Option<String>,
+    /// Items of this type: `type=E5` (by the type property).
+    #[serde(rename = "type")]
+    type_id: Option<String>,
+    /// Cursor: the `next` of the previous page.
+    after: Option<String>,
+    limit: Option<i64>,
+    /// Language of `label` and `description`, along the fallback chain.
+    lang: Option<String>,
 }
 
-/// `GET /entities?external=P5:Q42`
-async fn find(
+const LIST_LIMIT: i64 = 50;
+const LIST_MAX: i64 = 500;
+
+/// `GET /entities`: lists entities (not deleted) in kind and ID order, one
+/// label and description each; `?external=` finds by external id.
+async fn list(
     State(state): State<Arc<AppState>>,
-    Query(params): Query<FindParams>,
+    Query(params): Query<ListParams>,
 ) -> Result<Response, ApiError> {
-    let Some(external) = params.external else {
-        return Err(ApiError::BadRequest(
-            "expected `?external={property}:{value}`".into(),
-        ));
+    if let Some(external) = &params.external {
+        return find_external(&state, external).await;
+    }
+    let bad = |m: String| ApiError::BadRequest(m);
+    let kind = parse_kind(params.kind.as_deref())?;
+    let limit = parse_limit(params.limit)?;
+    let after = params
+        .after
+        .as_deref()
+        .map(|a| a.parse::<EntityId>().map_err(|e| bad(e.to_string())))
+        .transpose()?;
+    let type_filter = match params.type_id.as_deref() {
+        None => None,
+        Some(t) => {
+            let item = t
+                .parse()
+                .map_err(|e: olobase_core::ParseError| bad(e.to_string()))?;
+            match state.catalog.type_property() {
+                Some(p) => Some((p, item)),
+                // No type property yet: nothing has a type.
+                None => return Ok(Json(json!({ "entities": [], "next": null })).into_response()),
+            }
+        }
     };
-    let (p, value) = external
-        .split_once(':')
-        .ok_or_else(|| ApiError::BadRequest("expected `?external={property}:{value}`".into()))?;
-    let property: PropertyId = p
-        .parse()
-        .map_err(|e: olobase_core::ParseError| ApiError::BadRequest(e.to_string()))?;
+    let rows = store::list_entities(
+        &state.pool,
+        &store::ListQuery {
+            kind,
+            type_filter,
+            after,
+            limit,
+        },
+    )
+    .await?;
+
+    let chain = lang_chain(&state, &params.lang)?;
+    let term = |map: &BTreeMap<LangTag, String>| {
+        pick(map, &chain).map(|(l, v)| json!({ "lang": l, "value": v }))
+    };
+    let next = (rows.len() as i64 == limit)
+        .then(|| rows.last().map(|r| r.id.to_string()))
+        .flatten();
+    let entities: Vec<serde_json::Value> = rows
+        .iter()
+        .map(|r| {
+            let mut e = json!({ "id": r.id, "kind": r.kind, "rev": r.rev });
+            if let Some(k) = &r.key {
+                e["key"] = json!(k);
+            }
+            if let Some(d) = r.datatype {
+                e["datatype"] = json!(d);
+            }
+            if let Some(l) = term(&r.labels) {
+                e["label"] = l;
+            }
+            if let Some(d) = term(&r.descriptions) {
+                e["description"] = d;
+            }
+            e
+        })
+        .collect();
+    Ok(Json(json!({ "entities": entities, "next": next })).into_response())
+}
+
+#[derive(Deserialize)]
+struct ChangesParams {
+    kind: Option<String>,
+    /// Cursor: the `next` of the previous page.
+    before: Option<i64>,
+    limit: Option<i64>,
+    lang: Option<String>,
+}
+
+/// `GET /recent-changes`: the newest revisions of all entities first.
+async fn recent_changes(
+    State(state): State<Arc<AppState>>,
+    Query(params): Query<ChangesParams>,
+) -> Result<Response, ApiError> {
+    let kind = parse_kind(params.kind.as_deref())?;
+    let limit = parse_limit(params.limit)?;
+    let changes = store::recent_changes(&state.pool, kind, params.before, limit).await?;
+    let chain = lang_chain(&state, &params.lang)?;
+    let next = (changes.len() as i64 == limit)
+        .then(|| changes.last().map(|c| c.seq))
+        .flatten();
+    let entries: Vec<serde_json::Value> = changes
+        .iter()
+        .map(|c| {
+            let mut e = json!({
+                "seq": c.seq, "id": c.id, "kind": c.id.kind(), "rev": c.rev, "action": c.action,
+                "author": c.info.author, "created_at": c.info.created_at,
+            });
+            if let Some(n) = &c.info.author_name {
+                e["author_name"] = json!(n);
+            }
+            if let Some(m) = &c.info.comment {
+                e["comment"] = json!(m);
+            }
+            if let Some((l, v)) = pick(&c.labels, &chain) {
+                e["label"] = json!({ "lang": l, "value": v });
+            }
+            e
+        })
+        .collect();
+    Ok(Json(json!({ "changes": entries, "next": next })).into_response())
+}
+
+fn parse_kind(kind: Option<&str>) -> Result<Option<EntityKind>, ApiError> {
+    kind.map(|k| {
+        serde_json::from_value::<EntityKind>(json!(k)).map_err(|_| {
+            ApiError::BadRequest(format!(
+                "unknown kind `{k}`: expected item, property or schema"
+            ))
+        })
+    })
+    .transpose()
+}
+
+fn parse_limit(limit: Option<i64>) -> Result<i64, ApiError> {
+    let limit = limit.unwrap_or(LIST_LIMIT);
+    if (1..=LIST_MAX).contains(&limit) {
+        Ok(limit)
+    } else {
+        Err(ApiError::BadRequest(format!(
+            "`limit` must be 1 to {LIST_MAX}"
+        )))
+    }
+}
+
+/// `?lang=` along the fallback chain, or the installation's chain.
+fn lang_chain(state: &AppState, lang: &Option<String>) -> Result<Vec<LangTag>, ApiError> {
+    let lang: Option<LangTag> = parse_langs(lang)?.and_then(|v| v.into_iter().next());
+    Ok(match &lang {
+        Some(l) => fallback_chain(l, &state.fallback),
+        None => state.fallback.clone(),
+    })
+}
+
+#[derive(Deserialize)]
+struct SearchParams {
+    q: Option<String>,
+    kind: Option<String>,
+    lang: Option<String>,
+    limit: Option<i64>,
+    offset: Option<i64>,
+}
+
+const SEARCH_LIMIT: i64 = 20;
+const SEARCH_MAX: i64 = 100;
+
+/// `GET /search?q=…`: entities by label, alias, ID or key, best first, each
+/// with one label and description.
+async fn search(
+    State(state): State<Arc<AppState>>,
+    Query(params): Query<SearchParams>,
+) -> Result<Response, ApiError> {
+    let text = params
+        .q
+        .filter(|q| !q.trim().is_empty())
+        .ok_or_else(|| ApiError::BadRequest("expected `?q=` with the text to search".into()))?;
+    if text.chars().count() > 250 {
+        return Err(ApiError::BadRequest(
+            "`q` is longer than 250 characters".into(),
+        ));
+    }
+    let limit = params.limit.unwrap_or(SEARCH_LIMIT);
+    if !(1..=SEARCH_MAX).contains(&limit) {
+        return Err(ApiError::BadRequest(format!(
+            "`limit` must be 1 to {SEARCH_MAX}"
+        )));
+    }
+    let offset = params.offset.unwrap_or(0);
+    if offset < 0 {
+        return Err(ApiError::BadRequest("`offset` must not be negative".into()));
+    }
+    let chain = lang_chain(&state, &params.lang)?;
+    let hits = state
+        .search
+        .search(&crate::search::SearchQuery {
+            text,
+            kind: parse_kind(params.kind.as_deref())?,
+            langs: chain.clone(),
+            limit,
+            offset,
+        })
+        .await?;
+    let ids: Vec<String> = hits.iter().map(|h| h.id.to_string()).collect();
+    let labels = store::terms(&state.pool, &ids, "label").await?;
+    let descriptions = store::terms(&state.pool, &ids, "description").await?;
+    let term = |map: Option<&BTreeMap<LangTag, String>>| {
+        map.and_then(|m| pick(m, &chain))
+            .map(|(l, v)| json!({ "lang": l, "value": v }))
+    };
+    let results: Vec<serde_json::Value> = hits
+        .iter()
+        .map(|h| {
+            let id = h.id.to_string();
+            let mut r = json!({ "id": id, "kind": h.id.kind(), "match": h.matched });
+            if let Some(l) = term(labels.get(&id)) {
+                r["label"] = l;
+            }
+            if let Some(d) = term(descriptions.get(&id)) {
+                r["description"] = d;
+            }
+            r
+        })
+        .collect();
+    let next_offset = (hits.len() as i64 == limit).then_some(offset + limit);
+    Ok(Json(json!({ "results": results, "next_offset": next_offset })).into_response())
+}
+
+/// `GET /entities?external=P5:Q42` (the property by ID or key).
+async fn find_external(state: &AppState, external: &str) -> Result<Response, ApiError> {
+    let usage = || ApiError::BadRequest("expected `?external={property}:{value}`".into());
+    let (p, value) = external.split_once(':').ok_or_else(usage)?;
+    let property: PropertyId = match p.parse() {
+        Ok(id) => id,
+        Err(e) => state.catalog.resolve_key(p).ok_or_else(|| {
+            ApiError::BadRequest(format!("{e}, and no property has the key `{p}`"))
+        })?,
+    };
     let ids = store::find_by_external_id(&state.pool, property, value).await?;
     Ok(Json(json!({ "property": property, "value": value, "entities": ids })).into_response())
 }
