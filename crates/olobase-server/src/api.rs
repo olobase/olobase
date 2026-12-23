@@ -39,7 +39,9 @@ pub fn router(state: Arc<AppState>) -> Router {
 // ---------------------------------------------------------------------------
 
 /// Write body: envelope fields (`id`, `base_rev`, `comment`) plus the entity
-/// document. Parsed by hand because `#[serde(flatten)]` would silently disable
+/// document. A document as read (`GET`) or as written (`POST`/`PUT` response)
+/// can be sent back unchanged: `rev` counts as `base_rev`, and fields the
+/// server adds to responses are ignored ([`RESPONSE_ONLY`]). Parsed by hand because `#[serde(flatten)]` would silently disable
 /// `deny_unknown_fields` on `EntityDoc`, letting typos like `"lables"` through.
 struct WriteRequest {
     /// Optional; must match the path on `PUT`.
@@ -54,6 +56,10 @@ fn parse_json<T: for<'de> Deserialize<'de>>(body: &Bytes) -> Result<T, ApiError>
     serde_json::from_slice(body)
         .map_err(|e| ApiError::BadRequest(format!("invalid request body: {e}")))
 }
+
+/// Fields the server adds to responses; ignored in a request body, so that a
+/// response can be sent back as it is.
+const RESPONSE_ONLY: [&str; 2] = ["referenced_labels", "created_properties"];
 
 /// Attempts of a write that lost a race for a new property key. Each retry
 /// finds the key that the other write created.
@@ -80,7 +86,21 @@ async fn parse_write(
         }
     }
     let id = take(&mut obj, "id")?;
-    let base_rev = take(&mut obj, "base_rev")?;
+    let base_rev: Option<u64> = take(&mut obj, "base_rev")?;
+    let rev: Option<u64> = take(&mut obj, "rev")?;
+    let base_rev = match (base_rev, rev) {
+        (Some(b), Some(r)) if b != r => {
+            return Err(ApiError::violation(
+                "base_rev",
+                "rev_mismatch",
+                format!("`rev` ({r}) and `base_rev` ({b}) differ; send one of them"),
+            ));
+        }
+        (b, r) => b.or(r),
+    };
+    for field in RESPONSE_ONLY {
+        obj.remove(field);
+    }
     let comment = take(&mut obj, "comment")?;
     let on_unknown = if state.create_properties {
         on_unknown
@@ -256,7 +276,7 @@ async fn try_write(
                 return Err(ApiError::violation(
                     "id",
                     "unexpected_field",
-                    "ids and base_rev are assigned by the server on create",
+                    "id, rev and base_rev are assigned by the server on create",
                 ));
             }
             store::create_entity(pool, catalog, validation, input).await

@@ -630,3 +630,48 @@ async fn concurrent_writes_share_new_properties() {
     assert_eq!(used.len(), 3, "{used:?}");
     assert_eq!(created, 3);
 }
+
+/// A document as read, or as returned by a write, can be sent back unchanged:
+/// `rev` counts as `base_rev`, response-only fields are ignored.
+#[tokio::test]
+async fn documents_round_trip() {
+    let Some(app) = app().await else { return };
+    app.seed().await;
+    let (s, mut e) = app
+        .post(
+            "/entities",
+            json!({"kind":"item","labels":{"en":"Ada"},
+                   "statements":{"instance_of":[{"value":{"type":"item","value":"E1"}}],
+                                 "nickname":[{"value":{"type":"string","value":"Enchantress"}}]}}),
+        )
+        .await;
+    assert_eq!(s, StatusCode::CREATED, "{e}");
+    assert!(e["created_properties"].is_array());
+
+    // The write response itself, with a change.
+    e["descriptions"] = json!({"en":"mathematician"});
+    let (s, e) = app.put("/entities/E2", e).await;
+    assert_eq!(s, StatusCode::OK, "{e}");
+    assert_eq!(e["rev"], 2);
+
+    // A read with resolved labels.
+    let (_, mut read) = app.get("/entities/E2?resolve_labels=true").await;
+    assert!(read["referenced_labels"].is_object());
+    read["aliases"] = json!({"en":["Augusta Ada King"]});
+    let (s, body) = app.put("/entities/E2", read.clone()).await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    assert_eq!(body["rev"], 3);
+
+    // A stale copy still conflicts.
+    let (s, body) = app.put("/entities/E2", read.clone()).await;
+    assert_eq!(s, StatusCode::CONFLICT, "{body}");
+
+    // rev and base_rev must agree; neither is allowed on create.
+    read["rev"] = json!(3);
+    read["base_rev"] = json!(2);
+    let (s, body) = app.put("/entities/E2", read).await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(body["error"]["violations"][0]["code"], "rev_mismatch");
+    let (s, _) = app.post("/entities", json!({"kind":"item","rev":1})).await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY);
+}
