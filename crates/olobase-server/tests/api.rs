@@ -796,3 +796,70 @@ async fn schemas_warn_but_never_block() {
     let (_, b) = app.get("/entities/E3?check=true&keys=false").await;
     assert_eq!(b["warnings"][0]["path"], "statements.P4", "{b}");
 }
+
+#[tokio::test]
+async fn rdf_formats() {
+    let Some(app) = app().await else { return };
+    app.seed().await;
+    let (s, b) = app
+        .post(
+            "/entities",
+            json!({"kind":"item","labels":{"en":"Ada & \"Lovelace\""},"statements":{
+                "instance_of":[{"value":{"type":"item","value":"E1"},
+                    "qualifiers":{"P1":[{"type":"somevalue"}]}}]}}),
+        )
+        .await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+
+    let get = |path: String, accept: Option<&'static str>| {
+        let mut r = app.http.get(format!("{}{path}", app.url));
+        if let Some(a) = accept {
+            r = r.header("Accept", a);
+        }
+        async move {
+            let r = r.send().await.unwrap();
+            let status = r.status();
+            let ct = r
+                .headers()
+                .get("content-type")
+                .map(|v| v.to_str().unwrap().to_owned())
+                .unwrap_or_default();
+            (status, ct, r.text().await.unwrap())
+        }
+    };
+    let dump = std::env::var("RDF_DUMP_DIR").ok();
+    for (ext, media) in [
+        ("ttl", "text/turtle"),
+        ("nt", "application/n-triples"),
+        ("rdf", "application/rdf+xml"),
+        ("jsonld", "application/ld+json"),
+    ] {
+        let (s, ct, by_ext) = get(format!("/entities/E2.{ext}"), None).await;
+        assert_eq!(s, StatusCode::OK, "{ext}");
+        assert_eq!(ct, format!("{media}; charset=utf-8"));
+        let (s, ct, by_accept) = get("/entities/E2".into(), Some(media)).await;
+        assert_eq!(s, StatusCode::OK);
+        assert_eq!(ct, format!("{media}; charset=utf-8"));
+        assert_eq!(by_ext, by_accept);
+        if let Some(dir) = &dump {
+            std::fs::write(format!("{dir}/E2.{ext}"), &by_ext).unwrap();
+        }
+    }
+    // JSON stays the default; JSON wins when preferred.
+    for accept in [
+        None,
+        Some("*/*"),
+        Some("application/json, text/turtle;q=0.5"),
+    ] {
+        let (_, ct, _) = get("/entities/E2".into(), accept).await;
+        assert!(ct.starts_with("application/json"), "{accept:?}: {ct}");
+    }
+    let (_, ct, _) = get(
+        "/entities/E2".into(),
+        Some("application/json;q=0.5, text/turtle"),
+    )
+    .await;
+    assert!(ct.starts_with("text/turtle"), "{ct}");
+    let (s, _, _) = get("/entities/E99.nt".into(), None).await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+}

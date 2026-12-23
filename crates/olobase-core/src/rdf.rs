@@ -763,3 +763,230 @@ fn is_pn_local(s: &str) -> bool {
         && s.chars()
             .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
 }
+
+/// Subjects in order of first appearance (the entity first), each with its
+/// triples.
+fn group_by_subject(triples: &[Triple]) -> Vec<(&Term, Vec<&Triple>)> {
+    let mut order: Vec<&Term> = Vec::new();
+    let mut groups: HashMap<&Term, Vec<&Triple>> = HashMap::new();
+    for t in triples {
+        groups
+            .entry(&t.subject)
+            .or_insert_with(|| {
+                order.push(&t.subject);
+                Vec::new()
+            })
+            .push(t);
+    }
+    order
+        .into_iter()
+        .map(|s| (s, groups.remove(s).unwrap_or_default()))
+        .collect()
+}
+
+// ---------------------------------------------------------------------------
+// RDF/XML
+// ---------------------------------------------------------------------------
+
+/// RDF/XML: one `rdf:Description` per subject. Predicates are written with
+/// the installation's prefixes; a predicate no prefix covers gets its own
+/// `nsN` namespace (split after the last `#` or `/`).
+pub fn to_rdfxml(triples: &[Triple], ns: &Namespaces) -> String {
+    let prefixes = ns.prefixes();
+    let mut extra: Vec<String> = Vec::new();
+    // (prefix, namespace) of every predicate, in order.
+    let mut qname = |iri: &str| -> (String, String) {
+        if let Some((p, base)) = prefixes
+            .iter()
+            .find(|(_, base)| iri.strip_prefix(*base).is_some_and(is_xml_local))
+        {
+            return (p.to_string(), iri[base.len()..].to_owned());
+        }
+        let cut = iri.rfind(['#', '/']).map_or(0, |i| i + 1);
+        let (base, local) = iri.split_at(cut);
+        let n = match extra.iter().position(|b| b == base) {
+            Some(n) => n,
+            None => {
+                extra.push(base.to_owned());
+                extra.len() - 1
+            }
+        };
+        (format!("ns{n}"), local.to_owned())
+    };
+
+    let mut body = String::new();
+    let mut used: Vec<&str> = vec!["rdf"];
+    for (subject, group) in group_by_subject(triples) {
+        match subject {
+            Term::Iri(i) => {
+                let _ = writeln!(body, "  <rdf:Description rdf:about=\"{}\">", xml_escape(i));
+            }
+            Term::Blank(b) => {
+                let _ = writeln!(body, "  <rdf:Description rdf:nodeID=\"{}\">", xml_escape(b));
+            }
+            Term::Literal { .. } => continue,
+        }
+        for t in group {
+            let (p, local) = qname(&t.predicate);
+            if let Some((name, _)) = prefixes.iter().find(|(n, _)| *n == p)
+                && !used.contains(name)
+            {
+                used.push(name);
+            }
+            let tag = format!("{p}:{local}");
+            match &t.object {
+                Term::Iri(i) => {
+                    let _ = writeln!(body, "    <{tag} rdf:resource=\"{}\"/>", xml_escape(i));
+                }
+                Term::Blank(b) => {
+                    let _ = writeln!(body, "    <{tag} rdf:nodeID=\"{}\"/>", xml_escape(b));
+                }
+                Term::Literal {
+                    lexical,
+                    datatype,
+                    lang,
+                } => {
+                    let attr = match (datatype, lang) {
+                        (_, Some(l)) => format!(" xml:lang=\"{}\"", xml_escape(l.as_str())),
+                        (Some(dt), None) => format!(" rdf:datatype=\"{}\"", xml_escape(dt)),
+                        (None, None) => String::new(),
+                    };
+                    let _ = writeln!(body, "    <{tag}{attr}>{}</{tag}>", xml_escape(lexical));
+                }
+            }
+        }
+        body.push_str("  </rdf:Description>\n");
+    }
+
+    let mut out = String::from("<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<rdf:RDF");
+    let mut decl: Vec<(String, String)> = prefixes
+        .iter()
+        .filter(|(p, _)| used.contains(p))
+        .map(|(p, b)| (p.to_string(), b.to_string()))
+        .collect();
+    decl.sort();
+    decl.extend(
+        extra
+            .iter()
+            .enumerate()
+            .map(|(n, b)| (format!("ns{n}"), b.clone())),
+    );
+    for (p, base) in decl {
+        let _ = write!(out, "\n    xmlns:{p}=\"{}\"", xml_escape(&base));
+    }
+    out.push_str(">\n");
+    out.push_str(&body);
+    out.push_str("</rdf:RDF>\n");
+    out
+}
+
+/// A safe XML local name: starts with a letter or `_`, then letters,
+/// digits, `_`, `-`, `.`.
+fn is_xml_local(s: &str) -> bool {
+    let mut chars = s.chars();
+    matches!(chars.next(), Some(c) if c.is_ascii_alphabetic() || c == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+}
+
+fn xml_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\r' => out.push_str("&#13;"),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// JSON-LD
+// ---------------------------------------------------------------------------
+
+/// JSON-LD with a `@context` of the installation's prefixes and one node per
+/// subject in `@graph`. Every value is an array of value objects (`@id`,
+/// or `@value` with `@type` / `@language`), so the shape does not depend on
+/// the number of values; `rdf:type` becomes `@type`.
+pub fn to_jsonld(triples: &[Triple], ns: &Namespaces) -> serde_json::Value {
+    use serde_json::{Map, Value as J, json};
+    let prefixes = ns.prefixes();
+    let short = |iri: &str| -> String {
+        prefixes
+            .iter()
+            .find_map(|(p, base)| {
+                let local = iri.strip_prefix(base)?;
+                is_pn_local(local).then(|| format!("{p}:{local}"))
+            })
+            .unwrap_or_else(|| iri.to_owned())
+    };
+    let node_id = |t: &Term| -> String {
+        match t {
+            Term::Iri(i) => short(i),
+            Term::Blank(b) => format!("_:{b}"),
+            Term::Literal { .. } => String::new(),
+        }
+    };
+
+    let rdf_type = format!("{RDF}type");
+    let mut graph = Vec::new();
+    for (subject, group) in group_by_subject(triples) {
+        let mut node = Map::new();
+        node.insert("@id".into(), J::String(node_id(subject)));
+        for t in group {
+            if t.predicate == rdf_type
+                && let Term::Iri(class) = &t.object
+            {
+                let types = node.entry("@type").or_insert_with(|| json!([]));
+                if let J::Array(a) = types {
+                    a.push(J::String(short(class)));
+                }
+                continue;
+            }
+            let value = match &t.object {
+                Term::Literal {
+                    lexical,
+                    datatype,
+                    lang,
+                } => {
+                    let mut v = Map::new();
+                    v.insert("@value".into(), J::String(lexical.clone()));
+                    if let Some(l) = lang {
+                        v.insert("@language".into(), J::String(l.as_str().to_owned()));
+                    } else if let Some(dt) = datatype {
+                        v.insert("@type".into(), J::String(short(dt)));
+                    }
+                    J::Object(v)
+                }
+                other => json!({ "@id": node_id(other) }),
+            };
+            let values = node.entry(short(&t.predicate)).or_insert_with(|| json!([]));
+            if let J::Array(a) = values {
+                a.push(value);
+            }
+        }
+        graph.push(J::Object(node));
+    }
+
+    let mut context = Map::new();
+    let mut used: Vec<(&str, &str)> = prefixes
+        .iter()
+        .filter(|(_, base)| {
+            triples.iter().any(|t| {
+                [&t.subject, &t.object]
+                    .iter()
+                    .any(|term| term_uses(term, base))
+                    || t.predicate.starts_with(base)
+            })
+        })
+        .copied()
+        .collect();
+    used.sort();
+    for (p, base) in used {
+        context.insert(p.to_owned(), J::String(base.to_owned()));
+    }
+    json!({ "@context": context, "@graph": graph })
+}

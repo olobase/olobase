@@ -326,3 +326,84 @@ fn statement_without_id_gets_blank_node() {
     })));
     assert!(out.contains("<https://data.example.org/prop/P1> _:E1-P1-0 ."));
 }
+
+#[test]
+fn rdfxml_has_every_triple() {
+    let c = ctx();
+    let triples = entity_triples(&ada(), &c);
+    let xml = to_rdfxml(&triples, &c.ns);
+    assert!(
+        xml.starts_with("<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<rdf:RDF"),
+        "{xml}"
+    );
+    for fragment in [
+        "xmlns:obd=\"https://data.example.org/prop/direct/\"",
+        "xmlns:rdfs=\"http://www.w3.org/2000/01/rdf-schema#\"",
+        "<rdf:Description rdf:about=\"https://data.example.org/entity/E42\">",
+        "<rdf:type rdf:resource=\"https://olobase.org/ns#Item\"/>",
+        "<rdfs:label xml:lang=\"tr\">Ada Lovelace</rdfs:label>",
+        "<obd:P1 rdf:resource=\"https://data.example.org/entity/E5\"/>",
+        "<obq:P3 rdf:datatype=\"http://www.w3.org/2001/XMLSchema#gYear\">1843</obq:P3>",
+        "<ob:reference rdf:nodeID=",
+    ] {
+        assert!(xml.contains(fragment), "missing `{fragment}` in:\n{xml}");
+    }
+    // One property element per triple.
+    let elements = xml.lines().filter(|l| l.starts_with("    <")).count();
+    assert_eq!(elements, triples.len());
+    assert!(xml.ends_with("</rdf:RDF>\n"));
+}
+
+#[test]
+fn rdfxml_escapes_text() {
+    let e = entity(json!({ "id": "E1", "rev": 1, "kind": "item",
+        "labels": { "en": "Tom & \"Jerry\" <3" } }));
+    let c = ctx();
+    let xml = to_rdfxml(&entity_triples(&e, &c), &c.ns);
+    assert!(
+        xml.contains(">Tom &amp; &quot;Jerry&quot; &lt;3</rdfs:label>"),
+        "{xml}"
+    );
+}
+
+#[test]
+fn jsonld_is_compact_and_complete() {
+    let c = ctx();
+    let triples = entity_triples(&ada(), &c);
+    let doc = to_jsonld(&triples, &c.ns);
+    assert_eq!(doc["@context"]["obe"], "https://data.example.org/entity/");
+    assert_eq!(
+        doc["@context"]["rdfs"],
+        "http://www.w3.org/2000/01/rdf-schema#"
+    );
+    let node = &doc["@graph"][0];
+    assert_eq!(node["@id"], "obe:E42");
+    assert_eq!(node["@type"], json!(["ob:Item"]));
+    assert!(
+        node["rdfs:label"]
+            .as_array()
+            .unwrap()
+            .contains(&json!({ "@value": "Ada Lovelace", "@language": "tr" }))
+    );
+    assert_eq!(node["obd:P1"], json!([{ "@id": "obe:E5" }]));
+    let statement = doc["@graph"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|n| n["@id"] == format!("obs:{S1}"))
+        .unwrap();
+    assert_eq!(
+        statement["obq:P3"],
+        json!([{ "@value": "1843", "@type": "xsd:gYear" }])
+    );
+    // Every triple is in the output once.
+    let count: usize = doc["@graph"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|n| n.as_object().unwrap())
+        .filter(|(k, _)| *k != "@id")
+        .map(|(_, v)| v.as_array().unwrap().len())
+        .sum();
+    assert_eq!(count, triples.len());
+}

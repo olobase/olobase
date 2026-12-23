@@ -10,7 +10,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use olobase_core::lang::{fallback_chain, pick};
-use olobase_core::rdf::{RdfContext, entity_triples, to_turtle};
+use olobase_core::rdf::{RdfContext, entity_triples, to_jsonld, to_ntriples, to_rdfxml, to_turtle};
 use olobase_core::{
     Entity, EntityDoc, EntityId, EntityKind, LangTag, PropertyId, ValidationError, referenced_ids,
 };
@@ -367,14 +367,79 @@ fn add_warnings(
     body["warnings"] = json!(warnings);
 }
 
-/// `GET /entities/{id}` (JSON) and `GET /entities/{id}.ttl` (Turtle).
+/// RDF serializations of an entity, by file extension and media type.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RdfFormat {
+    Turtle,
+    NTriples,
+    RdfXml,
+    JsonLd,
+}
+
+impl RdfFormat {
+    const ALL: [(RdfFormat, &'static str, &'static str); 4] = [
+        (RdfFormat::Turtle, "ttl", "text/turtle"),
+        (RdfFormat::NTriples, "nt", "application/n-triples"),
+        (RdfFormat::RdfXml, "rdf", "application/rdf+xml"),
+        (RdfFormat::JsonLd, "jsonld", "application/ld+json"),
+    ];
+
+    fn media_type(self) -> &'static str {
+        Self::ALL
+            .iter()
+            .find(|(f, ..)| *f == self)
+            .map(|(_, _, m)| *m)
+            .unwrap_or_default()
+    }
+
+    /// `E1.ttl` → (`E1`, Turtle).
+    fn from_path(raw: &str) -> Option<(&str, RdfFormat)> {
+        let (id, ext) = raw.rsplit_once('.')?;
+        Self::ALL
+            .iter()
+            .find(|(_, e, _)| *e == ext)
+            .map(|(f, ..)| (id, *f))
+    }
+
+    /// The first RDF media type in `Accept` with a higher (or equal) quality
+    /// than JSON. `None`: JSON (also for `*/*` or no header).
+    fn from_accept(headers: &HeaderMap) -> Option<RdfFormat> {
+        let accept = headers.get(header::ACCEPT)?.to_str().ok()?;
+        let mut best: Option<(RdfFormat, f32)> = None;
+        let mut json_q = 0.0f32;
+        for part in accept.split(',') {
+            let mut fields = part.split(';').map(str::trim);
+            let media = fields.next().unwrap_or_default().to_ascii_lowercase();
+            let q = fields
+                .find_map(|f| f.strip_prefix("q="))
+                .and_then(|q| q.parse().ok())
+                .unwrap_or(1.0);
+            if media == "application/json" {
+                json_q = json_q.max(q);
+            } else if let Some((f, ..)) = Self::ALL.iter().find(|(_, _, m)| *m == media)
+                && q > 0.0
+                && best.is_none_or(|(_, bq)| q > bq)
+            {
+                best = Some((*f, q));
+            }
+        }
+        best.filter(|(_, q)| *q >= json_q).map(|(f, _)| f)
+    }
+}
+
+/// `GET /entities/{id}`: JSON, or RDF by extension (`.ttl`, `.nt`, `.rdf`,
+/// `.jsonld`) or by `Accept`.
 async fn read(
     State(state): State<Arc<AppState>>,
     Path(raw): Path<String>,
     Query(params): Query<ReadParams>,
+    headers: HeaderMap,
 ) -> Result<Response, ApiError> {
-    if let Some(id) = raw.strip_suffix(".ttl") {
-        return turtle(&state, parse_id(id)?).await;
+    if let Some((id, format)) = RdfFormat::from_path(&raw) {
+        return rdf(&state, parse_id(id)?, format).await;
+    }
+    if let Some(format) = RdfFormat::from_accept(&headers) {
+        return rdf(&state, parse_id(&raw)?, format).await;
     }
     let id = parse_id(&raw)?;
     let mut entity = store::get_entity(&state.pool, id)
@@ -433,7 +498,7 @@ fn single<V: Clone>(map: &BTreeMap<LangTag, V>, chain: &[LangTag]) -> BTreeMap<L
         .collect()
 }
 
-async fn turtle(state: &AppState, id: EntityId) -> Result<Response, ApiError> {
+async fn rdf(state: &AppState, id: EntityId, format: RdfFormat) -> Result<Response, ApiError> {
     let entity = store::get_entity(&state.pool, id)
         .await?
         .ok_or_else(|| ApiError::NotFound(id.to_string()))?;
@@ -444,8 +509,22 @@ async fn turtle(state: &AppState, id: EntityId) -> Result<Response, ApiError> {
         .iter()
         .filter_map(|(p, info)| info.equivalent_iri.clone().map(|t| (*p, t)))
         .collect();
-    let ttl = to_turtle(&entity_triples(&entity, &ctx), &ctx.ns);
-    Ok(([(header::CONTENT_TYPE, "text/turtle; charset=utf-8")], ttl).into_response())
+    let triples = entity_triples(&entity, &ctx);
+    let body = match format {
+        RdfFormat::Turtle => to_turtle(&triples, &ctx.ns),
+        RdfFormat::NTriples => to_ntriples(&triples),
+        RdfFormat::RdfXml => to_rdfxml(&triples, &ctx.ns),
+        RdfFormat::JsonLd => serde_json::to_string_pretty(&to_jsonld(&triples, &ctx.ns))?,
+    };
+    let content_type = format!("{}; charset=utf-8", format.media_type());
+    Ok((
+        [
+            (header::CONTENT_TYPE, content_type),
+            (header::VARY, "Accept".to_owned()),
+        ],
+        body,
+    )
+        .into_response())
 }
 
 async fn history(
