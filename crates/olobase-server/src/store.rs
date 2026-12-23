@@ -4,13 +4,14 @@
 //! validate"), then update `entity`, add a `revision`, rebuild `term`,
 //! `entity_link` and `external_id`, and append to `change_log` (outbox).
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use chrono::{DateTime, Utc};
 use olobase_core::lang::normalize;
 use olobase_core::{
-    Datatype, Entity, EntityDoc, EntityId, EntityKind, LangTag, PropertyId, Rank, Resolved,
-    StatementId, ValidationConfig, ValidationError, Value, referenced_ids, validate,
+    Datatype, Entity, EntityDoc, EntityId, EntityKind, ItemId, LangTag, PropertyId, Rank, Resolved,
+    Statement, StatementId, ValidationConfig, ValidationError, Value, referenced_ids, schema,
+    validate,
 };
 use serde::Serialize;
 use sqlx::{PgPool, Postgres, Transaction};
@@ -48,6 +49,8 @@ impl NewProperties<'_> {
             key: Some(p.key.clone()),
             formatter_url: None,
             equivalent_iri: None,
+            applies_to: None,
+            fields: Vec::new(),
             labels: [(self.lang.clone(), key_label(&p.key))].into(),
             descriptions: Default::default(),
             aliases: Default::default(),
@@ -195,6 +198,23 @@ pub async fn labels(
     Ok(out)
 }
 
+/// Schema warnings for a stored entity (`GET /entities/{id}?check=true`).
+pub async fn stored_warnings(
+    pool: &PgPool,
+    catalog: &Catalog,
+    entity: &Entity,
+) -> Result<Vec<ValidationError>, ApiError> {
+    let mut tx = pool.begin().await?;
+    let lang: LangTag = "en".parse().expect("valid language tag");
+    let none = NewProperties {
+        list: &[],
+        lang: &lang,
+    };
+    let warnings = schema_warnings(&mut tx, catalog, &entity.doc, Some(entity.id), none).await?;
+    tx.rollback().await?;
+    Ok(warnings)
+}
+
 // ---------------------------------------------------------------------------
 // Validation without writing (POST /validate)
 // ---------------------------------------------------------------------------
@@ -206,7 +226,7 @@ pub async fn check(
     doc: &EntityDoc,
     existing: Option<EntityId>,
     new: NewProperties<'_>,
-) -> Result<(), ApiError> {
+) -> Result<Vec<ValidationError>, ApiError> {
     let mut tx = pool.begin().await?;
     let stored = match existing {
         Some(id) => Some(
@@ -226,38 +246,55 @@ pub async fn check(
     let mut errors =
         validation_errors(&mut tx, catalog, vconfig, doc, stored_statements, new).await?;
     errors.extend(term_uniqueness(&mut tx, doc, existing).await?);
-    tx.rollback().await?;
-    if errors.is_empty() {
-        Ok(())
-    } else {
-        Err(ApiError::Validation(errors))
+    if !errors.is_empty() {
+        return Err(ApiError::Validation(errors));
     }
+    let warnings = schema_warnings(&mut tx, catalog, doc, existing, new).await?;
+    tx.rollback().await?;
+    Ok(warnings)
 }
 
 // ---------------------------------------------------------------------------
 // Writes
 // ---------------------------------------------------------------------------
 
-/// Every property has a key. If the document has none, the stored key is
-/// kept (a key is never removed); a new property gets one suggested from its
+/// The table that keeps every key ever given to an entity of this kind, and
+/// its id column. Property and schema keys are separate namespaces.
+fn key_table(kind: EntityKind) -> Option<(&'static str, &'static str)> {
+    match kind {
+        EntityKind::Item => None,
+        EntityKind::Property => Some(("property_key", "property_id")),
+        EntityKind::Schema => Some(("schema_key", "schema_id")),
+    }
+}
+
+/// Every property and schema has a key. If the document has none, the stored
+/// key is kept (a key is never removed); a new one is suggested from the
 /// labels (`instance of` → `instance_of`), made unique with `_2`, `_3`, ….
 async fn fill_key(
     tx: &mut Transaction<'_, Postgres>,
     doc: &mut EntityDoc,
     stored: Option<&EntityDoc>,
 ) -> Result<(), ApiError> {
-    if doc.kind != EntityKind::Property || doc.key.is_some() {
+    let Some((table, _)) = key_table(doc.kind) else {
+        return Ok(());
+    };
+    if doc.key.is_some() {
         return Ok(());
     }
     if let Some(key) = stored.and_then(|s| s.key.clone()) {
         doc.key = Some(key);
         return Ok(());
     }
-    let base =
-        olobase_core::validate::suggest_key(&doc.labels).unwrap_or_else(|| "property".into());
-    let taken: Vec<(String,)> = sqlx::query_as(
-        "SELECT key FROM property_key WHERE key = $1 OR left(key, length($1) + 1) = $1 || '_'",
-    )
+    let fallback = if doc.kind == EntityKind::Schema {
+        "schema"
+    } else {
+        "property"
+    };
+    let base = olobase_core::validate::suggest_key(&doc.labels).unwrap_or_else(|| fallback.into());
+    let taken: Vec<(String,)> = sqlx::query_as(&format!(
+        "SELECT key FROM {table} WHERE key = $1 OR left(key, length($1) + 1) = $1 || '_'"
+    ))
     .bind(&base)
     .fetch_all(&mut **tx)
     .await?;
@@ -275,7 +312,7 @@ pub async fn create_entity(
     catalog: &Catalog,
     vconfig: &ValidationConfig,
     input: WriteInput<'_>,
-) -> Result<Entity, ApiError> {
+) -> Result<(Entity, Vec<ValidationError>), ApiError> {
     check_comment(&input.comment)?;
     let mut tx = pool.begin().await?;
 
@@ -294,10 +331,12 @@ pub async fn create_entity(
     if !errors.is_empty() {
         return Err(ApiError::Validation(errors));
     }
+    let warnings = schema_warnings(&mut tx, catalog, &doc, None, input.new_properties).await?;
 
     let (seq, prefix) = match doc.kind {
         EntityKind::Item => ("item_id_seq", "E"),
         EntityKind::Property => ("property_id_seq", "P"),
+        EntityKind::Schema => ("schema_id_seq", "S"),
     };
     let (n,): (i64,) = sqlx::query_as(&format!("SELECT nextval('{seq}')"))
         .fetch_one(&mut *tx)
@@ -323,7 +362,7 @@ pub async fn create_entity(
     written.push((id, 1));
     append_outbox(&mut tx, &written).await?;
     tx.commit().await.map_err(map_constraint)?;
-    Ok(Entity { id, rev: 1, doc })
+    Ok((Entity { id, rev: 1, doc }, warnings))
 }
 
 pub async fn update_entity(
@@ -333,7 +372,7 @@ pub async fn update_entity(
     id: EntityId,
     base_rev: Option<u64>,
     input: WriteInput<'_>,
-) -> Result<Entity, ApiError> {
+) -> Result<(Entity, Vec<ValidationError>), ApiError> {
     check_comment(&input.comment)?;
     let base_rev = base_rev.ok_or_else(|| {
         ApiError::violation(
@@ -387,10 +426,11 @@ pub async fn update_entity(
     }
 
     assign_statement_ids(&mut doc);
+    let warnings = schema_warnings(&mut tx, catalog, &doc, Some(id), input.new_properties).await?;
     if doc == stored.doc {
         // Null edit: nothing changed, no new revision.
         tx.rollback().await?;
-        return Ok(stored);
+        return Ok((stored, warnings));
     }
     let mut written = create_properties(&mut tx, input.new_properties, input.actor, id).await?;
     let rev = stored.rev + 1;
@@ -415,7 +455,7 @@ pub async fn update_entity(
     written.push((id, rev));
     append_outbox(&mut tx, &written).await?;
     tx.commit().await.map_err(map_constraint)?;
-    Ok(Entity { id, rev, doc })
+    Ok((Entity { id, rev, doc }, warnings))
 }
 
 async fn lock_entity(
@@ -451,6 +491,7 @@ async fn validation_errors(
 
     let mut resolved = Resolved {
         stored_statements,
+        type_property: type_property(tx, catalog, new).await?,
         ..Default::default()
     };
     let cache = catalog.snapshot();
@@ -476,6 +517,82 @@ async fn validation_errors(
     let mut errors = validate(doc, vconfig, &resolved).err().unwrap_or_default();
     errors.extend(new_property_errors(tx, doc, new).await?);
     Ok(errors)
+}
+
+/// The type property (`OLOBASE_TYPE_PROPERTY`): from the cache, from the
+/// properties this write creates, or from the database (a property created
+/// on another server may not be in this cache yet).
+async fn type_property(
+    tx: &mut Transaction<'_, Postgres>,
+    catalog: &Catalog,
+    new: NewProperties<'_>,
+) -> Result<Option<PropertyId>, ApiError> {
+    let key = catalog.type_key();
+    if let Some(id) = catalog.type_property() {
+        return Ok(Some(id));
+    }
+    if let Some(p) = new.list.iter().find(|p| p.key == key) {
+        return Ok(Some(p.id));
+    }
+    let row: Option<(String,)> =
+        sqlx::query_as("SELECT property_id FROM property_key WHERE key = $1")
+            .bind(key)
+            .fetch_optional(&mut **tx)
+            .await?;
+    Ok(row.and_then(|(id,)| id.parse().ok()))
+}
+
+/// Schema warnings for an item (never block the write): the schemas whose
+/// types it has, checked with the types of the items its `target` fields
+/// link to (one query).
+async fn schema_warnings(
+    tx: &mut Transaction<'_, Postgres>,
+    catalog: &Catalog,
+    doc: &EntityDoc,
+    self_id: Option<EntityId>,
+    new: NewProperties<'_>,
+) -> Result<Vec<ValidationError>, ApiError> {
+    if doc.kind != EntityKind::Item {
+        return Ok(Vec::new());
+    }
+    let Some(type_property) = type_property(tx, catalog, new).await? else {
+        return Ok(Vec::new());
+    };
+    let schemas = catalog.schemas();
+    let applicable = schema::applicable(doc, type_property, &schemas);
+    if applicable.is_empty() {
+        return Ok(Vec::new());
+    }
+    let targets = schema::target_items(doc, &applicable);
+    let mut target_types: HashMap<ItemId, BTreeSet<ItemId>> = HashMap::new();
+    if !targets.is_empty() {
+        let ids: Vec<String> = targets.iter().map(ToString::to_string).collect();
+        let rows: Vec<(String, Option<serde_json::Value>)> =
+            sqlx::query_as("SELECT id, doc->'statements'->$2 FROM entity WHERE id = ANY($1)")
+                .bind(&ids)
+                .bind(type_property.to_string())
+                .fetch_all(&mut **tx)
+                .await?;
+        for (id, statements) in rows {
+            let Ok(id) = id.parse::<ItemId>() else {
+                continue;
+            };
+            let mut target = EntityDoc::empty(EntityKind::Item);
+            if let Some(list) =
+                statements.and_then(|s| serde_json::from_value::<Vec<Statement>>(s).ok())
+            {
+                target.statements.insert(type_property, list);
+            }
+            target_types.insert(id, schema::types_of(&target, type_property));
+        }
+        // A self-link: the item's own types as written now.
+        if let Some(EntityId::Item(me)) = self_id
+            && targets.contains(&me)
+        {
+            target_types.insert(me, schema::types_of(doc, type_property));
+        }
+    }
+    Ok(schema::warnings(doc, &applicable, &target_types))
 }
 
 /// The label made from a new key must be free, like any property label: in the
@@ -623,24 +740,8 @@ async fn term_uniqueness(
                     other,
                 ));
             }
-            // A key, once given to a property, names it for good (also after a
-            // rename), so it is checked against every key ever used.
-            if let Some(key) = &doc.key {
-                let owner: Option<(String,)> =
-                    sqlx::query_as("SELECT property_id FROM property_key WHERE key = $1")
-                        .bind(key)
-                        .fetch_optional(&mut **tx)
-                        .await?;
-                if let Some((other,)) = owner.filter(|(o,)| *o != self_id) {
-                    errors.push(uniqueness_error(
-                        "key".into(),
-                        "key_not_unique",
-                        format!("the key `{key}` belongs to property {other}"),
-                        other,
-                    ));
-                }
-            }
         }
+        EntityKind::Schema => {}
         EntityKind::Item => {
             let mut langs = Vec::new();
             let mut labels = Vec::new();
@@ -675,6 +776,23 @@ async fn term_uniqueness(
             }
         }
     }
+    // A key, once given to a property or schema, names it for good (also
+    // after a rename), so it is checked against every key ever used.
+    if let (Some(key), Some((table, column))) = (&doc.key, key_table(doc.kind)) {
+        let owner: Option<(String,)> =
+            sqlx::query_as(&format!("SELECT {column} FROM {table} WHERE key = $1"))
+                .bind(key)
+                .fetch_optional(&mut **tx)
+                .await?;
+        if let Some((other,)) = owner.filter(|(o,)| *o != self_id) {
+            errors.push(uniqueness_error(
+                "key".into(),
+                "key_not_unique",
+                format!("the key `{key}` belongs to {other}"),
+                other,
+            ));
+        }
+    }
     Ok(errors)
 }
 
@@ -704,17 +822,19 @@ async fn write_derived(
     .execute(&mut **tx)
     .await?;
 
-    // Property key: added to the keys of this property; former keys stay.
+    // Key: added to the keys of this property or schema; former keys stay.
     // The check before validation covers the normal case; this one covers a
     // concurrent write that took the key in the meantime.
-    if let Some(key) = &doc.key {
-        sqlx::query("INSERT INTO property_key (key, property_id) VALUES ($1, $2) ON CONFLICT (key) DO NOTHING")
-            .bind(key)
-            .bind(&id_str)
-            .execute(&mut **tx)
-            .await?;
+    if let (Some(key), Some((table, column))) = (&doc.key, key_table(doc.kind)) {
+        sqlx::query(&format!(
+            "INSERT INTO {table} (key, {column}) VALUES ($1, $2) ON CONFLICT (key) DO NOTHING"
+        ))
+        .bind(key)
+        .bind(&id_str)
+        .execute(&mut **tx)
+        .await?;
         let (owner,): (String,) =
-            sqlx::query_as("SELECT property_id FROM property_key WHERE key = $1")
+            sqlx::query_as(&format!("SELECT {column} FROM {table} WHERE key = $1"))
                 .bind(key)
                 .fetch_one(&mut **tx)
                 .await?;
@@ -722,7 +842,7 @@ async fn write_derived(
             return Err(ApiError::violation(
                 "key",
                 "key_not_unique",
-                format!("the key `{key}` belongs to property {owner}"),
+                format!("the key `{key}` belongs to {owner}"),
             ));
         }
     }
@@ -822,9 +942,10 @@ async fn append_outbox(
 ) -> Result<(), ApiError> {
     let ids: Vec<String> = written.iter().map(|(id, _)| id.to_string()).collect();
     let revs: Vec<i64> = written.iter().map(|(_, rev)| *rev as i64).collect();
+    // Properties and schemas are cached by every server copy.
     let properties: Vec<String> = written
         .iter()
-        .filter(|(id, _)| id.kind() == EntityKind::Property)
+        .filter(|(id, _)| id.kind() != EntityKind::Item)
         .map(|(id, _)| id.to_string())
         .collect();
     sqlx::query("SELECT pg_advisory_xact_lock($1)")
@@ -933,6 +1054,7 @@ fn kind_str(kind: EntityKind) -> &'static str {
     match kind {
         EntityKind::Item => "item",
         EntityKind::Property => "property",
+        EntityKind::Schema => "schema",
     }
 }
 

@@ -36,6 +36,7 @@ fn resolved(entities: &[&str]) -> Resolved {
         properties: properties(),
         entities: entities.iter().map(|s| e(s)).collect(),
         stored_statements: HashMap::new(),
+        type_property: Some(p(1)),
     }
 }
 
@@ -242,6 +243,7 @@ fn collect_fetch_validate_flow() {
             .filter(|id| in_db.contains(id))
             .collect(),
         stored_statements: HashMap::new(),
+        type_property: Some(p(1)),
     };
     // 3. validate
     assert_eq!(

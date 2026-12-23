@@ -108,6 +108,7 @@ async fn app_with(create_properties: bool) -> Option<App> {
         qlever_token: None,
         sparql_timeout_secs: 30,
         create_properties,
+        type_property: "instance_of".into(),
     };
     let router = olobase_server::build(&config).await.unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -674,4 +675,124 @@ async fn documents_round_trip() {
     assert_eq!(body["error"]["violations"][0]["code"], "rev_mismatch");
     let (s, _) = app.post("/entities", json!({"kind":"item","rev":1})).await;
     assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY);
+}
+
+#[tokio::test]
+async fn schemas_warn_but_never_block() {
+    let Some(app) = app().await else { return };
+    // Types (E1 event, E2 venue); `instance_of` is created on the fly.
+    for label in ["event", "venue", "person"] {
+        let (s, b) = app
+            .post("/entities", json!({"kind":"item","labels":{"en":label}}))
+            .await;
+        assert_eq!(s, StatusCode::CREATED, "{b}");
+    }
+    let schema = json!({
+        "kind": "schema",
+        "labels": { "en": "Event" },
+        "applies_to": { "instance_of": ["E1"] },
+        "fields": [
+            { "property": "start_time", "type": "time", "required": true, "multiple": false },
+            { "property": "location", "type": "item", "target": { "instance_of": ["E2"] },
+              "qualifiers": [{ "property": "role", "type": "string" }] }
+        ]
+    });
+    // /validate previews the properties it would create.
+    let (s, b) = app.post("/validate", schema.clone()).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert_eq!(b["new_properties"].as_array().unwrap().len(), 4, "{b}");
+
+    let (s, b) = app.post("/entities", schema.clone()).await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+    assert_eq!(b["id"], "S1");
+    assert_eq!(b["key"], "event");
+    assert_eq!(b["applies_to"], json!({ "instance_of": ["E1"] }));
+    assert_eq!(b["fields"][0]["property"], "start_time");
+    assert_eq!(b["fields"][1]["qualifiers"][0]["property"], "role");
+    assert_eq!(b["created_properties"].as_array().unwrap().len(), 4);
+    let (_, ids) = app.get("/entities/S1?keys=false").await;
+    assert_eq!(ids["fields"][0]["property"], "P4", "{ids}");
+    let (s, ttl) = app.get_text("/entities/S1.ttl").await;
+    assert_eq!(s, StatusCode::OK);
+    assert!(ttl.contains("ob:Schema"), "{ttl}");
+
+    // The schema key is taken; a missing type is rejected.
+    let (s, b) = app
+        .post(
+            "/entities",
+            json!({"kind":"schema","key":"event","applies_to":{"instance_of":["E99"]},
+                   "fields":[{"property":"start_time","type":"string"}]}),
+        )
+        .await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY);
+    let paths: Vec<&str> = b["error"]["violations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v["path"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        paths,
+        ["applies_to.instance_of[0]", "fields[0].type", "key"],
+        "{b}"
+    );
+
+    // An event without a start time, at a person: written, with warnings.
+    let (s, b) = app
+        .post(
+            "/entities",
+            json!({"kind":"item","labels":{"en":"Concert"},"statements":{
+                "instance_of":[{"value":{"type":"item","value":"E1"}}],
+                "location":[{"value":{"type":"item","value":"E3"}}]
+            }}),
+        )
+        .await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+    let id = b["id"].as_str().unwrap().to_owned();
+    let warnings: Vec<(&str, &str)> = b["warnings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|w| (w["path"].as_str().unwrap(), w["code"].as_str().unwrap()))
+        .collect();
+    assert_eq!(
+        warnings,
+        [
+            ("statements.start_time", "required_missing"),
+            ("statements.location[0].value", "target_type_unknown"),
+        ]
+    );
+    assert_eq!(b["warnings"][0]["params"]["schema"], "S1");
+
+    // Fixed: no warnings. The response can be sent back with its warnings.
+    let (s, hall) = app
+        .post(
+            "/entities",
+            json!({"kind":"item","labels":{"en":"Big Hall"},"statements":{
+                "instance_of":[{"value":{"type":"item","value":"E2"}}]}}),
+        )
+        .await;
+    assert_eq!(s, StatusCode::CREATED, "{hall}");
+    let mut doc = b.clone();
+    doc["statements"]["start_time"] = json!([
+        {"value":{"type":"time","value":"2026-12-24","precision":"day","calendar":"gregorian"}}
+    ]);
+    doc["statements"]["location"] = json!([{"value":{"type":"item","value":hall["id"]}}]);
+    let (s, b) = app.put(&format!("/entities/{id}"), doc).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert!(b.get("warnings").is_none(), "{b}");
+
+    // ?check=true reports on a stored item; a type change brings warnings back.
+    let (_, b) = app.get(&format!("/entities/{id}?check=true")).await;
+    assert!(b.get("warnings").is_none(), "{b}");
+    let (s, _) = app
+        .put(
+            "/entities/E3",
+            json!({"kind":"item","base_rev":1,"labels":{"en":"person"},"statements":{
+                "instance_of":[{"value":{"type":"item","value":"E1"}}]}}),
+        )
+        .await;
+    assert_eq!(s, StatusCode::OK);
+    let (_, b) = app.get("/entities/E3?check=true&keys=false").await;
+    assert_eq!(b["warnings"][0]["path"], "statements.P4", "{b}");
 }

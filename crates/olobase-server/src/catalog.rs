@@ -1,13 +1,14 @@
-//! Property cache.
+//! Property and schema cache.
 //!
-//! Properties are few and change rarely. Every server copy loads all of them at
-//! start; a property write sends `NOTIFY olobase_property` in its transaction
-//! (delivered on commit) and every copy reloads its cache.
+//! Properties and schemas are few and change rarely. Every server copy loads
+//! all of them at start; a property or schema write sends
+//! `NOTIFY olobase_property` in its transaction (delivered on commit) and
+//! every copy reloads its cache.
 
 use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
 
-use olobase_core::{Datatype, PropertyId};
+use olobase_core::{Datatype, Entity, EntityId, PropertyId};
 use sqlx::PgPool;
 use sqlx::postgres::PgListener;
 
@@ -23,14 +24,40 @@ pub struct PropertyInfo {
     pub key: Option<String>,
 }
 
-#[derive(Default)]
 pub struct Catalog {
     properties: RwLock<Arc<HashMap<PropertyId, PropertyInfo>>>,
     /// Every key ever given to a property, current and former (`property_key`).
     keys: RwLock<Arc<HashMap<String, PropertyId>>>,
+    /// Every schema, by id.
+    schemas: RwLock<Arc<Vec<Entity>>>,
+    /// Key of the type property (`OLOBASE_TYPE_PROPERTY`).
+    type_key: String,
 }
 
 impl Catalog {
+    pub fn new(type_key: &str) -> Self {
+        Self {
+            properties: Default::default(),
+            keys: Default::default(),
+            schemas: Default::default(),
+            type_key: type_key.to_owned(),
+        }
+    }
+
+    /// Key of the type property, e.g. `instance_of`.
+    pub fn type_key(&self) -> &str {
+        &self.type_key
+    }
+
+    /// The type property, if it exists (in this copy's cache).
+    pub fn type_property(&self) -> Option<PropertyId> {
+        self.resolve_key(&self.type_key)
+    }
+
+    pub fn schemas(&self) -> Arc<Vec<Entity>> {
+        self.schemas.read().expect("catalog lock poisoned").clone()
+    }
+
     /// The property a key names (current or former key).
     pub fn resolve_key(&self, key: &str) -> Option<PropertyId> {
         self.keys
@@ -85,9 +112,24 @@ impl Catalog {
             .into_iter()
             .filter_map(|(k, id)| id.parse().ok().map(|id| (k, id)))
             .collect();
+        let schema_rows: Vec<(String, i64, serde_json::Value)> =
+            sqlx::query_as("SELECT id, rev, doc FROM entity WHERE kind = 'schema' ORDER BY id")
+                .fetch_all(pool)
+                .await?;
+        let schemas: Vec<Entity> = schema_rows
+            .into_iter()
+            .filter_map(|(id, rev, doc)| {
+                Some(Entity {
+                    id: id.parse::<EntityId>().ok()?,
+                    rev: rev as u64,
+                    doc: serde_json::from_value(doc).ok()?,
+                })
+            })
+            .collect();
         let n = map.len();
         *self.properties.write().expect("catalog lock poisoned") = Arc::new(map);
         *self.keys.write().expect("catalog lock poisoned") = Arc::new(keys);
+        *self.schemas.write().expect("catalog lock poisoned") = Arc::new(schemas);
         Ok(n)
     }
 }

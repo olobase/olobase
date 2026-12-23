@@ -2,13 +2,15 @@
 //!
 //! Clients may name a property by its key (`instance_of`) instead of its ID
 //! (`P1`) wherever properties are map keys: `statements`, `qualifiers` and
-//! each reference. Keys are resolved to IDs before the document is parsed, so
+//! each reference; in schemas also `applies_to`, `target` and each field's
+//! `property`. Keys are resolved to IDs before the document is parsed, so
 //! the core and the database only ever see IDs; revisions stay valid when a
 //! key is renamed. Validation errors are reported with the names the client
 //! wrote. Responses do the opposite: IDs become current keys ([`apply`]).
 //!
 //! A key no property has yet can create the property ([`OnUnknown`]). Its
-//! datatype is the `type` of the first value written under it.
+//! datatype is the `type` of the first value written under it; in a schema,
+//! the field's `type` (and `item` for `applies_to` and `target` keys).
 
 use std::collections::{BTreeMap, HashMap};
 
@@ -107,6 +109,63 @@ fn visit_property_maps(
     f("statements", statements);
 }
 
+/// Calls `f(path, name, datatype)` for every property a schema names:
+/// `applies_to` and `target` keys (type properties, so `item`) and each
+/// field's `property` (with the field's `type`). `f` may change the name.
+fn visit_schema_names(
+    doc: &mut Map<String, Value>,
+    f: &mut impl FnMut(&str, &mut String, Option<Datatype>),
+) {
+    fn filter(
+        path: &str,
+        map: &mut Value,
+        f: &mut impl FnMut(&str, &mut String, Option<Datatype>),
+    ) {
+        let Value::Object(map) = map else { return };
+        let old = std::mem::take(map);
+        for (name, value) in old {
+            let mut renamed = name.clone();
+            f(
+                &format!("{path}.{name}"),
+                &mut renamed,
+                Some(Datatype::Item),
+            );
+            map.insert(renamed, value);
+        }
+    }
+    fn fields(
+        path: &str,
+        list: &mut Value,
+        f: &mut impl FnMut(&str, &mut String, Option<Datatype>),
+    ) {
+        let Value::Array(list) = list else { return };
+        for (i, field) in list.iter_mut().enumerate() {
+            let Value::Object(field) = field else {
+                continue;
+            };
+            let base = format!("{path}[{i}]");
+            let datatype = field
+                .get("type")
+                .and_then(|t| serde_json::from_value(t.clone()).ok());
+            if let Some(Value::String(name)) = field.get_mut("property") {
+                f(&format!("{base}.property"), name, datatype);
+            }
+            if let Some(target) = field.get_mut("target") {
+                filter(&format!("{base}.target"), target, f);
+            }
+            if let Some(qualifiers) = field.get_mut("qualifiers") {
+                fields(&format!("{base}.qualifiers"), qualifiers, f);
+            }
+        }
+    }
+    if let Some(applies_to) = doc.get_mut("applies_to") {
+        filter("applies_to", applies_to, f);
+    }
+    if let Some(list) = doc.get_mut("fields") {
+        fields("fields", list, f);
+    }
+}
+
 fn is_id(name: &str) -> bool {
     name.parse::<PropertyId>().is_ok()
 }
@@ -133,6 +192,16 @@ pub async fn resolve(
             });
             usage.datatype = usage.datatype.or_else(|| first_datatype(prefix, list));
         }
+    });
+    visit_schema_names(doc, &mut |path, name, datatype| {
+        if is_id(name) {
+            return;
+        }
+        let usage = wanted.entry(name.clone()).or_insert_with(|| Usage {
+            path: path.to_owned(),
+            datatype: None,
+        });
+        usage.datatype = usage.datatype.or(datatype);
     });
     if wanted.is_empty() {
         return Ok(ResolvedKeys::default());
@@ -229,6 +298,12 @@ pub async fn resolve(
             map.insert(id, value);
         }
     });
+    visit_schema_names(doc, &mut |_, name, _| {
+        if let Some(id) = resolved.get(name.as_str()) {
+            written.0.insert(*id, name.clone());
+            *name = id.to_string();
+        }
+    });
     if errors.is_empty() {
         Ok(ResolvedKeys { written, new })
     } else {
@@ -290,20 +365,37 @@ impl WrittenKeys {
     }
 
     fn rewrite_path(&self, path: &str) -> String {
-        let mut parts: Vec<String> = Vec::new();
-        let mut in_property_map = false;
-        for seg in path.split('.') {
-            let (name, rest) = seg.split_at(seg.find('[').unwrap_or(seg.len()));
-            let replaced = match name.parse::<PropertyId>() {
-                Ok(id) if in_property_map => self.0.get(&id).map(String::as_str).unwrap_or(name),
-                _ => name,
-            };
-            parts.push(format!("{replaced}{rest}"));
-            // The segment after these names a property; so does the segment
-            // after `references[j]`.
-            in_property_map = matches!(name, "statements" | "qualifiers" | "references");
-        }
-        parts.join(".")
+        rename_path(path, |id| self.0.get(&id).cloned())
+    }
+}
+
+/// Renames the property IDs in a path: `statements.P1[0].value` →
+/// `statements.instance_of[0].value`.
+fn rename_path(path: &str, name: impl Fn(PropertyId) -> Option<String>) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    let mut in_property_map = false;
+    for seg in path.split('.') {
+        let (id, rest) = seg.split_at(seg.find('[').unwrap_or(seg.len()));
+        let replaced = match id.parse::<PropertyId>() {
+            Ok(p) if in_property_map => name(p).unwrap_or_else(|| id.to_owned()),
+            _ => id.to_owned(),
+        };
+        parts.push(format!("{replaced}{rest}"));
+        // The segment after these names a property; so does the segment
+        // after `references[j]`.
+        in_property_map = matches!(
+            id,
+            "statements" | "qualifiers" | "references" | "applies_to" | "target"
+        );
+    }
+    parts.join(".")
+}
+
+/// Names the properties in warning paths by their current key.
+pub fn apply_paths(warnings: &mut [ValidationError], catalog: &Catalog) {
+    let snapshot = catalog.snapshot();
+    for w in warnings {
+        w.path = rename_path(&w.path, |id| snapshot.get(&id).and_then(|p| p.key.clone()));
     }
 }
 
@@ -324,6 +416,16 @@ pub fn apply(body: &mut Value, catalog: &Catalog) {
         }
     };
     visit_property_maps(doc, &mut |_, map| rename(map));
+    visit_schema_names(doc, &mut |_, name, _| {
+        if let Some(key) = name
+            .parse::<PropertyId>()
+            .ok()
+            .and_then(|id| snapshot.get(&id))
+            .and_then(|p| p.key.clone())
+        {
+            *name = key;
+        }
+    });
     if let Some(Value::Object(labels)) = doc.get_mut("referenced_labels") {
         rename(labels);
     }

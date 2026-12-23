@@ -79,6 +79,7 @@ pub fn check_structure(doc: &EntityDoc, config: &ValidationConfig) -> Vec<Valida
     v.kind_and_datatype(doc);
     v.terms(doc);
     v.statements(doc);
+    v.schema(doc);
     v.errors
 }
 
@@ -121,7 +122,7 @@ impl Checker<'_> {
                     "a property must have a datatype",
                 );
             }
-            (EntityKind::Item, Some(_)) => {
+            (EntityKind::Item | EntityKind::Schema, Some(_)) => {
                 self.error(
                     "datatype",
                     "unexpected_field",
@@ -130,18 +131,22 @@ impl Checker<'_> {
             }
             _ => {}
         }
-        if doc.kind == EntityKind::Property && doc.key.is_none() {
-            self.error("key", "missing_key", "a property must have a key");
+        if doc.kind != EntityKind::Item && doc.key.is_none() {
+            self.error("key", "missing_key", "a property or schema must have a key");
         }
         if let Some(key) = &doc.key {
-            if doc.kind != EntityKind::Property {
-                self.error("key", "unexpected_field", "only properties have a key");
+            if doc.kind == EntityKind::Item {
+                self.error(
+                    "key",
+                    "unexpected_field",
+                    "only properties and schemas have a key",
+                );
             } else if !is_valid_key(key) {
                 self.error(
                     "key",
                     "invalid_key",
                     "a key is 1-64 characters `a-z`, `0-9` and `_`, starts with a letter \
-                     and does not look like an ID (`p12`, `e7`)",
+                     and does not look like an ID (`p12`, `e7`, `s3`)",
                 );
             }
         }
@@ -397,6 +402,117 @@ impl Checker<'_> {
     }
 }
 
+impl Checker<'_> {
+    // -- schemas -------------------------------------------------------------
+
+    fn schema(&mut self, doc: &EntityDoc) {
+        if doc.kind != EntityKind::Schema {
+            if doc.applies_to.is_some() {
+                self.error(
+                    "applies_to",
+                    "unexpected_field",
+                    "only schemas have `applies_to`",
+                );
+            }
+            if !doc.fields.is_empty() {
+                self.error("fields", "unexpected_field", "only schemas have `fields`");
+            }
+            return;
+        }
+        if !doc.statements.is_empty() {
+            self.error(
+                "statements",
+                "unexpected_field",
+                "a schema has no statements",
+            );
+        }
+        match &doc.applies_to {
+            None => self.error(
+                "applies_to",
+                "missing_field",
+                "a schema must say which items it applies to",
+            ),
+            Some(filter) => self.type_filter("applies_to", filter),
+        }
+        self.schema_fields("fields", &doc.fields, true);
+    }
+
+    fn type_filter(&mut self, path: &str, filter: &TypeFilter) {
+        if filter.len() != 1 {
+            self.error(
+                path,
+                "invalid_type_filter",
+                "give exactly one property: the type property, e.g. `instance_of`",
+            );
+        }
+        for (property, items) in filter {
+            let path = format!("{path}.{property}");
+            if items.is_empty() {
+                self.error(&path, "empty_list", "list must not be empty");
+            }
+            let mut seen = HashSet::new();
+            for (i, item) in items.iter().enumerate() {
+                if !seen.insert(item) {
+                    self.error(
+                        format!("{path}[{i}]"),
+                        "duplicate_value",
+                        format!("{item} is listed more than once"),
+                    );
+                }
+            }
+        }
+    }
+
+    fn schema_fields(&mut self, base: &str, fields: &[SchemaField], top: bool) {
+        let mut seen = HashSet::new();
+        for (i, field) in fields.iter().enumerate() {
+            let path = format!("{base}[{i}]");
+            if !seen.insert(field.property) {
+                self.error_with(
+                    format!("{path}.property"),
+                    "duplicate_field",
+                    format!("{} is listed more than once", field.property),
+                    params! { "property" => field.property.to_string() },
+                );
+            }
+            if let Some(target) = &field.target {
+                if field.datatype == Datatype::Item {
+                    self.type_filter(&format!("{path}.target"), target);
+                } else {
+                    self.error(
+                        format!("{path}.target"),
+                        "unexpected_field",
+                        "`target` is only allowed on `item` fields",
+                    );
+                }
+            }
+            if !field.qualifiers.is_empty() {
+                if top {
+                    self.schema_fields(&format!("{path}.qualifiers"), &field.qualifiers, false);
+                } else {
+                    self.error(
+                        format!("{path}.qualifiers"),
+                        "unexpected_field",
+                        "qualifiers cannot have qualifiers",
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// Every field of a schema, qualifier fields included, with its path.
+pub fn schema_fields(doc: &EntityDoc) -> Vec<(String, &SchemaField)> {
+    let mut out = Vec::new();
+    for (i, field) in doc.fields.iter().enumerate() {
+        out.push((format!("fields[{i}]"), field));
+        for (q, qualifier) in field.qualifiers.iter().enumerate() {
+            out.push((format!("fields[{i}].qualifiers[{q}]"), qualifier));
+        }
+    }
+    out
+}
+
 fn is_http_url(s: &str) -> bool {
     let rest = s
         .strip_prefix("https://")
@@ -412,9 +528,11 @@ fn is_http_url(s: &str) -> bool {
 /// Every id a document refers to ("collect").
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RefSet {
-    /// Properties used as statement, qualifier or reference keys.
+    /// Properties used as statement, qualifier or reference keys, and the
+    /// properties a schema names.
     pub properties: BTreeSet<PropertyId>,
-    /// Entities used as values: item and property values, quantity units, globes.
+    /// Entities used as values: item and property values, quantity units,
+    /// globes, and the types a schema names.
     pub entities: BTreeSet<EntityId>,
 }
 
@@ -454,6 +572,21 @@ pub fn referenced_ids(doc: &EntityDoc) -> RefSet {
     }
 
     let mut refs = RefSet::default();
+    let filters = doc.applies_to.iter().chain(
+        schema_fields(doc)
+            .into_iter()
+            .filter_map(|(_, f)| f.target.as_ref()),
+    );
+    for filter in filters {
+        for (property, items) in filter {
+            refs.properties.insert(*property);
+            refs.entities
+                .extend(items.iter().map(|i| EntityId::Item(*i)));
+        }
+    }
+    for (_, field) in schema_fields(doc) {
+        refs.properties.insert(field.property);
+    }
     for (property, statements) in &doc.statements {
         refs.properties.insert(*property);
         for statement in statements {
@@ -479,6 +612,9 @@ pub struct Resolved {
     /// For an update: the statements of the stored entity and their property.
     /// Empty when creating an entity.
     pub stored_statements: HashMap<StatementId, PropertyId>,
+    /// The type property of the installation (`OLOBASE_TYPE_PROPERTY`), if it
+    /// exists. Schemas select items by it.
+    pub type_property: Option<PropertyId>,
 }
 
 impl Resolved {
@@ -529,6 +665,12 @@ pub fn check_references(doc: &EntityDoc, resolved: &Resolved) -> Vec<ValidationE
         }
         c.inner.statement_id = None;
     }
+    if let Some(filter) = &doc.applies_to {
+        c.type_filter("applies_to", filter);
+    }
+    for (path, field) in schema_fields(doc) {
+        c.schema_field(&path, field);
+    }
     c.inner.errors
 }
 
@@ -550,6 +692,59 @@ impl RefChecker<'_> {
             );
         }
         datatype
+    }
+
+    fn type_filter(&mut self, path: &str, filter: &TypeFilter) {
+        for (property, items) in filter {
+            let path = format!("{path}.{property}");
+            match self.resolved.type_property {
+                Some(tp) if tp == *property => {}
+                Some(tp) => self.inner.error_with(
+                    &path,
+                    "not_type_property",
+                    format!("schemas select items by the type property {tp}"),
+                    params! { "type_property" => tp.to_string() },
+                ),
+                None => self.inner.error(
+                    &path,
+                    "type_property_not_found",
+                    "the type property of this installation does not exist yet",
+                ),
+            }
+            for (i, item) in items.iter().enumerate() {
+                let id = EntityId::Item(*item);
+                if !self.resolved.exists(id) {
+                    self.inner.error_with(
+                        format!("{path}[{i}]"),
+                        "entity_not_found",
+                        format!("{id} does not exist"),
+                        params! { "id" => id.to_string() },
+                    );
+                }
+            }
+        }
+    }
+
+    fn schema_field(&mut self, path: &str, field: &SchemaField) {
+        let Some(actual) = self.property(&format!("{path}.property"), field.property) else {
+            return;
+        };
+        if actual != field.datatype {
+            self.inner.error_with(
+                format!("{path}.type"),
+                "datatype_mismatch",
+                format!(
+                    "{} is a `{}` property, not `{}`",
+                    field.property,
+                    snake(actual),
+                    snake(field.datatype)
+                ),
+                params! { "expected" => snake(actual), "actual" => snake(field.datatype) },
+            );
+        }
+        if let Some(target) = &field.target {
+            self.type_filter(&format!("{path}.target"), target);
+        }
     }
 
     fn statement_id(&mut self, base: &str, id: Option<StatementId>, property: PropertyId) {
@@ -760,9 +955,9 @@ fn form(p: TimePrecision) -> &'static str {
     }
 }
 
-/// A property key: 1–64 characters `a-z`, `0-9`, `_`, starting with a letter,
-/// and not shaped like an entity ID in lower case (`p12`, `e7`), so that keys
-/// and IDs can never be confused.
+/// A property or schema key: 1–64 characters `a-z`, `0-9`, `_`, starting with
+/// a letter, and not shaped like an entity ID in lower case (`p12`, `e7`,
+/// `s3`), so that keys and IDs can never be confused.
 pub fn is_valid_key(key: &str) -> bool {
     let b = key.as_bytes();
     if b.is_empty() {
@@ -773,7 +968,7 @@ pub fn is_valid_key(key: &str) -> bool {
         && b.iter()
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'_');
     let id_like =
-        matches!(b[0], b'p' | b'e') && b.len() > 1 && b[1..].iter().all(u8::is_ascii_digit);
+        matches!(b[0], b'p' | b'e' | b's') && b.len() > 1 && b[1..].iter().all(u8::is_ascii_digit);
     well_formed && !id_like
 }
 

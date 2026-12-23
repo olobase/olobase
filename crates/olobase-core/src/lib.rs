@@ -8,6 +8,7 @@ pub mod error;
 pub mod lang;
 pub mod model;
 pub mod rdf;
+pub mod schema;
 pub mod validate;
 
 pub use error::ParseError;

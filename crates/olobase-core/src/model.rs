@@ -89,12 +89,19 @@ numbered_id!(
     'P',
     PropertyId
 );
+numbered_id!(
+    /// Schema id: `S1`. Sorted by number (`S2 < S10`).
+    SchemaId,
+    'S',
+    SchemaId
+);
 
-/// Any entity id: an item or a property.
+/// Any entity id: an item, a property or a schema.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum EntityId {
     Item(ItemId),
     Property(PropertyId),
+    Schema(SchemaId),
 }
 
 impl EntityId {
@@ -102,6 +109,7 @@ impl EntityId {
         match self {
             EntityId::Item(_) => EntityKind::Item,
             EntityId::Property(_) => EntityKind::Property,
+            EntityId::Schema(_) => EntityKind::Schema,
         }
     }
 }
@@ -118,6 +126,12 @@ impl From<PropertyId> for EntityId {
     }
 }
 
+impl From<SchemaId> for EntityId {
+    fn from(id: SchemaId) -> Self {
+        EntityId::Schema(id)
+    }
+}
+
 impl FromStr for EntityId {
     type Err = ParseError;
 
@@ -126,6 +140,8 @@ impl FromStr for EntityId {
             Ok(EntityId::Item(id))
         } else if let Ok(id) = s.parse() {
             Ok(EntityId::Property(id))
+        } else if let Ok(id) = s.parse() {
+            Ok(EntityId::Schema(id))
         } else {
             Err(ParseError::EntityId(s.to_owned()))
         }
@@ -137,6 +153,7 @@ impl fmt::Display for EntityId {
         match self {
             EntityId::Item(id) => id.fmt(f),
             EntityId::Property(id) => id.fmt(f),
+            EntityId::Schema(id) => id.fmt(f),
         }
     }
 }
@@ -168,6 +185,9 @@ pub struct StatementId(pub Uuid);
 pub enum EntityKind {
     Item,
     Property,
+    /// What items of some types are expected to have
+    /// (`docs/ARCHITECTURE.md` §6 "Şemalar").
+    Schema,
 }
 
 /// Property datatype. Only Wikibase datatypes are allowed (no new datatypes,
@@ -422,9 +442,10 @@ pub struct EntityDoc {
     /// Properties only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub datatype: Option<Datatype>,
-    /// Properties only: a stable, language-independent name for programs,
-    /// e.g. `instance_of`. Clients may write it instead of the ID in
-    /// `statements`, `qualifiers` and `references`; the server stores IDs.
+    /// Properties and schemas: a stable, language-independent name for
+    /// programs, e.g. `instance_of` or `event`. Clients may write a property
+    /// key instead of its ID wherever a property is named; the server stores
+    /// IDs. Property keys and schema keys are separate namespaces.
     /// See [`is_valid_key`](crate::validate::is_valid_key).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub key: Option<String>,
@@ -435,6 +456,12 @@ pub struct EntityDoc {
     /// (produces `owl:sameAs` in RDF).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub equivalent_iri: Option<String>,
+    /// Schemas only: the items the schema applies to, by type.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub applies_to: Option<TypeFilter>,
+    /// Schemas only: the expected fields, in form order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fields: Vec<SchemaField>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub labels: BTreeMap<LangTag, String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -443,6 +470,65 @@ pub struct EntityDoc {
     pub aliases: BTreeMap<LangTag, Vec<String>>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub statements: BTreeMap<PropertyId, Vec<Statement>>,
+}
+
+impl EntityDoc {
+    /// A document of this kind with nothing in it.
+    pub fn empty(kind: EntityKind) -> Self {
+        Self {
+            kind,
+            datatype: None,
+            key: None,
+            formatter_url: None,
+            equivalent_iri: None,
+            applies_to: None,
+            fields: Vec::new(),
+            labels: BTreeMap::new(),
+            descriptions: BTreeMap::new(),
+            aliases: BTreeMap::new(),
+            statements: BTreeMap::new(),
+        }
+    }
+}
+
+/// Items by type: `{ "instance_of": ["E1", "E12"] }` matches items whose type
+/// property (one per installation) has one of these values.
+pub type TypeFilter = BTreeMap<PropertyId, Vec<ItemId>>;
+
+/// One expected field of a schema. The rules never block a write; they
+/// produce warnings (`docs/ARCHITECTURE.md` §6 "Şemalar").
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SchemaField {
+    pub property: PropertyId,
+    /// The datatype of the property (the same everywhere). Used to create
+    /// the property when it does not exist yet.
+    #[serde(rename = "type")]
+    pub datatype: Datatype,
+    /// At least one value is expected.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub required: bool,
+    /// `false`: at most one value is expected (one per language for `text`).
+    #[serde(default = "yes", skip_serializing_if = "is_true")]
+    pub multiple: bool,
+    /// `item` fields only: the expected types of the linked items.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<TypeFilter>,
+    /// Expected qualifiers of each statement of this field (one level only).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub qualifiers: Vec<SchemaField>,
+}
+
+fn yes() -> bool {
+    true
+}
+
+fn is_true(b: &bool) -> bool {
+    *b
+}
+
+fn is_false(b: &bool) -> bool {
+    !*b
 }
 
 /// A stored entity: id, revision and content.

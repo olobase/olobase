@@ -11,7 +11,9 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use olobase_core::lang::{fallback_chain, pick};
 use olobase_core::rdf::{RdfContext, entity_triples, to_turtle};
-use olobase_core::{Entity, EntityDoc, EntityId, EntityKind, LangTag, PropertyId, referenced_ids};
+use olobase_core::{
+    Entity, EntityDoc, EntityId, EntityKind, LangTag, PropertyId, ValidationError, referenced_ids,
+};
 use serde::Deserialize;
 use serde_json::json;
 
@@ -59,7 +61,7 @@ fn parse_json<T: for<'de> Deserialize<'de>>(body: &Bytes) -> Result<T, ApiError>
 
 /// Fields the server adds to responses; ignored in a request body, so that a
 /// response can be sent back as it is.
-const RESPONSE_ONLY: [&str; 2] = ["referenced_labels", "created_properties"];
+const RESPONSE_ONLY: [&str; 3] = ["referenced_labels", "created_properties", "warnings"];
 
 /// Attempts of a write that lost a race for a new property key. Each retry
 /// finds the key that the other write created.
@@ -203,10 +205,10 @@ async fn create(
     body: Bytes,
 ) -> Result<Response, ApiError> {
     let actor = require_actor(&state, &headers)?;
-    let (entity, created) = write(&state, None, &actor, &body).await?;
+    let (entity, created, warnings) = write(&state, None, &actor, &body).await?;
     let mut res = (
         StatusCode::CREATED,
-        Json(entity_body(&entity, &created, &state, &params)?),
+        Json(entity_body(&entity, &created, warnings, &state, &params)?),
     )
         .into_response();
     if let Ok(v) = HeaderValue::from_str(&format!("/entities/{}", entity.id)) {
@@ -224,40 +226,45 @@ async fn update(
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let actor = require_actor(&state, &headers)?;
     let id = parse_id(&id)?;
-    let (entity, created) = write(&state, Some(id), &actor, &body).await?;
-    Ok(Json(entity_body(&entity, &created, &state, &params)?))
+    let (entity, created, warnings) = write(&state, Some(id), &actor, &body).await?;
+    Ok(Json(entity_body(
+        &entity, &created, warnings, &state, &params,
+    )?))
 }
 
 /// Creates an entity (`id` is `None`) or updates one, together with the
-/// properties it needs. Returns the entity and the properties created.
+/// properties it needs. Returns the entity, the properties created and the
+/// schema warnings.
 async fn write(
     state: &AppState,
     id: Option<EntityId>,
     actor: &Actor,
     body: &Bytes,
-) -> Result<(Entity, Vec<NewProperty>), ApiError> {
+) -> Result<Written, ApiError> {
     let mut attempt = 1;
-    let (entity, created) = loop {
+    let (entity, created, warnings) = loop {
         match try_write(state, id, actor, body).await {
             Err(ApiError::KeyConflict(_)) if attempt < KEY_CONFLICT_ATTEMPTS => attempt += 1,
             result => break result?,
         }
     };
-    // A property write changes keys and datatypes: reload this replica's
+    // A property or schema write changes the cache: reload this replica's
     // catalog now, so the response and the next request see it (other
     // replicas follow through NOTIFY).
-    if entity.doc.kind == EntityKind::Property || !created.is_empty() {
+    if entity.doc.kind != EntityKind::Item || !created.is_empty() {
         state.catalog.reload(&state.pool).await?;
     }
-    Ok((entity, created))
+    Ok((entity, created, warnings))
 }
+
+type Written = (Entity, Vec<NewProperty>, Vec<ValidationError>);
 
 async fn try_write(
     state: &AppState,
     id: Option<EntityId>,
     actor: &Actor,
     body: &Bytes,
-) -> Result<(Entity, Vec<NewProperty>), ApiError> {
+) -> Result<Written, ApiError> {
     let (req, resolved) = parse_write(state, body, OnUnknown::Create).await?;
     let lang = key_label_lang(state);
     let input = WriteInput {
@@ -292,8 +299,8 @@ async fn try_write(
             store::update_entity(pool, catalog, validation, id, req.base_rev, input).await
         }
     };
-    let entity = result.map_err(|e| resolved.written.rewrite(e))?;
-    Ok((entity, resolved.new))
+    let (entity, warnings) = result.map_err(|e| resolved.written.rewrite(e))?;
+    Ok((entity, resolved.new, warnings))
 }
 
 #[derive(Deserialize)]
@@ -308,6 +315,9 @@ struct ReadParams {
     /// Name properties by their key (`instance_of`); `keys=false` gives IDs.
     #[serde(default = "yes")]
     keys: bool,
+    /// Add `warnings`: the item checked against the schemas that apply to it.
+    #[serde(default)]
+    check: bool,
 }
 
 #[derive(Deserialize)]
@@ -321,10 +331,12 @@ fn yes() -> bool {
 }
 
 /// Serializes a written entity, naming properties by key unless `keys=false`.
-/// `created_properties` lists the properties the write created, if any.
+/// `created_properties` lists the properties the write created, `warnings`
+/// what the schemas expected but did not find, if any.
 fn entity_body(
     entity: &Entity,
     created: &[NewProperty],
+    warnings: Vec<ValidationError>,
     state: &AppState,
     params: &KeysParam,
 ) -> Result<serde_json::Value, ApiError> {
@@ -335,7 +347,24 @@ fn entity_body(
     if !created.is_empty() {
         body["created_properties"] = json!(created);
     }
+    add_warnings(&mut body, warnings, state, params.keys);
     Ok(body)
+}
+
+/// Adds `warnings` (only if there are any), paths named like the body.
+fn add_warnings(
+    body: &mut serde_json::Value,
+    mut warnings: Vec<ValidationError>,
+    state: &AppState,
+    keys: bool,
+) {
+    if warnings.is_empty() {
+        return;
+    }
+    if keys {
+        keys::apply_paths(&mut warnings, &state.catalog);
+    }
+    body["warnings"] = json!(warnings);
 }
 
 /// `GET /entities/{id}` (JSON) and `GET /entities/{id}.ttl` (Turtle).
@@ -351,6 +380,11 @@ async fn read(
     let mut entity = store::get_entity(&state.pool, id)
         .await?
         .ok_or_else(|| ApiError::NotFound(raw.clone()))?;
+    let warnings = if params.check {
+        store::stored_warnings(&state.pool, &state.catalog, &entity).await?
+    } else {
+        Vec::new()
+    };
 
     let lang: Option<LangTag> = parse_langs(&params.lang)?.and_then(|v| v.into_iter().next());
     let chain = match &lang {
@@ -388,6 +422,7 @@ async fn read(
     if params.keys {
         keys::apply(&mut body, &state.catalog);
     }
+    add_warnings(&mut body, warnings, &state, params.keys);
     Ok(Json(body).into_response())
 }
 
@@ -495,7 +530,7 @@ async fn validate(
 ) -> Result<Response, ApiError> {
     let (req, resolved) = parse_write(&state, &body, OnUnknown::Preview).await?;
     let existing = params.for_id.as_deref().map(parse_id).transpose()?;
-    store::check(
+    let warnings = store::check(
         &state.pool,
         &state.catalog,
         &state.validation,
@@ -509,6 +544,15 @@ async fn validate(
     .await
     .map_err(|e| resolved.written.rewrite(e))?;
     let mut res = json!({ "valid": true });
+    // Paths as the client wrote them.
+    let warnings: Vec<ValidationError> =
+        match resolved.written.rewrite(ApiError::Validation(warnings)) {
+            ApiError::Validation(w) => w,
+            _ => Vec::new(),
+        };
+    if !warnings.is_empty() {
+        res["warnings"] = json!(warnings);
+    }
     if !resolved.new.is_empty() {
         // No IDs: they are assigned when the properties are created.
         res["new_properties"] = resolved

@@ -185,6 +185,7 @@ pub fn entity_triples(entity: &Entity, ctx: &RdfContext) -> Vec<Triple> {
     let class = match doc.kind {
         EntityKind::Item => "Item",
         EntityKind::Property => "Property",
+        EntityKind::Schema => "Schema",
     };
     g.add(
         &subject,
@@ -221,6 +222,8 @@ pub fn entity_triples(entity: &Entity, ctx: &RdfContext) -> Vec<Triple> {
             );
         }
     }
+
+    g.schema(&subject, entity.id, doc);
 
     for (property, statements) in &doc.statements {
         // Direct edges: preferred statements if any, otherwise normal ones.
@@ -260,6 +263,62 @@ impl Gen<'_> {
             predicate: predicate.to_owned(),
             object,
         });
+    }
+
+    /// A schema: `ob:appliesTo` types and one blank node per field
+    /// (`ob:field`, ordered by `ob:order`; qualifier fields by `ob:qualifier`).
+    fn schema(&mut self, subject: &Term, id: EntityId, doc: &EntityDoc) {
+        if let Some(filter) = &doc.applies_to {
+            self.type_filter(subject, &format!("{OB}appliesTo"), filter);
+        }
+        for (i, field) in doc.fields.iter().enumerate() {
+            let node = Term::Blank(format!("{id}-f{i}"));
+            self.add(subject, &format!("{OB}field"), node.clone());
+            self.schema_field(&node, field, i);
+            for (q, qualifier) in field.qualifiers.iter().enumerate() {
+                let qnode = Term::Blank(format!("{id}-f{i}q{q}"));
+                self.add(&node, &format!("{OB}qualifier"), qnode.clone());
+                self.schema_field(&qnode, qualifier, q);
+            }
+        }
+    }
+
+    fn schema_field(&mut self, node: &Term, field: &SchemaField, order: usize) {
+        self.add(
+            node,
+            &format!("{OB}property"),
+            Term::iri(self.ctx.ns.entity_iri(field.property)),
+        );
+        self.add(
+            node,
+            &format!("{OB}datatype"),
+            Term::iri(format!("{OB}{}", datatype_class(field.datatype))),
+        );
+        self.add(
+            node,
+            &format!("{OB}order"),
+            Term::typed(order.to_string(), "integer"),
+        );
+        self.add(
+            node,
+            &format!("{OB}required"),
+            Term::typed(field.required.to_string(), "boolean"),
+        );
+        self.add(
+            node,
+            &format!("{OB}multiple"),
+            Term::typed(field.multiple.to_string(), "boolean"),
+        );
+        if let Some(target) = &field.target {
+            self.type_filter(node, &format!("{OB}target"), target);
+        }
+    }
+
+    /// Types are listed as items; the type property is fixed per installation.
+    fn type_filter(&mut self, subject: &Term, predicate: &str, filter: &TypeFilter) {
+        for item in filter.values().flatten() {
+            self.add(subject, predicate, Term::iri(self.ctx.ns.entity_iri(*item)));
+        }
     }
 
     /// `obs:<uuid>`; a statement without an id (not yet stored) gets a blank node.

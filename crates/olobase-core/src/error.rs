@@ -13,7 +13,13 @@ pub enum ParseError {
         "invalid property id `{0}`: expected `P` followed by a positive number without leading zeros"
     )]
     PropertyId(String),
-    #[error("invalid entity id `{0}`: expected an item id (`E42`) or a property id (`P1`)")]
+    #[error(
+        "invalid schema id `{0}`: expected `S` followed by a positive number without leading zeros"
+    )]
+    SchemaId(String),
+    #[error(
+        "invalid entity id `{0}`: expected an item id (`E42`), a property id (`P1`) or a schema id (`S1`)"
+    )]
     EntityId(String),
     #[error("invalid language tag `{0}`")]
     LangTag(String),

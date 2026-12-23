@@ -107,6 +107,7 @@ async fn env() -> Option<Env> {
         qlever_token: None,
         sparql_timeout_secs: 30,
         create_properties: true,
+        type_property: "instance_of".into(),
     };
     let pool = olobase_server::connect(&config).await.unwrap();
     sync::ensure_consumer(&pool).await.unwrap();

@@ -72,7 +72,7 @@ pub async fn build(config: &Config) -> Result<axum::Router, Box<dyn std::error::
 }
 
 pub async fn build_with_pool(pool: PgPool, config: &Config) -> Result<axum::Router, sqlx::Error> {
-    let catalog = Arc::new(Catalog::default());
+    let catalog = Arc::new(Catalog::new(&config.type_property));
     catalog.reload(&pool).await?;
     tokio::spawn(catalog::listen(pool.clone(), catalog.clone()));
 
