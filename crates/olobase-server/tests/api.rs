@@ -863,3 +863,180 @@ async fn rdf_formats() {
     let (s, _, _) = get("/entities/E99.nt".into(), None).await;
     assert_eq!(s, StatusCode::NOT_FOUND);
 }
+
+#[tokio::test]
+async fn delete_and_restore() {
+    let Some(app) = app().await else { return };
+    app.seed().await; // P1 instance_of, E1 human
+    let (s, b) = app
+        .post(
+            "/entities",
+            json!({"kind":"item","labels":{"en":"Ada"},"statements":{
+                "instance_of":[{"value":{"type":"item","value":"E1"}}],
+                "wikidata_id":[{"value":{"type":"external_id","value":"Q7259"}}]}}),
+        )
+        .await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+    let del = |path: &str| {
+        app.http
+            .delete(format!("{}{path}", app.url))
+            .bearer_auth(TOKEN)
+            .send()
+    };
+    let json = |r: reqwest::Response| async move { (r.status(), r.json::<Value>().await.unwrap()) };
+
+    // E1 is linked from E2: refused, with the list.
+    let (s, b) = json(del("/entities/E1?base_rev=1").await.unwrap()).await;
+    assert_eq!(s, StatusCode::CONFLICT);
+    assert_eq!(b["error"]["code"], "entity_in_use");
+    assert_eq!(b["error"]["linked_from"], json!(["E2"]));
+    // base_rev is required and checked.
+    let (s, _) = json(del("/entities/E2").await.unwrap()).await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY);
+    let (s, _) = json(del("/entities/E2?base_rev=7").await.unwrap()).await;
+    assert_eq!(s, StatusCode::CONFLICT);
+    let (s, b) = json(
+        del("/entities/E2?base_rev=1&comment=duplicate")
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert_eq!(b, json!({ "id": "E2", "rev": 2, "deleted": true }));
+
+    // Reading gives 410; the history stays.
+    let (s, b) = app.get("/entities/E2").await;
+    assert_eq!(s, StatusCode::GONE);
+    assert_eq!(b["error"]["code"], "entity_deleted");
+    assert_eq!(b["error"]["rev"], 2);
+    assert_eq!(b["error"]["deleted_by"], "ayse");
+    let (s, _) = app.get_text("/entities/E2.ttl").await;
+    assert_eq!(s, StatusCode::GONE);
+    let (_, h) = app.get("/entities/E2/history").await;
+    assert_eq!(h["revisions"][0]["deleted"], true);
+    assert_eq!(h["revisions"][0]["comment"], "duplicate");
+    assert!(h["revisions"][1].get("deleted").is_none());
+    let (s, r) = app.get("/entities/E2/revisions/2").await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(r["labels"]["en"], "Ada");
+    let (s, _) = app
+        .put("/entities/E2", json!({"kind":"item","base_rev":2}))
+        .await;
+    assert_eq!(s, StatusCode::GONE);
+    let (s, _) = json(del("/entities/E2?base_rev=2").await.unwrap()).await;
+    assert_eq!(s, StatusCode::GONE);
+    // Its external id and links are gone.
+    let (_, f) = app.get("/entities?external=P2:Q7259").await;
+    assert_eq!(f["entities"], json!([]));
+    let (_, l) = app.get("/entities/E1/links").await;
+    assert_eq!(l["linked_from"], json!([]));
+
+    // Now E1 can go; a deleted entity cannot be linked to.
+    let (s, _) = json(del("/entities/E1?base_rev=1").await.unwrap()).await;
+    assert_eq!(s, StatusCode::OK);
+    let (s, b) = app
+        .post(
+            "/entities",
+            json!({"kind":"item","statements":{"instance_of":[{"value":{"type":"item","value":"E1"}}]}}),
+        )
+        .await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(b["error"]["violations"][0]["code"], "entity_not_found");
+
+    // Restore: E2 needs E1 back first.
+    let restore = |path: String| {
+        app.http
+            .post(format!("{}{path}", app.url))
+            .bearer_auth(TOKEN)
+            .send()
+    };
+    let (s, b) = json(
+        restore("/entities/E2/restore?base_rev=2".into())
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{b}");
+    assert_eq!(b["error"]["violations"][0]["code"], "entity_not_found");
+    let (s, _) = json(
+        restore("/entities/E1/restore?base_rev=2".into())
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    let (s, b) = json(
+        restore("/entities/E2/restore?base_rev=2".into())
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert_eq!(b["rev"], 3);
+    assert_eq!(b["statements"]["instance_of"][0]["value"]["value"], "E1");
+    let (s, b) = json(
+        restore("/entities/E2/restore?base_rev=3".into())
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CONFLICT);
+    assert_eq!(b["error"]["code"], "not_deleted");
+    let (_, f) = app.get("/entities?external=P2:Q7259").await;
+    assert_eq!(f["entities"], json!(["E2"]));
+
+    // A deleted property: its label is free again, its key is not.
+    let (s, b) = app
+        .post(
+            "/entities",
+            json!({"kind":"property","datatype":"string","labels":{"en":"colour"}}),
+        )
+        .await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+    let pid = b["id"].as_str().unwrap().to_owned();
+    let (s, _) = json(del(&format!("/entities/{pid}?base_rev=1")).await.unwrap()).await;
+    assert_eq!(s, StatusCode::OK);
+    let (s, b) = app
+        .post(
+            "/entities",
+            json!({"kind":"property","datatype":"string","labels":{"en":"colour"}}),
+        )
+        .await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+    assert_eq!(b["key"], "colour_2");
+    let (s, b) = app
+        .post(
+            "/entities",
+            json!({"kind":"item","statements":{"colour":[{"value":{"type":"string","value":"red"}}]}}),
+        )
+        .await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{b}");
+    assert_eq!(b["error"]["violations"][0]["code"], "property_not_found");
+}
+
+/// Two items updated at the same time, each linking to the other: the
+/// `FOR KEY SHARE` locks on link targets must not deadlock with the update
+/// locks (`FOR NO KEY UPDATE`).
+#[tokio::test]
+async fn mutual_links_update_concurrently() {
+    let Some(app) = app().await else { return };
+    app.seed().await; // P1 instance_of, E1
+    for label in ["a", "b"] {
+        let (s, _) = app
+            .post("/entities", json!({"kind":"item","labels":{"en":label}}))
+            .await;
+        assert_eq!(s, StatusCode::CREATED);
+    }
+    for rev in 1..=10u64 {
+        let doc = |target: &str| {
+            json!({"kind":"item","base_rev":rev,"labels":{"en":format!("{target}-{rev}")},
+                   "statements":{"instance_of":[{"value":{"type":"item","value":target}}]}})
+        };
+        let (a, b) = tokio::join!(
+            app.put("/entities/E2", doc("E3")),
+            app.put("/entities/E3", doc("E2"))
+        );
+        assert_eq!(a.0, StatusCode::OK, "{}", a.1);
+        assert_eq!(b.0, StatusCode::OK, "{}", b.1);
+    }
+}

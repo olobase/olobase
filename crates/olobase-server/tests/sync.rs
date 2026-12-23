@@ -205,6 +205,16 @@ async fn changes_reach_sparql() {
     env.sync().await;
     assert_eq!(env.select(&count).await, before);
     assert_eq!(sync::lag(&env.pool).await.unwrap(), Some(0));
+
+    // Delete: the graph is dropped; restore brings it back.
+    env.write(Method::DELETE, "/entities/E2?base_rev=2", json!(null))
+        .await;
+    env.sync().await;
+    assert!(env.select(&labels).await.is_empty());
+    env.write(Method::POST, "/entities/E2/restore?base_rev=3", json!(null))
+        .await;
+    env.sync().await;
+    assert_eq!(env.select(&labels).await, vec!["\"Augusta Ada King\"@en"]);
 }
 
 #[tokio::test]

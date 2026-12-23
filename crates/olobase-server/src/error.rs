@@ -22,6 +22,23 @@ pub enum ApiError {
     InvalidCredentials,
     #[error("{0} not found")]
     NotFound(String),
+    /// 410: the entity was deleted; its history can still be read.
+    #[error("{id} was deleted in revision {rev}")]
+    Gone {
+        id: String,
+        rev: u64,
+        deleted_by: Option<String>,
+        deleted_at: Option<chrono::DateTime<chrono::Utc>>,
+    },
+    /// 409: other entities link to the entity being deleted.
+    #[error("{id} is used by {} other entities; remove those links first", .linked_from.len())]
+    EntityInUse {
+        id: String,
+        linked_from: Vec<String>,
+    },
+    /// 409: restore of an entity that is not deleted.
+    #[error("{0} is not deleted")]
+    NotDeleted(String),
     #[error("document has {} validation errors", .0.len())]
     Validation(Vec<ValidationError>),
     #[error("the entity changed since revision {base_rev}; current revision is {current_rev}")]
@@ -95,6 +112,24 @@ impl IntoResponse for ApiError {
             ApiError::NotFound(_) => (
                 StatusCode::NOT_FOUND,
                 json!({ "code": "not_found", "message": message }),
+            ),
+            ApiError::Gone {
+                id,
+                rev,
+                deleted_by,
+                deleted_at,
+            } => (
+                StatusCode::GONE,
+                json!({ "code": "entity_deleted", "message": message, "id": id, "rev": rev,
+                        "deleted_by": deleted_by, "deleted_at": deleted_at }),
+            ),
+            ApiError::EntityInUse { linked_from, .. } => (
+                StatusCode::CONFLICT,
+                json!({ "code": "entity_in_use", "message": message, "linked_from": linked_from }),
+            ),
+            ApiError::NotDeleted(_) => (
+                StatusCode::CONFLICT,
+                json!({ "code": "not_deleted", "message": message }),
             ),
             ApiError::Validation(violations) => (
                 StatusCode::UNPROCESSABLE_ENTITY,

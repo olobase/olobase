@@ -71,13 +71,43 @@ fn key_label(key: &str) -> String {
 /// Advisory lock key that orders `change_log` inserts ("olobase" in ASCII).
 const OUTBOX_LOCK: i64 = 0x006f_6c6f_6261_7365;
 
+/// The current entity; `None` if it never existed, [`ApiError::Gone`] if it
+/// was deleted.
 pub async fn get_entity(pool: &PgPool, id: EntityId) -> Result<Option<Entity>, ApiError> {
-    let row: Option<(i64, serde_json::Value)> =
-        sqlx::query_as("SELECT rev, doc FROM entity WHERE id = $1")
+    let row: Option<(i64, serde_json::Value, bool)> =
+        sqlx::query_as("SELECT rev, doc, deleted FROM entity WHERE id = $1")
             .bind(id.to_string())
             .fetch_optional(pool)
             .await?;
-    row.map(|(rev, doc)| to_entity(id, rev, doc)).transpose()
+    match row {
+        None => Ok(None),
+        Some((rev, _, true)) => Err(gone(pool, id, rev).await),
+        Some((rev, doc, false)) => to_entity(id, rev, doc).map(Some),
+    }
+}
+
+/// The 410 error of a deleted entity, with who deleted it and when.
+async fn gone<'e, E: sqlx::PgExecutor<'e>>(executor: E, id: EntityId, rev: i64) -> ApiError {
+    type Row = (String, Option<String>, DateTime<Utc>);
+    let row: Result<Option<Row>, _> = sqlx::query_as(
+        "SELECT author, author_name, created_at FROM revision WHERE entity_id = $1 AND rev = $2",
+    )
+    .bind(id.to_string())
+    .bind(rev)
+    .fetch_optional(executor)
+    .await;
+    let row = match row {
+        Ok(r) => r,
+        Err(e) => return e.into(),
+    };
+    ApiError::Gone {
+        id: id.to_string(),
+        rev: rev as u64,
+        deleted_by: row
+            .as_ref()
+            .map(|(a, n, _)| n.clone().unwrap_or_else(|| a.clone())),
+        deleted_at: row.map(|(_, _, t)| t),
+    }
 }
 
 fn to_entity(id: EntityId, rev: i64, doc: serde_json::Value) -> Result<Entity, ApiError> {
@@ -97,14 +127,24 @@ pub struct RevisionInfo {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub comment: Option<String>,
     pub created_at: DateTime<Utc>,
+    /// This revision deleted the entity (its document is the one before).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub deleted: bool,
 }
 
-/// `revision` row: `(rev | doc, author, author_name, comment, created_at)`.
-type RevRow<T> = (T, String, Option<String>, Option<String>, DateTime<Utc>);
+/// `revision` row: `(rev | doc, author, author_name, comment, created_at, deleted)`.
+type RevRow<T> = (
+    T,
+    String,
+    Option<String>,
+    Option<String>,
+    DateTime<Utc>,
+    bool,
+);
 
 pub async fn history(pool: &PgPool, id: EntityId) -> Result<Vec<RevisionInfo>, ApiError> {
     let rows: Vec<RevRow<i64>> = sqlx::query_as(
-        "SELECT rev, author, author_name, comment, created_at FROM revision
+        "SELECT rev, author, author_name, comment, created_at, deleted FROM revision
          WHERE entity_id = $1 ORDER BY rev DESC",
     )
     .bind(id.to_string())
@@ -113,12 +153,13 @@ pub async fn history(pool: &PgPool, id: EntityId) -> Result<Vec<RevisionInfo>, A
     Ok(rows
         .into_iter()
         .map(
-            |(rev, author, author_name, comment, created_at)| RevisionInfo {
+            |(rev, author, author_name, comment, created_at, deleted)| RevisionInfo {
                 rev: rev as u64,
                 author,
                 author_name,
                 comment,
                 created_at,
+                deleted,
             },
         )
         .collect())
@@ -130,14 +171,14 @@ pub async fn revision(
     rev: u64,
 ) -> Result<Option<(Entity, RevisionInfo)>, ApiError> {
     let row: Option<RevRow<serde_json::Value>> = sqlx::query_as(
-        "SELECT doc, author, author_name, comment, created_at FROM revision
+        "SELECT doc, author, author_name, comment, created_at, deleted FROM revision
              WHERE entity_id = $1 AND rev = $2",
     )
     .bind(id.to_string())
     .bind(rev as i64)
     .fetch_optional(pool)
     .await?;
-    row.map(|(doc, author, author_name, comment, created_at)| {
+    row.map(|(doc, author, author_name, comment, created_at, deleted)| {
         Ok((
             to_entity(id, rev as i64, doc)?,
             RevisionInfo {
@@ -146,6 +187,7 @@ pub async fn revision(
                 author_name,
                 comment,
                 created_at,
+                deleted,
             },
         ))
     })
@@ -458,21 +500,189 @@ pub async fn update_entity(
     Ok((Entity { id, rev, doc }, warnings))
 }
 
+/// Deletes an entity: a deletion revision, no physical delete
+/// (docs/ARCHITECTURE.md §8 «Silme»). Refused while other entities link to
+/// it. The document stays in the row for [`restore_entity`]; terms, external
+/// ids and the entity's own links are removed, so its labels can be reused.
+/// IDs and keys are never reused.
+pub async fn delete_entity(
+    pool: &PgPool,
+    id: EntityId,
+    base_rev: Option<u64>,
+    comment: Option<String>,
+    actor: &Actor,
+) -> Result<u64, ApiError> {
+    check_comment(&comment)?;
+    let base_rev = require_base_rev(base_rev)?;
+    let mut tx = pool.begin().await?;
+    // `FOR UPDATE` waits for writes that are about to link to this entity
+    // (they hold `FOR KEY SHARE`), so their links are seen below.
+    let (stored, deleted) = lock_row(&mut tx, id, "FOR UPDATE")
+        .await?
+        .ok_or_else(|| ApiError::NotFound(id.to_string()))?;
+    if deleted {
+        return Err(gone(&mut *tx, id, stored.rev as i64).await);
+    }
+    if stored.rev != base_rev {
+        return Err(ApiError::EditConflict {
+            base_rev,
+            current_rev: stored.rev,
+        });
+    }
+    let linked: Vec<(String,)> = sqlx::query_as(
+        "SELECT from_id FROM entity_link WHERE to_id = $1 AND from_id <> $1 ORDER BY from_id",
+    )
+    .bind(id.to_string())
+    .fetch_all(&mut *tx)
+    .await?;
+    if !linked.is_empty() {
+        return Err(ApiError::EntityInUse {
+            id: id.to_string(),
+            linked_from: linked.into_iter().map(|(i,)| i).collect(),
+        });
+    }
+
+    let id_str = id.to_string();
+    let rev = stored.rev + 1;
+    sqlx::query("UPDATE entity SET rev = $2, deleted = true, updated_at = now() WHERE id = $1")
+        .bind(&id_str)
+        .bind(rev as i64)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query(
+        "INSERT INTO revision (entity_id, rev, doc, author, author_name, comment, deleted)
+         SELECT id, rev, doc, $2, $3, $4, true FROM entity WHERE id = $1",
+    )
+    .bind(&id_str)
+    .bind(&actor.id)
+    .bind(&actor.name)
+    .bind(comment.as_deref())
+    .execute(&mut *tx)
+    .await?;
+    for (table, column) in [
+        ("term", "entity_id"),
+        ("external_id", "entity_id"),
+        ("entity_link", "from_id"),
+    ] {
+        sqlx::query(&format!("DELETE FROM {table} WHERE {column} = $1"))
+            .bind(&id_str)
+            .execute(&mut *tx)
+            .await?;
+    }
+    append_outbox(&mut tx, &[(id, rev)]).await?;
+    tx.commit().await?;
+    Ok(rev)
+}
+
+/// Brings a deleted entity back with its document from before the deletion,
+/// as a new revision. Validated like any write: what it links to must still
+/// exist, its labels and key must still be free.
+pub async fn restore_entity(
+    pool: &PgPool,
+    catalog: &Catalog,
+    vconfig: &ValidationConfig,
+    id: EntityId,
+    base_rev: Option<u64>,
+    comment: Option<String>,
+    actor: &Actor,
+) -> Result<(Entity, Vec<ValidationError>), ApiError> {
+    check_comment(&comment)?;
+    let base_rev = require_base_rev(base_rev)?;
+    let mut tx = pool.begin().await?;
+    let (stored, deleted) = lock_row(&mut tx, id, "FOR UPDATE")
+        .await?
+        .ok_or_else(|| ApiError::NotFound(id.to_string()))?;
+    if !deleted {
+        return Err(ApiError::NotDeleted(id.to_string()));
+    }
+    if stored.rev != base_rev {
+        return Err(ApiError::EditConflict {
+            base_rev,
+            current_rev: stored.rev,
+        });
+    }
+    let doc = stored.doc;
+    let lang: LangTag = "en".parse().expect("valid language tag");
+    let none = NewProperties {
+        list: &[],
+        lang: &lang,
+    };
+    let mut errors =
+        validation_errors(&mut tx, catalog, vconfig, &doc, statement_index(&doc), none).await?;
+    errors.extend(term_uniqueness(&mut tx, &doc, Some(id)).await?);
+    if !errors.is_empty() {
+        return Err(ApiError::Validation(errors));
+    }
+    let warnings = schema_warnings(&mut tx, catalog, &doc, Some(id), none).await?;
+
+    let rev = stored.rev + 1;
+    let doc_json = serde_json::to_value(&doc)?;
+    sqlx::query("UPDATE entity SET rev = $2, deleted = false, updated_at = now() WHERE id = $1")
+        .bind(id.to_string())
+        .bind(rev as i64)
+        .execute(&mut *tx)
+        .await?;
+    write_derived(
+        &mut tx,
+        id,
+        rev,
+        &doc,
+        &doc_json,
+        actor,
+        comment.as_deref(),
+        true,
+    )
+    .await?;
+    append_outbox(&mut tx, &[(id, rev)]).await?;
+    tx.commit().await.map_err(map_constraint)?;
+    Ok((Entity { id, rev, doc }, warnings))
+}
+
+fn require_base_rev(base_rev: Option<u64>) -> Result<u64, ApiError> {
+    base_rev
+        .ok_or_else(|| ApiError::violation("base_rev", "missing_field", "`base_rev` is required"))
+}
+
+/// Locks an entity for an update; [`ApiError::Gone`] if it is deleted.
+///
+/// `FOR NO KEY UPDATE` does not conflict with the `FOR KEY SHARE` locks that
+/// writes take on the entities they link to (see [`validation_errors`]), so
+/// two entities that link to each other can be updated at the same time.
+/// Deletion takes `FOR UPDATE`, which does conflict.
 async fn lock_entity(
     tx: &mut Transaction<'_, Postgres>,
     id: EntityId,
 ) -> Result<Option<Entity>, ApiError> {
-    let row: Option<(i64, serde_json::Value)> =
-        sqlx::query_as("SELECT rev, doc FROM entity WHERE id = $1 FOR UPDATE")
-            .bind(id.to_string())
-            .fetch_optional(&mut **tx)
-            .await?;
-    row.map(|(rev, doc)| to_entity(id, rev, doc)).transpose()
+    match lock_row(tx, id, "FOR NO KEY UPDATE").await? {
+        None => Ok(None),
+        Some((entity, false)) => Ok(Some(entity)),
+        Some((entity, true)) => Err(gone(&mut **tx, id, entity.rev as i64).await),
+    }
+}
+
+/// The entity row, locked, and whether it is deleted.
+async fn lock_row(
+    tx: &mut Transaction<'_, Postgres>,
+    id: EntityId,
+    lock: &str,
+) -> Result<Option<(Entity, bool)>, ApiError> {
+    let row: Option<(i64, serde_json::Value, bool)> = sqlx::query_as(&format!(
+        "SELECT rev, doc, deleted FROM entity WHERE id = $1 {lock}"
+    ))
+    .bind(id.to_string())
+    .fetch_optional(&mut **tx)
+    .await?;
+    row.map(|(rev, doc, deleted)| Ok((to_entity(id, rev, doc)?, deleted)))
+        .transpose()
 }
 
 /// "Collect, fetch, validate": one query for every referenced id, property
 /// datatypes from the cache (falling back to the query result, in case this
 /// copy has not seen a just-created property yet).
+///
+/// Deleted entities do not count as existing. The referenced rows are locked
+/// `FOR KEY SHARE` until commit, so that they cannot be deleted between this
+/// check and the commit of the new links (deletion waits, then sees them).
 async fn validation_errors(
     tx: &mut Transaction<'_, Postgres>,
     catalog: &Catalog,
@@ -483,11 +693,12 @@ async fn validation_errors(
 ) -> Result<Vec<ValidationError>, ApiError> {
     let refs = referenced_ids(doc);
     let ids: Vec<String> = refs.all().iter().map(ToString::to_string).collect();
-    let rows: Vec<(String, Option<String>)> =
-        sqlx::query_as("SELECT id, datatype FROM entity WHERE id = ANY($1)")
-            .bind(&ids)
-            .fetch_all(&mut **tx)
-            .await?;
+    let rows: Vec<(String, Option<String>)> = sqlx::query_as(
+        "SELECT id, datatype FROM entity WHERE id = ANY($1) AND NOT deleted FOR KEY SHARE",
+    )
+    .bind(&ids)
+    .fetch_all(&mut **tx)
+    .await?;
 
     let mut resolved = Resolved {
         stored_statements,
@@ -567,12 +778,13 @@ async fn schema_warnings(
     let mut target_types: HashMap<ItemId, BTreeSet<ItemId>> = HashMap::new();
     if !targets.is_empty() {
         let ids: Vec<String> = targets.iter().map(ToString::to_string).collect();
-        let rows: Vec<(String, Option<serde_json::Value>)> =
-            sqlx::query_as("SELECT id, doc->'statements'->$2 FROM entity WHERE id = ANY($1)")
-                .bind(&ids)
-                .bind(type_property.to_string())
-                .fetch_all(&mut **tx)
-                .await?;
+        let rows: Vec<(String, Option<serde_json::Value>)> = sqlx::query_as(
+            "SELECT id, doc->'statements'->$2 FROM entity WHERE id = ANY($1) AND NOT deleted",
+        )
+        .bind(&ids)
+        .bind(type_property.to_string())
+        .fetch_all(&mut **tx)
+        .await?;
         for (id, statements) in rows {
             let Ok(id) = id.parse::<ItemId>() else {
                 continue;

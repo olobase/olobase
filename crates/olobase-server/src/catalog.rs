@@ -83,7 +83,7 @@ impl Catalog {
         // (id, datatype, equivalent_iri, key)
         type Row = (String, Option<String>, Option<String>, Option<String>);
         let rows: Vec<Row> = sqlx::query_as(
-            "SELECT id, datatype, doc->>'equivalent_iri', doc->>'key' FROM entity WHERE kind = 'property'",
+            "SELECT id, datatype, doc->>'equivalent_iri', doc->>'key' FROM entity WHERE kind = 'property' AND NOT deleted",
         )
         .fetch_all(pool)
         .await?;
@@ -112,10 +112,11 @@ impl Catalog {
             .into_iter()
             .filter_map(|(k, id)| id.parse().ok().map(|id| (k, id)))
             .collect();
-        let schema_rows: Vec<(String, i64, serde_json::Value)> =
-            sqlx::query_as("SELECT id, rev, doc FROM entity WHERE kind = 'schema' ORDER BY id")
-                .fetch_all(pool)
-                .await?;
+        let schema_rows: Vec<(String, i64, serde_json::Value)> = sqlx::query_as(
+            "SELECT id, rev, doc FROM entity WHERE kind = 'schema' AND NOT deleted ORDER BY id",
+        )
+        .fetch_all(pool)
+        .await?;
         let schemas: Vec<Entity> = schema_rows
             .into_iter()
             .filter_map(|(id, rev, doc)| {

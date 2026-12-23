@@ -27,7 +27,8 @@ pub fn router(state: Arc<AppState>) -> Router {
     Router::new()
         .route("/health", get(health))
         .route("/entities", post(create).get(find))
-        .route("/entities/{id}", get(read).put(update))
+        .route("/entities/{id}", get(read).put(update).delete(delete))
+        .route("/entities/{id}/restore", post(restore))
         .route("/entities/{id}/history", get(history))
         .route("/entities/{id}/revisions/{rev}", get(revision))
         .route("/entities/{id}/links", get(links))
@@ -301,6 +302,59 @@ async fn try_write(
     };
     let (entity, warnings) = result.map_err(|e| resolved.written.rewrite(e))?;
     Ok((entity, resolved.new, warnings))
+}
+
+/// `DELETE /entities/{id}` and `POST /entities/{id}/restore`.
+#[derive(Deserialize)]
+struct LifecycleParams {
+    base_rev: Option<u64>,
+    comment: Option<String>,
+    #[serde(default = "yes")]
+    keys: bool,
+}
+
+/// `DELETE /entities/{id}?base_rev=3&comment=…`: adds a deletion revision.
+async fn delete(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    Query(params): Query<LifecycleParams>,
+    headers: HeaderMap,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let actor = require_actor(&state, &headers)?;
+    let id = parse_id(&id)?;
+    let rev =
+        store::delete_entity(&state.pool, id, params.base_rev, params.comment, &actor).await?;
+    if id.kind() != EntityKind::Item {
+        state.catalog.reload(&state.pool).await?;
+    }
+    Ok(Json(json!({ "id": id, "rev": rev, "deleted": true })))
+}
+
+/// `POST /entities/{id}/restore?base_rev=4&comment=…`: brings a deleted
+/// entity back as a new revision.
+async fn restore(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    Query(params): Query<LifecycleParams>,
+    headers: HeaderMap,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let actor = require_actor(&state, &headers)?;
+    let id = parse_id(&id)?;
+    let (entity, warnings) = store::restore_entity(
+        &state.pool,
+        &state.catalog,
+        &state.validation,
+        id,
+        params.base_rev,
+        params.comment,
+        &actor,
+    )
+    .await?;
+    if id.kind() != EntityKind::Item {
+        state.catalog.reload(&state.pool).await?;
+    }
+    let keys = KeysParam { keys: params.keys };
+    Ok(Json(entity_body(&entity, &[], warnings, &state, &keys)?))
 }
 
 #[derive(Deserialize)]

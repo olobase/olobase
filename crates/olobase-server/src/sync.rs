@@ -177,7 +177,7 @@ pub async fn pass(pool: &PgPool, qlever: &Qlever, base_iri: &str) -> Result<Pass
 async fn rdf_context(conn: &mut PgConnection, base_iri: &str) -> Result<RdfContext, sqlx::Error> {
     let rows: Vec<(String, String)> = sqlx::query_as(
         "SELECT id, doc->>'equivalent_iri' FROM entity
-         WHERE kind = 'property' AND doc->>'equivalent_iri' IS NOT NULL",
+         WHERE kind = 'property' AND NOT deleted AND doc->>'equivalent_iri' IS NOT NULL",
     )
     .fetch_all(conn)
     .await?;
@@ -194,7 +194,7 @@ async fn load_entities(
     ids: &[String],
 ) -> Result<HashMap<String, Entity>, SyncError> {
     let rows: Vec<(String, i64, serde_json::Value)> =
-        sqlx::query_as("SELECT id, rev, doc FROM entity WHERE id = ANY($1)")
+        sqlx::query_as("SELECT id, rev, doc FROM entity WHERE id = ANY($1) AND NOT deleted")
             .bind(ids)
             .fetch_all(conn)
             .await?;
@@ -271,11 +271,12 @@ pub async fn dump(pool: &PgPool, base_iri: &str, out: &mut impl Write) -> Result
     loop {
         // Keyset pagination in (kind, number) order would be nicer; text
         // order is fine for a dump.
-        let ids: Vec<(String,)> =
-            sqlx::query_as("SELECT id FROM entity WHERE id > $1 ORDER BY id LIMIT 1000")
-                .bind(&after)
-                .fetch_all(&mut *tx)
-                .await?;
+        let ids: Vec<(String,)> = sqlx::query_as(
+            "SELECT id FROM entity WHERE id > $1 AND NOT deleted ORDER BY id LIMIT 1000",
+        )
+        .bind(&after)
+        .fetch_all(&mut *tx)
+        .await?;
         let Some((last,)) = ids.last().cloned() else {
             break;
         };
