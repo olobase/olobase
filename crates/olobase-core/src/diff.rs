@@ -23,7 +23,7 @@ pub enum Op {
 /// One difference.
 ///
 /// `path` names the part in the document's own JSON shape, using the index
-/// in the newer version (the older one for removals), e.g. `labels.de`,
+/// in `after` (in `before` for removals), e.g. `labels.de`,
 /// `statements.P2[0].qualifiers.P3[1]` or `statements.P2[0].references[0]`.
 /// `old` is absent for additions, `new` for removals.
 #[derive(Debug, Clone, PartialEq, Serialize)]

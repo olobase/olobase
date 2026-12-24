@@ -1566,8 +1566,58 @@ async fn diff_between_revisions() {
     assert!(d["from"].is_null());
     assert_eq!(d["changes"].as_array().unwrap().len(), 2);
 
-    let (s, _) = app.get(&format!("/entities/{id}/diff?from=2&to=1")).await;
-    assert_eq!(s, StatusCode::BAD_REQUEST);
+    // Backwards: what a revert to revision 1 would change.
+    let (s, d) = app.get(&format!("/entities/{id}/diff?from=2&to=1")).await;
+    assert_eq!(s, StatusCode::OK, "{d}");
+    assert_eq!(d["changes"][0]["old"], "Ada Lovelace");
+    assert_eq!(d["changes"][0]["new"], "Ada");
     let (s, _) = app.get(&format!("/entities/{id}/diff?to=9")).await;
     assert_eq!(s, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn revert_brings_back_an_earlier_revision() {
+    let Some(app) = app().await else { return };
+    app.seed().await; // P1 instance_of, E1 human
+    let (s, b) = app
+        .post(
+            "/entities",
+            json!({"kind":"item","labels":{"en":"Ada"},"statements":{
+                "instance_of":[{"value":{"type":"item","value":"E1"}}]}}),
+        )
+        .await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+    let id = b["id"].as_str().unwrap().to_owned();
+    let sid = b["statements"]["instance_of"][0]["id"].clone();
+    let (s, b) = app
+        .put(
+            &format!("/entities/{id}"),
+            json!({"kind":"item","base_rev":1,"labels":{"en":"Vandalised"}}),
+        )
+        .await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+
+    let path = format!("/entities/{id}/revert");
+    let (s, b) = app.post(&path, json!({"to_rev":1,"base_rev":1})).await;
+    assert_eq!(s, StatusCode::CONFLICT, "{b}");
+
+    let (s, b) = app.post(&path, json!({"to_rev":1,"base_rev":2})).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert_eq!(b["rev"], 3);
+    assert_eq!(b["labels"]["en"], "Ada");
+    // The removed statement comes back with its old ID.
+    assert_eq!(b["statements"]["instance_of"][0]["id"], sid);
+    let (_, h) = app.get(&format!("/entities/{id}/history")).await;
+    assert_eq!(h["revisions"][0]["comment"], "Revert to revision 1");
+    assert_eq!(h["revisions"].as_array().unwrap().len(), 3);
+
+    // Back to the content it already has: no new revision.
+    let (s, b) = app.post(&path, json!({"to_rev":1,"base_rev":3})).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert_eq!(b["rev"], 3);
+
+    let (s, _) = app.post(&path, json!({"to_rev":9,"base_rev":3})).await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+    let (s, _) = app.post(&path, json!({"to":1,"base_rev":3})).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
 }

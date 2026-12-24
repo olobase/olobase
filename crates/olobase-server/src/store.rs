@@ -840,6 +840,95 @@ pub async fn restore_entity(
     Ok((Entity { id, rev, doc }, warnings))
 }
 
+/// Brings an entity back to the content it had at `to_rev`, as a new
+/// revision; the history stays as it is. Like a restore, rules on the
+/// document's own shape do not block it (that content was valid when it was
+/// written), but link targets must exist and labels and keys must be unique.
+/// Reverting to the current content writes nothing.
+#[allow(clippy::too_many_arguments)]
+pub async fn revert_entity(
+    pool: &PgPool,
+    catalog: &Catalog,
+    vconfig: &ValidationConfig,
+    id: EntityId,
+    to_rev: u64,
+    base_rev: Option<u64>,
+    comment: Option<String>,
+    actor: &Actor,
+) -> Result<(Entity, Vec<ValidationError>), ApiError> {
+    check_comment(&comment)?;
+    let base_rev = require_base_rev(base_rev)?;
+    let mut tx = pool.begin().await?;
+    let stored = lock_entity(&mut tx, id)
+        .await?
+        .ok_or_else(|| ApiError::NotFound(id.to_string()))?;
+    if stored.rev != base_rev {
+        return Err(ApiError::EditConflict {
+            base_rev,
+            current_rev: stored.rev,
+        });
+    }
+    let old: Option<(serde_json::Value,)> =
+        sqlx::query_as("SELECT doc FROM revision WHERE entity_id = $1 AND rev = $2")
+            .bind(id.to_string())
+            .bind(to_rev as i64)
+            .fetch_optional(&mut *tx)
+            .await?;
+    let doc = to_entity(
+        id,
+        to_rev as i64,
+        old.ok_or_else(|| ApiError::NotFound(format!("{id} revision {to_rev}")))?
+            .0,
+    )?
+    .doc;
+
+    let lang: LangTag = "en".parse().expect("valid language tag");
+    let none = NewProperties {
+        list: &[],
+        lang: &lang,
+    };
+    // Statements of the old revision keep their IDs: they belong to this
+    // entity's history even if they were removed since.
+    let mut known = statement_index(&stored.doc);
+    known.extend(statement_index(&doc));
+    let structural = olobase_core::validate::check_structure(&doc, vconfig);
+    let mut errors = validation_errors(&mut tx, catalog, vconfig, &doc, known, none).await?;
+    errors.retain(|e| !structural.contains(e));
+    errors.extend(term_uniqueness(&mut tx, &doc, Some(id)).await?);
+    if !errors.is_empty() {
+        return Err(ApiError::Validation(errors));
+    }
+    let warnings = schema_warnings(&mut tx, catalog, &doc, Some(id), none).await?;
+    if doc == stored.doc {
+        tx.rollback().await?;
+        return Ok((stored, warnings));
+    }
+
+    let rev = stored.rev + 1;
+    let comment = comment.unwrap_or_else(|| format!("Revert to revision {to_rev}"));
+    let doc_json = serde_json::to_value(&doc)?;
+    sqlx::query("UPDATE entity SET rev = $2, doc = $3, updated_at = now() WHERE id = $1")
+        .bind(id.to_string())
+        .bind(rev as i64)
+        .bind(&doc_json)
+        .execute(&mut *tx)
+        .await?;
+    write_derived(
+        &mut tx,
+        id,
+        rev,
+        &doc,
+        &doc_json,
+        actor,
+        Some(&comment),
+        true,
+    )
+    .await?;
+    append_outbox(&mut tx, &[(id, rev)]).await?;
+    tx.commit().await.map_err(map_constraint)?;
+    Ok((Entity { id, rev, doc }, warnings))
+}
+
 fn require_base_rev(base_rev: Option<u64>) -> Result<u64, ApiError> {
     base_rev
         .ok_or_else(|| ApiError::violation("base_rev", "missing_field", "`base_rev` is required"))

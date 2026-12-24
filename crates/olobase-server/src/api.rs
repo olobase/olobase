@@ -32,6 +32,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/entities/delete-all", post(delete_all))
         .route("/entities/{id}", get(read).put(update).delete(delete))
         .route("/entities/{id}/restore", post(restore))
+        .route("/entities/{id}/revert", post(revert))
         .route("/entities/{id}/history", get(history))
         .route("/entities/{id}/revisions/{rev}", get(revision))
         .route("/entities/{id}/diff", get(diff))
@@ -453,6 +454,46 @@ async fn restore(
     Ok(Json(entity_body(&entity, &[], warnings, &state, &keys)?))
 }
 
+/// Body of `POST /entities/{id}/revert`.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RevertBody {
+    /// The revision whose content comes back.
+    to_rev: u64,
+    base_rev: Option<u64>,
+    comment: Option<String>,
+}
+
+/// `POST /entities/{id}/revert`: the content of an earlier revision as a new
+/// revision.
+async fn revert(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    Query(params): Query<KeysParam>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let actor = require_actor(&state, &headers)?;
+    let id = parse_id(&id)?;
+    let body: RevertBody = serde_json::from_slice(&body)
+        .map_err(|e| ApiError::BadRequest(format!("invalid request body: {e}")))?;
+    let (entity, warnings) = store::revert_entity(
+        &state.pool,
+        &state.catalog,
+        &state.validation,
+        id,
+        body.to_rev,
+        body.base_rev,
+        body.comment,
+        &actor,
+    )
+    .await?;
+    if id.kind() != EntityKind::Item {
+        state.catalog.reload(&state.pool).await?;
+    }
+    Ok(Json(entity_body(&entity, &[], warnings, &state, &params)?))
+}
+
 #[derive(Deserialize)]
 struct ReadParams {
     /// `tr,en`: only these languages' terms.
@@ -716,10 +757,11 @@ async fn revision(
 
 #[derive(Deserialize)]
 struct DiffParams {
-    /// The newer revision.
+    /// The revision compared to.
     to: u64,
-    /// The older revision; defaults to the one before `to`. `0` compares
-    /// with nothing, so the first revision shows as all additions.
+    /// The revision compared from; defaults to the one before `to`. May be
+    /// newer than `to`: then the diff shows what a revert to `to` changes.
+    /// `0` compares with nothing, so `to` shows as all additions.
     from: Option<u64>,
     /// `tr`: language of `referenced_labels`.
     lang: Option<String>,
@@ -736,11 +778,6 @@ async fn diff(
     let eid = parse_id(&id)?;
     let to = params.to;
     let from = params.from.unwrap_or(to.saturating_sub(1));
-    if from >= to {
-        return Err(ApiError::BadRequest(format!(
-            "`from` ({from}) must be lower than `to` ({to})"
-        )));
-    }
     let load = |rev: u64| {
         let pool = state.pool.clone();
         async move {
