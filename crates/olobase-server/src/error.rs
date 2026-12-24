@@ -49,6 +49,15 @@ pub enum ApiError {
     Validation(Vec<ValidationError>),
     #[error("the entity changed since revision {base_rev}; current revision is {current_rev}")]
     EditConflict { base_rev: u64, current_rev: u64 },
+    /// 409: an update based on an older revision could not be merged with
+    /// the current one: both changed the same parts differently.
+    #[error("{} changed both here and in the current revision {current_rev}", parts(.conflicts.len()))]
+    MergeConflict {
+        current_rev: u64,
+        conflicts: Vec<olobase_core::Conflict>,
+        /// Merged so far; our side in each conflicting part.
+        merged: Box<olobase_core::EntityDoc>,
+    },
     /// 409: a concurrent write created the same new property key. The API
     /// retries, so clients see this only if it keeps happening.
     #[error("the property key `{0}` was created by another write; try again")]
@@ -151,8 +160,16 @@ impl IntoResponse for ApiError {
             ),
             ApiError::EditConflict { current_rev, .. } => (
                 StatusCode::CONFLICT,
-                // `conflicts` stays empty until the three-way merge (v0.2) fills it.
                 json!({ "code": "edit_conflict", "message": message, "current_rev": current_rev, "conflicts": [] }),
+            ),
+            ApiError::MergeConflict {
+                current_rev,
+                conflicts,
+                merged,
+            } => (
+                StatusCode::CONFLICT,
+                json!({ "code": "edit_conflict", "message": message, "current_rev": current_rev,
+                        "conflicts": conflicts, "merged": merged }),
             ),
             ApiError::KeyConflict(_) => (
                 StatusCode::CONFLICT,
@@ -171,6 +188,14 @@ impl IntoResponse for ApiError {
 }
 
 /// "1 validation error", "2 validation errors".
+fn parts(n: usize) -> String {
+    if n == 1 {
+        "1 part was".into()
+    } else {
+        format!("{n} parts were")
+    }
+}
+
 fn validation_count(n: usize) -> String {
     if n == 1 {
         "1 validation error".into()

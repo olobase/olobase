@@ -624,12 +624,25 @@ pub async fn update_entity(
         .await?
         .ok_or_else(|| ApiError::NotFound(id.to_string()))?;
 
+    let mut ours = input.doc;
     if stored.rev != base_rev {
-        return Err(ApiError::EditConflict {
-            base_rev,
-            current_rev: stored.rev,
-        });
+        // Based on an older revision: merge with what changed since.
+        let base = revision_doc(&mut tx, id, base_rev).await?.ok_or_else(|| {
+            ApiError::violation(
+                "base_rev",
+                "unknown_revision",
+                format!("{id} has no revision {base_rev}"),
+            )
+        })?;
+        ours = olobase_core::merge(&base, &stored.doc, &ours).map_err(|c| {
+            ApiError::MergeConflict {
+                current_rev: stored.rev,
+                conflicts: c.conflicts,
+                merged: c.merged,
+            }
+        })?;
     }
+    let input = WriteInput { doc: ours, ..input };
     let mut immutable = Vec::new();
     if input.doc.kind != stored.doc.kind {
         immutable.push(immutable_error(
@@ -868,19 +881,9 @@ pub async fn revert_entity(
             current_rev: stored.rev,
         });
     }
-    let old: Option<(serde_json::Value,)> =
-        sqlx::query_as("SELECT doc FROM revision WHERE entity_id = $1 AND rev = $2")
-            .bind(id.to_string())
-            .bind(to_rev as i64)
-            .fetch_optional(&mut *tx)
-            .await?;
-    let doc = to_entity(
-        id,
-        to_rev as i64,
-        old.ok_or_else(|| ApiError::NotFound(format!("{id} revision {to_rev}")))?
-            .0,
-    )?
-    .doc;
+    let doc = revision_doc(&mut tx, id, to_rev)
+        .await?
+        .ok_or_else(|| ApiError::NotFound(format!("{id} revision {to_rev}")))?;
 
     let lang: LangTag = "en".parse().expect("valid language tag");
     let none = NewProperties {
@@ -927,6 +930,22 @@ pub async fn revert_entity(
     append_outbox(&mut tx, &[(id, rev)]).await?;
     tx.commit().await.map_err(map_constraint)?;
     Ok((Entity { id, rev, doc }, warnings))
+}
+
+/// The document of an earlier revision.
+async fn revision_doc(
+    tx: &mut Transaction<'_, Postgres>,
+    id: EntityId,
+    rev: u64,
+) -> Result<Option<EntityDoc>, ApiError> {
+    let row: Option<(serde_json::Value,)> =
+        sqlx::query_as("SELECT doc FROM revision WHERE entity_id = $1 AND rev = $2")
+            .bind(id.to_string())
+            .bind(rev as i64)
+            .fetch_optional(&mut **tx)
+            .await?;
+    row.map(|(doc,)| Ok(to_entity(id, rev as i64, doc)?.doc))
+        .transpose()
 }
 
 fn require_base_rev(base_rev: Option<u64>) -> Result<u64, ApiError> {

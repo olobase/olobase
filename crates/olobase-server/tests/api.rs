@@ -225,16 +225,22 @@ async fn create_get_and_update_with_revisions() {
     assert_eq!(s, StatusCode::OK, "{body}");
     assert_eq!(body["rev"], 2);
 
-    // A stale base_rev is an edit conflict.
+    // A stale base_rev that changes what revision 2 changed is an edit
+    // conflict, with the conflicting parts.
     let (s, body) = app
         .put(
             "/entities/E2?keys=false",
-            json!({"base_rev":1,"kind":"item"}),
+            json!({"base_rev":1,"kind":"item","labels":{"en":"Ada Lovelace"},
+                   "descriptions":{"en":"poet"},
+                   "statements":{"P1":[{"id":sid,"value":{"type":"item","value":"E1"}}]}}),
         )
         .await;
-    assert_eq!(s, StatusCode::CONFLICT);
+    assert_eq!(s, StatusCode::CONFLICT, "{body}");
     assert_eq!(body["error"]["code"], "edit_conflict");
     assert_eq!(body["error"]["current_rev"], 2);
+    assert_eq!(body["error"]["conflicts"][0]["path"], "descriptions.en");
+    assert_eq!(body["error"]["conflicts"][0]["theirs"], "mathematician");
+    assert_eq!(body["error"]["conflicts"][0]["ours"], "poet");
 
     // A null edit creates no revision.
     let (s, body) = app
@@ -738,9 +744,11 @@ async fn documents_round_trip() {
     assert_eq!(s, StatusCode::OK, "{body}");
     assert_eq!(body["rev"], 3);
 
-    // A stale copy still conflicts.
+    // The same change sent again from the stale copy merges to the current
+    // content: no new revision.
     let (s, body) = app.put("/entities/E2", read.clone()).await;
-    assert_eq!(s, StatusCode::CONFLICT, "{body}");
+    assert_eq!(s, StatusCode::OK, "{body}");
+    assert_eq!(body["rev"], 3);
 
     // rev and base_rev must agree; neither is allowed on create.
     read["rev"] = json!(3);
@@ -1620,4 +1628,71 @@ async fn revert_brings_back_an_earlier_revision() {
     assert_eq!(s, StatusCode::NOT_FOUND);
     let (s, _) = app.post(&path, json!({"to":1,"base_rev":3})).await;
     assert_eq!(s, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn stale_updates_merge() {
+    let Some(app) = app().await else { return };
+    app.seed().await; // P1 instance_of, E1 human
+    let (s, b) = app
+        .post(
+            "/entities",
+            json!({"kind":"item","labels":{"en":"Ada"},"statements":{
+                "instance_of":[{"value":{"type":"item","value":"E1"}}]}}),
+        )
+        .await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+    let id = b["id"].as_str().unwrap().to_owned();
+    let path = format!("/entities/{id}");
+    let start = b.clone();
+
+    // Alice adds a description.
+    let mut alice = start.clone();
+    alice["descriptions"] = json!({"en":"mathematician"});
+    let (s, b) = app.put(&path, alice).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+
+    // Bob, still on revision 1, renames and adds a statement: merged.
+    let mut bob = start.clone();
+    bob["labels"] = json!({"en":"Ada Lovelace"});
+    bob["statements"]["nickname"] = json!([{"value":{"type":"string","value":"Enchantress"}}]);
+    let (s, b) = app.put(&path, bob).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert_eq!(b["rev"], 3);
+    assert_eq!(b["labels"]["en"], "Ada Lovelace");
+    assert_eq!(b["descriptions"]["en"], "mathematician");
+    assert_eq!(
+        b["statements"]["nickname"][0]["value"]["value"],
+        "Enchantress"
+    );
+
+    // Carol, also on revision 1, renames differently: a conflict.
+    let mut carol = start.clone();
+    carol["labels"] = json!({"en":"Countess of Lovelace"});
+    let (s, b) = app.put(&path, carol).await;
+    assert_eq!(s, StatusCode::CONFLICT, "{b}");
+    let c = &b["error"]["conflicts"];
+    assert_eq!(c.as_array().unwrap().len(), 1, "{b}");
+    assert_eq!(c[0]["path"], "labels.en");
+    assert_eq!(c[0]["base"], "Ada");
+    assert_eq!(c[0]["theirs"], "Ada Lovelace");
+    assert_eq!(c[0]["ours"], "Countess of Lovelace");
+    // Resolve: the merged document, with our side chosen, at the current revision.
+    let mut merged = b["error"]["merged"].clone();
+    assert_eq!(merged["labels"]["en"], "Countess of Lovelace");
+    assert_eq!(merged["descriptions"]["en"], "mathematician");
+    merged["base_rev"] = b["error"]["current_rev"].clone();
+    let (s, b) = app.put(&path, merged).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert_eq!(b["rev"], 4);
+    assert_eq!(
+        b["statements"]["nickname"][0]["value"]["value"],
+        "Enchantress"
+    );
+
+    // An unknown base revision.
+    let mut dave = start.clone();
+    dave["rev"] = json!(9);
+    let (s, b) = app.put(&path, dave).await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{b}");
 }
