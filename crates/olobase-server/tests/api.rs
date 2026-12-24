@@ -1426,3 +1426,55 @@ async fn cors_for_allowed_origins() {
     let r = preflight("https://evil.example").await.unwrap();
     assert!(r.headers().get("access-control-allow-origin").is_none());
 }
+
+#[tokio::test]
+async fn delete_all_needs_confirmation_and_respects_links() {
+    let Some(app) = app().await else { return };
+    app.seed().await; // P1 instance_of, E1 human
+    let (s, _) = app
+        .post(
+            "/entities",
+            json!({"kind":"item","labels":{"en":"Ada"},"statements":{
+                "P1":[{"value":{"type":"item","value":"E1"}}]}}),
+        )
+        .await;
+    assert_eq!(s, StatusCode::CREATED);
+
+    let (s, b) = app
+        .post("/entities/delete-all", json!({"kind":"item","confirm":"yes"}))
+        .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    assert_eq!(b["error"]["code"], "confirmation_required");
+
+    // Items still use P1.
+    let (s, b) = app
+        .post(
+            "/entities/delete-all",
+            json!({"kind":"property","confirm":"delete all properties"}),
+        )
+        .await;
+    assert_eq!(s, StatusCode::CONFLICT, "{b}");
+    assert_eq!(b["error"]["code"], "entity_in_use");
+
+    let (s, b) = app
+        .post("/entities/delete-all", json!({"kind":"item","confirm":"delete all items"}))
+        .await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert_eq!(b["deleted"], 2);
+    let r = app
+        .http
+        .get(format!("{}/entities/E1", app.url))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::GONE);
+
+    let (s, b) = app
+        .post(
+            "/entities/delete-all",
+            json!({"kind":"property","confirm":"delete all properties"}),
+        )
+        .await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert_eq!(b["deleted"], 1);
+}

@@ -26,7 +26,10 @@ use crate::store::{self, NewProperties, WriteInput};
 pub fn router(state: Arc<AppState>) -> Router {
     Router::new()
         .route("/health", get(health))
+        .route("/auth/login", post(login))
+        .route("/auth/whoami", get(whoami))
         .route("/entities", post(create).get(list))
+        .route("/entities/delete-all", post(delete_all))
         .route("/entities/{id}", get(read).put(update).delete(delete))
         .route("/entities/{id}/restore", post(restore))
         .route("/entities/{id}/history", get(history))
@@ -173,6 +176,54 @@ fn parse_langs(s: &Option<String>) -> Result<Option<Vec<LangTag>>, ApiError> {
 /// Database and QLever reachability plus the sync lag (`change_log` rows
 /// not yet in QLever). Only the database decides the status code: QLever is
 /// a derived index and the API works without it.
+#[derive(Deserialize)]
+struct LoginInput {
+    username: String,
+    password: String,
+}
+
+/// `POST /auth/login`: the admin's user name and password → a session token
+/// for `Authorization: Bearer` (docs/ARCHITECTURE.md §10a).
+async fn login(
+    State(state): State<Arc<AppState>>,
+    addr: Option<axum::Extension<axum::extract::ConnectInfo<std::net::SocketAddr>>>,
+    Json(input): Json<LoginInput>,
+) -> Result<Response, ApiError> {
+    let admin = state.admin.clone().ok_or(ApiError::LoginDisabled)?;
+    // Without connection info (tests, unusual setups) all clients share one slot.
+    let ip = addr.map_or(std::net::IpAddr::from([0, 0, 0, 0]), |a| a.0.0.ip());
+    if let Some(secs) = state.login_throttle.locked(ip) {
+        return Err(ApiError::TooManyAttempts(secs));
+    }
+    let checker = admin.clone();
+    let ok = tokio::task::spawn_blocking(move || {
+        checker.check_password(&input.username, &input.password)
+    })
+    .await
+    .unwrap_or(false);
+    if !ok {
+        state.login_throttle.failed(ip);
+        tracing::warn!(%ip, "failed admin login");
+        return Err(ApiError::InvalidCredentials);
+    }
+    state.login_throttle.succeeded(ip);
+    let (token, expires) = admin.issue();
+    let expires_at = chrono::DateTime::from_timestamp(expires as i64, 0).map(|t| t.to_rfc3339());
+    Ok(Json(
+        json!({ "token": token, "expires_at": expires_at, "username": crate::auth::ADMIN_USER }),
+    )
+    .into_response())
+}
+
+/// `GET /auth/whoami`: who the credentials belong to; 401 without valid ones.
+async fn whoami(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    let actor = require_actor(&state, &headers)?;
+    Ok(Json(json!({ "id": actor.id, "name": actor.name })).into_response())
+}
+
 async fn health(State(state): State<Arc<AppState>>) -> Response {
     let db = sqlx::query("SELECT 1").execute(&state.pool).await.is_ok();
     let lag = if db {
@@ -196,6 +247,7 @@ async fn health(State(state): State<Arc<AppState>>) -> Response {
             "database": db,
             "qlever": qlever,
             "sync_lag": lag,
+            "login": state.admin.is_some(),
         })),
     )
         .into_response()
@@ -330,6 +382,43 @@ async fn delete(
         state.catalog.reload(&state.pool).await?;
     }
     Ok(Json(json!({ "id": id, "rev": rev, "deleted": true })))
+}
+
+/// Body of `POST /entities/delete-all`.
+#[derive(Deserialize)]
+struct DeleteAllBody {
+    kind: EntityKind,
+    /// Must be `"delete all items"` (or properties / schemas), so a stray
+    /// request cannot empty the database.
+    confirm: String,
+    comment: Option<String>,
+}
+
+/// `POST /entities/delete-all`: deletes every entity of one kind; each gets
+/// a deletion revision and can be restored.
+async fn delete_all(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(body): Json<DeleteAllBody>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let actor = require_actor(&state, &headers)?;
+    let plural = match body.kind {
+        EntityKind::Item => "items",
+        EntityKind::Property => "properties",
+        EntityKind::Schema => "schemas",
+    };
+    let phrase = format!("delete all {plural}");
+    if body.confirm != phrase {
+        return Err(ApiError::Rejected {
+            code: "confirmation_required",
+            message: format!("set \"confirm\" to \"{phrase}\""),
+        });
+    }
+    let deleted = store::delete_all(&state.pool, body.kind, body.comment, &actor).await?;
+    if body.kind != EntityKind::Item && deleted > 0 {
+        state.catalog.reload(&state.pool).await?;
+    }
+    Ok(Json(json!({ "kind": body.kind, "deleted": deleted })))
 }
 
 /// `POST /entities/{id}/restore?base_rev=4&comment=…`: brings a deleted

@@ -1478,3 +1478,78 @@ fn datatype_str(dt: Datatype) -> String {
         .and_then(|v| v.as_str().map(str::to_owned))
         .unwrap_or_default()
 }
+
+/// Deletes every live entity of one kind in one transaction, each with its
+/// own deletion revision and outbox row, so every one can be restored.
+/// Refused with `entity_in_use` when entities of another kind still link to
+/// them (delete or edit those first). Returns the number deleted.
+pub async fn delete_all(
+    pool: &PgPool,
+    kind: EntityKind,
+    comment: Option<String>,
+    actor: &Actor,
+) -> Result<u64, ApiError> {
+    check_comment(&comment)?;
+    let kind_str = match kind {
+        EntityKind::Item => "item",
+        EntityKind::Property => "property",
+        EntityKind::Schema => "schema",
+    };
+    let mut tx = pool.begin().await?;
+    let rows: Vec<(String, i64)> = sqlx::query_as(
+        "SELECT id, rev FROM entity WHERE kind = $1 AND NOT deleted ORDER BY id FOR UPDATE",
+    )
+    .bind(kind_str)
+    .fetch_all(&mut *tx)
+    .await?;
+    if rows.is_empty() {
+        return Ok(0);
+    }
+    let ids: Vec<String> = rows.iter().map(|(id, _)| id.clone()).collect();
+    let linked: Vec<(String,)> = sqlx::query_as(
+        "SELECT DISTINCT from_id FROM entity_link
+         WHERE to_id = ANY($1) AND NOT from_id = ANY($1) ORDER BY from_id LIMIT 50",
+    )
+    .bind(&ids)
+    .fetch_all(&mut *tx)
+    .await?;
+    if !linked.is_empty() {
+        return Err(ApiError::EntityInUse {
+            id: format!("every {kind_str}"),
+            linked_from: linked.into_iter().map(|(i,)| i).collect(),
+        });
+    }
+    sqlx::query(
+        "UPDATE entity SET rev = rev + 1, deleted = true, updated_at = now() WHERE id = ANY($1)",
+    )
+    .bind(&ids)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query(
+        "INSERT INTO revision (entity_id, rev, doc, author, author_name, comment, deleted)
+         SELECT id, rev, doc, $2, $3, $4, true FROM entity WHERE id = ANY($1)",
+    )
+    .bind(&ids)
+    .bind(&actor.id)
+    .bind(&actor.name)
+    .bind(comment.as_deref())
+    .execute(&mut *tx)
+    .await?;
+    for (table, column) in [
+        ("term", "entity_id"),
+        ("external_id", "entity_id"),
+        ("entity_link", "from_id"),
+    ] {
+        sqlx::query(&format!("DELETE FROM {table} WHERE {column} = ANY($1)"))
+            .bind(&ids)
+            .execute(&mut *tx)
+            .await?;
+    }
+    let written: Vec<(EntityId, u64)> = rows
+        .iter()
+        .map(|(id, rev)| Ok((id.parse::<EntityId>().map_err(|_| ApiError::NotFound(id.clone()))?, *rev as u64 + 1)))
+        .collect::<Result<_, ApiError>>()?;
+    append_outbox(&mut tx, &written).await?;
+    tx.commit().await?;
+    Ok(written.len() as u64)
+}
