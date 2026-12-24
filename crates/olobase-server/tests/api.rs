@@ -1517,3 +1517,57 @@ async fn login_lockout_counts_the_client_behind_the_proxy() {
     // Another client behind the same proxy is not locked out.
     assert_eq!(login("203.0.113.2", ADMIN_PASSWORD).await, StatusCode::OK);
 }
+
+#[tokio::test]
+async fn diff_between_revisions() {
+    let Some(app) = app().await else { return };
+    app.seed().await; // P1 instance_of, E1 human
+    let (s, b) = app
+        .post(
+            "/entities",
+            json!({"kind":"item","labels":{"en":"Ada"},"statements":{
+                "instance_of":[{"value":{"type":"item","value":"E1"}}]}}),
+        )
+        .await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+    let id = b["id"].as_str().unwrap().to_owned();
+    let sid = b["statements"]["instance_of"][0]["id"].clone();
+    let (s, b) = app
+        .put(
+            &format!("/entities/{id}"),
+            json!({"kind":"item","base_rev":1,"labels":{"en":"Ada Lovelace","tr":"Ada"},
+                "statements":{"instance_of":[{"id":sid,"rank":"preferred",
+                    "value":{"type":"item","value":"E1"}}]}}),
+        )
+        .await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+
+    // Default `from`: the revision before `to`.
+    let (s, d) = app.get(&format!("/entities/{id}/diff?to=2&lang=en")).await;
+    assert_eq!(s, StatusCode::OK, "{d}");
+    assert_eq!(d["from"]["rev"], 1);
+    assert_eq!(d["to"]["rev"], 2);
+    let paths: Vec<&str> = d["changes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["path"].as_str().unwrap())
+        .collect();
+    assert_eq!(paths, ["labels.en", "labels.tr", "statements.P1[0].rank"]);
+    assert_eq!(d["changes"][0]["old"], "Ada");
+    assert_eq!(d["changes"][0]["new"], "Ada Lovelace");
+    assert_eq!(d["changes"][2]["statement"], sid);
+    assert_eq!(d["referenced_labels"]["P1"]["value"], "instance of");
+    assert_eq!(d["referenced_labels"]["E1"]["value"], "human");
+
+    // `from=0`: the first revision as all additions.
+    let (s, d) = app.get(&format!("/entities/{id}/diff?from=0&to=1")).await;
+    assert_eq!(s, StatusCode::OK, "{d}");
+    assert!(d["from"].is_null());
+    assert_eq!(d["changes"].as_array().unwrap().len(), 2);
+
+    let (s, _) = app.get(&format!("/entities/{id}/diff?from=2&to=1")).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    let (s, _) = app.get(&format!("/entities/{id}/diff?to=9")).await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+}

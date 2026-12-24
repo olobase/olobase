@@ -1,6 +1,6 @@
 //! REST API routes (API reference in olobase-docs).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use axum::body::Bytes;
@@ -34,6 +34,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/entities/{id}/restore", post(restore))
         .route("/entities/{id}/history", get(history))
         .route("/entities/{id}/revisions/{rev}", get(revision))
+        .route("/entities/{id}/diff", get(diff))
         .route("/entities/{id}/links", get(links))
         .route("/recent-changes", get(recent_changes))
         .route("/search", get(search))
@@ -624,20 +625,28 @@ async fn read(
             .iter()
             .map(ToString::to_string)
             .collect();
-        let labels = store::labels(&state.pool, &ids).await?;
-        let resolved: BTreeMap<String, serde_json::Value> = labels
-            .iter()
-            .filter_map(|(id, map)| {
-                pick(map, &chain).map(|(l, v)| (id.clone(), json!({ "lang": l, "value": v })))
-            })
-            .collect();
-        body["referenced_labels"] = json!(resolved);
+        body["referenced_labels"] = json!(labels_in(&state, &ids, &chain).await?);
     }
     if params.keys {
         keys::apply(&mut body, &state.catalog);
     }
     add_warnings(&mut body, warnings, &state, params.keys);
     Ok(Json(body).into_response())
+}
+
+/// One label per entity, chosen along `chain`: `{ "E5": { "lang", "value" } }`.
+async fn labels_in(
+    state: &AppState,
+    ids: &[String],
+    chain: &[LangTag],
+) -> Result<BTreeMap<String, serde_json::Value>, ApiError> {
+    let labels = store::labels(&state.pool, ids).await?;
+    Ok(labels
+        .iter()
+        .filter_map(|(id, map)| {
+            pick(map, chain).map(|(l, v)| (id.clone(), json!({ "lang": l, "value": v })))
+        })
+        .collect())
 }
 
 fn single<V: Clone>(map: &BTreeMap<LangTag, V>, chain: &[LangTag]) -> BTreeMap<LangTag, V> {
@@ -703,6 +712,75 @@ async fn revision(
     }
     body["revision"] = serde_json::to_value(&info)?;
     Ok(Json(body).into_response())
+}
+
+#[derive(Deserialize)]
+struct DiffParams {
+    /// The newer revision.
+    to: u64,
+    /// The older revision; defaults to the one before `to`. `0` compares
+    /// with nothing, so the first revision shows as all additions.
+    from: Option<u64>,
+    /// `tr`: language of `referenced_labels`.
+    lang: Option<String>,
+}
+
+/// `GET /entities/{id}/diff?from=&to=`: what changed between two revisions.
+/// Property IDs are kept as IDs (paths name them); `referenced_labels` names
+/// every property and entity either side mentions.
+async fn diff(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    Query(params): Query<DiffParams>,
+) -> Result<Response, ApiError> {
+    let eid = parse_id(&id)?;
+    let to = params.to;
+    let from = params.from.unwrap_or(to.saturating_sub(1));
+    if from >= to {
+        return Err(ApiError::BadRequest(format!(
+            "`from` ({from}) must be lower than `to` ({to})"
+        )));
+    }
+    let load = |rev: u64| {
+        let pool = state.pool.clone();
+        async move {
+            store::revision(&pool, eid, rev)
+                .await?
+                .ok_or_else(|| ApiError::NotFound(format!("{eid} revision {rev}")))
+        }
+    };
+    let (after, after_info) = load(to).await?;
+    let before = if from == 0 {
+        None
+    } else {
+        Some(load(from).await?)
+    };
+
+    let changes = olobase_core::diff(before.as_ref().map(|(e, _)| &e.doc), &after.doc);
+
+    let lang: Option<LangTag> = parse_langs(&params.lang)?.and_then(|v| v.into_iter().next());
+    let chain = match &lang {
+        Some(l) => fallback_chain(l, &state.fallback),
+        None => state.fallback.clone(),
+    };
+    let mut ids: BTreeSet<String> = referenced_ids(&after.doc)
+        .all()
+        .iter()
+        .map(ToString::to_string)
+        .collect();
+    if let Some((b, _)) = &before {
+        ids.extend(referenced_ids(&b.doc).all().iter().map(ToString::to_string));
+    }
+    let ids: Vec<String> = ids.into_iter().collect();
+
+    Ok(Json(json!({
+        "id": id,
+        "from": before.as_ref().map(|(_, info)| info),
+        "to": after_info,
+        "changes": changes,
+        "referenced_labels": labels_in(&state, &ids, &chain).await?,
+    }))
+    .into_response())
 }
 
 async fn links(

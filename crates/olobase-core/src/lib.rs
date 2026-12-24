@@ -4,6 +4,7 @@
 //! or async runtime dependencies. Everything validation needs from outside is
 //! handed in by the server ("collect, fetch, validate").
 
+pub mod diff;
 pub mod error;
 pub mod lang;
 pub mod model;
@@ -11,6 +12,7 @@ pub mod rdf;
 pub mod schema;
 pub mod validate;
 
+pub use diff::{Change, Op, diff};
 pub use error::ParseError;
 pub use lang::LangTag;
 pub use model::*;
