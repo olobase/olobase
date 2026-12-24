@@ -803,8 +803,14 @@ pub async fn restore_entity(
         list: &[],
         lang: &lang,
     };
+    // The content was valid when it was written and comes back as it was:
+    // rules on the document's own shape (perhaps added since) do not block a
+    // restore. What must still hold is the world around it: link targets
+    // exist, labels and keys are still unique.
+    let structural = olobase_core::validate::check_structure(&doc, vconfig);
     let mut errors =
         validation_errors(&mut tx, catalog, vconfig, &doc, statement_index(&doc), none).await?;
+    errors.retain(|e| !structural.contains(e));
     errors.extend(term_uniqueness(&mut tx, &doc, Some(id)).await?);
     if !errors.is_empty() {
         return Err(ApiError::Validation(errors));

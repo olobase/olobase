@@ -5,16 +5,19 @@
 //! creates its own throwaway database; without the variable the tests are
 //! skipped so CI without PostgreSQL still passes.
 
-use olobase_server::config::Config;
+use olobase_server::config::{AdminConfig, Config};
 use reqwest::StatusCode;
 use serde_json::{Value, json};
 use sqlx::{Connection, Executor, PgConnection};
 
 const TOKEN: &str = "ayse-token-0123456789";
+const ADMIN_PASSWORD: &str = "correct horse battery staple";
 
 struct App {
     url: String,
     http: reqwest::Client,
+    /// The test's own database, for setting up states the API cannot make.
+    db_url: String,
 }
 
 impl App {
@@ -110,7 +113,14 @@ async fn app_with(create_properties: bool) -> Option<App> {
         create_properties,
         type_property: "instance_of".into(),
         cors_origins: vec!["http://localhost:4200".into()],
+        admin: Some(AdminConfig {
+            password_hash: olobase_server::auth::hash_password(ADMIN_PASSWORD).unwrap(),
+            session_secret: "test-session-secret-0123456789abcdef".into(),
+            session_ttl_secs: 3600,
+            name: "Site admin".into(),
+        }),
     };
+    let db_url = config.database_url.clone();
     let router = olobase_server::build(&config).await.unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -118,7 +128,68 @@ async fn app_with(create_properties: bool) -> Option<App> {
     Some(App {
         url: format!("http://{addr}"),
         http: reqwest::Client::new(),
+        db_url,
     })
+}
+
+#[tokio::test]
+async fn admin_login_issues_a_session_token() {
+    let Some(app) = app().await else { return };
+    let login = |user: &'static str, password: &'static str| {
+        app.http
+            .post(format!("{}/auth/login", app.url))
+            .json(&json!({ "username": user, "password": password }))
+            .send()
+    };
+
+    let (_, health) = app.get("/health").await;
+    assert_eq!(health["login"], true);
+
+    let r = login("admin", "wrong password").await.unwrap();
+    assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
+    let r = login("admin", ADMIN_PASSWORD).await.unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    let body: Value = r.json().await.unwrap();
+    let token = body["token"].as_str().unwrap().to_owned();
+    assert!(body["expires_at"].is_string());
+
+    // The session token writes; the revision names the admin.
+    let r = app
+        .http
+        .post(format!("{}/entities", app.url))
+        .bearer_auth(&token)
+        .json(&json!({"kind":"item","labels":{"en":"written by the admin"}}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::CREATED);
+    let (_, history) = app.get("/entities/E1/history").await;
+    assert_eq!(history["revisions"][0]["author"], "admin");
+    assert_eq!(history["revisions"][0]["author_name"], "Site admin");
+
+    let who = |t: String| {
+        app.http
+            .get(format!("{}/auth/whoami", app.url))
+            .bearer_auth(t)
+            .send()
+    };
+    let r = who(token.clone()).await.unwrap();
+    assert_eq!(r.json::<Value>().await.unwrap()["id"], "admin");
+    let r = who(TOKEN.into()).await.unwrap();
+    assert_eq!(r.json::<Value>().await.unwrap()["id"], "static:ayse");
+    let r = who(format!("{token}0")).await.unwrap();
+    assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
+
+    // Too many failures lock the address out, even for the right password.
+    for _ in 0..10 {
+        login("admin", "wrong password").await.unwrap();
+    }
+    let r = login("admin", ADMIN_PASSWORD).await.unwrap();
+    assert_eq!(r.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(
+        r.json::<Value>().await.unwrap()["error"]["code"],
+        "too_many_attempts"
+    );
 }
 
 #[tokio::test]
@@ -721,7 +792,7 @@ async fn schemas_warn_but_never_block() {
     let (s, b) = app
         .post(
             "/entities",
-            json!({"kind":"schema","key":"event","applies_to":{"instance_of":["E99"]},
+            json!({"kind":"schema","key":"event","labels":{"en":"Another event"},"applies_to":{"instance_of":["E99"]},
                    "fields":[{"property":"start_time","type":"string"}]}),
         )
         .await;
@@ -863,6 +934,45 @@ async fn rdf_formats() {
     assert!(ct.starts_with("text/turtle"), "{ct}");
     let (s, _, _) = get("/entities/E99.nt".into(), None).await;
     assert_eq!(s, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn restore_is_not_blocked_by_newer_document_rules() {
+    let Some(app) = app().await else { return };
+    let (s, p) = app
+        .post(
+            "/entities",
+            json!({"kind":"property","datatype":"string","labels":{"en":"old note"}}),
+        )
+        .await;
+    assert_eq!(s, StatusCode::CREATED);
+    let id = p["id"].as_str().unwrap().to_owned();
+    // A document written before properties needed a label.
+    let mut conn = PgConnection::connect(&app.db_url).await.unwrap();
+    sqlx::query("UPDATE entity SET doc = doc - 'labels' WHERE id = $1")
+        .bind(&id)
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    let r = app
+        .http
+        .delete(format!("{}/entities/{id}?base_rev=1", app.url))
+        .bearer_auth(TOKEN)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    let r = app
+        .http
+        .post(format!("{}/entities/{id}/restore?base_rev=2", app.url))
+        .bearer_auth(TOKEN)
+        .send()
+        .await
+        .unwrap();
+    let status = r.status();
+    let body: Value = r.json().await.unwrap();
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["rev"], 3);
 }
 
 #[tokio::test]
