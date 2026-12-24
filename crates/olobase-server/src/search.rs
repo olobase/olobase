@@ -1,4 +1,4 @@
-//! Search (docs/ARCHITECTURE.md §8 «Okuma»).
+//! Search (API reference: search).
 //!
 //! The API only knows the [`SearchIndex`] trait. v0.1–v0.2 search PostgreSQL
 //! ([`PgSearch`]: `term.norm` with `pg_trgm`); v0.3 adds OpenSearch behind the

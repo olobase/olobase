@@ -1,4 +1,4 @@
-//! PostgreSQL store (docs/ARCHITECTURE.md §7, §8 "Yazma").
+//! PostgreSQL store.
 //!
 //! A write is one transaction: fetch what validation needs ("collect, fetch,
 //! validate"), then update `entity`, add a `revision`, rebuild `term`,
@@ -696,8 +696,8 @@ pub async fn update_entity(
     Ok((Entity { id, rev, doc }, warnings))
 }
 
-/// Deletes an entity: a deletion revision, no physical delete
-/// (docs/ARCHITECTURE.md §8 «Silme»). Refused while other entities link to
+/// Deletes an entity: a deletion revision, no physical delete (API reference:
+/// entities/delete). Refused while other entities link to
 /// it. The document stays in the row for [`restore_entity`]; terms, external
 /// ids and the entity's own links are removed, so its labels can be reused.
 /// IDs and keys are never reused.

@@ -1,4 +1,4 @@
-//! Authentication (docs/ARCHITECTURE.md §10a).
+//! Authentication (API reference: authentication).
 //!
 //! Olobase stores no users. An [`Authenticator`] only answers "who made this
 //! request?"; the answer goes into `revision.author` / `author_name`.
@@ -142,8 +142,7 @@ impl Authenticator for Chain {
 pub const ADMIN_USER: &str = "admin";
 const SESSION_PREFIX: &str = "olobase-session.";
 
-/// The built-in admin account (docs/ARCHITECTURE.md §10a «Yerleşik yönetici
-/// hesabı»): an argon2id password hash from the configuration, and session
+/// The built-in admin account: an argon2id password hash from the configuration, and session
 /// tokens signed with HMAC-SHA256. Nothing is stored; every server copy with
 /// the same secret accepts the same tokens.
 pub struct Admin {

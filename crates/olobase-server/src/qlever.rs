@@ -70,7 +70,8 @@ impl Qlever {
     }
 
     /// Sends one SPARQL Update request. QLever applies all operations of a
-    /// request atomically (docs/QLEVER-QUESTIONS.md, question 2).
+    /// request atomically: one update thread under a single lock, and queries
+    /// see a consistent snapshot (QLever source, `Server.cpp` `processUpdate`).
     pub async fn update(&self, update: &str) -> Result<(), QleverError> {
         let token = self.token.as_deref().ok_or(QleverError::NoToken)?;
         let res = self

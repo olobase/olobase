@@ -1,4 +1,4 @@
-//! RDF generation (docs/ARCHITECTURE.md §9 "RDF sözlüğü").
+//! RDF generation (user guide: sparql/rdf-vocabulary).
 //!
 //! An entity becomes the triples of its own named graph (`obe:E42`). The sync
 //! worker sends them to QLever with a Graph Store `PUT` (N-Triples), the API

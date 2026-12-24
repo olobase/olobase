@@ -1,4 +1,4 @@
-//! REST API routes (docs/ARCHITECTURE.md §10).
+//! REST API routes (API reference in olobase-docs).
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -183,7 +183,7 @@ struct LoginInput {
 }
 
 /// `POST /auth/login`: the admin's user name and password → a session token
-/// for `Authorization: Bearer` (docs/ARCHITECTURE.md §10a).
+/// for `Authorization: Bearer` (API reference: authentication).
 async fn login(
     State(state): State<Arc<AppState>>,
     addr: Option<axum::Extension<axum::extract::ConnectInfo<std::net::SocketAddr>>>,

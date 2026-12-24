@@ -1,4 +1,4 @@
-//! JSON form of the data model (docs/ARCHITECTURE.md §6).
+//! JSON form of the data model.
 
 use olobase_core::*;
 use serde_json::json;

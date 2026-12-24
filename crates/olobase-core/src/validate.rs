@@ -1,4 +1,4 @@
-//! Validation (docs/ARCHITECTURE.md §8 "Validasyon").
+//! Validation (API reference: validate and errors).
 //!
 //! - **Layer 1, structure** ([`check_structure`]): everything that can be
 //!   decided from the document alone: kind / datatype consistency, allowed

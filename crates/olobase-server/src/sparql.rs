@@ -14,7 +14,7 @@ pub fn prologue(ns: &Namespaces) -> String {
 
 /// `true` if the query uses the `SERVICE` keyword (federated query) outside
 /// of strings, IRIs and comments. Second line of defence: QLever itself runs
-/// with `--service-allowed-iri-prefixes -` (docs/QLEVER-QUESTIONS.md, 6).
+/// with `--service-allowed-iri-prefixes -`.
 pub fn uses_service(query: &str) -> bool {
     let b = query.as_bytes();
     let mut i = 0;

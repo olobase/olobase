@@ -1,6 +1,6 @@
 //! Olobase data model and its JSON form.
 //!
-//! The JSON form is described in `docs/ARCHITECTURE.md` §6:
+//! The JSON form (user guide: concepts/data-model and the API's value format):
 //! statements and qualifiers are grouped by property, every value describes
 //! itself with a `type` field, and `somevalue` / `novalue` are valid in every
 //! value position.
@@ -185,13 +185,12 @@ pub struct StatementId(pub Uuid);
 pub enum EntityKind {
     Item,
     Property,
-    /// What items of some types are expected to have
-    /// (`docs/ARCHITECTURE.md` §6 "Şemalar").
+    /// What items of some types are expected to have (user guide: concepts/schemas).
     Schema,
 }
 
-/// Property datatype. Only Wikibase datatypes are allowed (no new datatypes,
-/// see `docs/ARCHITECTURE.md` §6).
+/// Property datatype. Only Wikibase datatypes are allowed, so that the data
+/// stays mappable to Wikibase without loss.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Datatype {
@@ -496,7 +495,7 @@ impl EntityDoc {
 pub type TypeFilter = BTreeMap<PropertyId, Vec<ItemId>>;
 
 /// One expected field of a schema. The rules never block a write; they
-/// produce warnings (`docs/ARCHITECTURE.md` §6 "Şemalar").
+/// produce warnings (user guide: concepts/schemas).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SchemaField {

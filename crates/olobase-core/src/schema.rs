@@ -1,4 +1,4 @@
-//! Schema checks (docs/ARCHITECTURE.md §6 "Şemalar").
+//! Schema checks (user guide: concepts/schemas).
 //!
 //! A schema says what items of some types are expected to have. Its rules
 //! never block a write: they produce warnings, in the same shape as

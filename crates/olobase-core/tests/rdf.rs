@@ -1,4 +1,4 @@
-//! RDF generation (docs/ARCHITECTURE.md §9).
+//! RDF generation.
 
 use olobase_core::rdf::*;
 use olobase_core::*;

@@ -45,7 +45,7 @@ pub struct Config {
     pub admin: Option<AdminConfig>,
 }
 
-/// docs/ARCHITECTURE.md §10a «Yerleşik yönetici hesabı».
+/// The built-in admin account (API reference: authentication).
 #[derive(Debug, Clone)]
 pub struct AdminConfig {
     /// argon2id PHC string (`OLOBASE_ADMIN_PASSWORD_HASH`).
