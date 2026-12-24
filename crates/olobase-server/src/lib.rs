@@ -22,9 +22,10 @@ use olobase_core::{LangTag, ValidationConfig};
 use sqlx::PgPool;
 use sqlx::postgres::PgPoolOptions;
 use tower_http::cors::{AllowOrigin, CorsLayer};
+use tower_http::set_header::SetResponseHeaderLayer;
 use tower_http::trace::TraceLayer;
 
-use crate::auth::{Authenticator, StaticTokens};
+use crate::auth::{Admin, Authenticator, Chain, LoginThrottle, StaticTokens};
 use crate::catalog::Catalog;
 use crate::config::Config;
 use crate::qlever::Qlever;
@@ -35,6 +36,10 @@ pub struct AppState {
     pub pool: PgPool,
     pub catalog: Arc<Catalog>,
     pub auth: Arc<dyn Authenticator>,
+    /// The built-in admin account, for `POST /auth/login`; `None` if no
+    /// password hash is configured.
+    pub admin: Option<Arc<Admin>>,
+    pub login_throttle: LoginThrottle,
     pub validation: ValidationConfig,
     pub base_iri: String,
     pub fallback: Vec<LangTag>,
@@ -80,11 +85,27 @@ pub async fn build_with_pool(pool: PgPool, config: &Config) -> Result<axum::Rout
     catalog.reload(&pool).await?;
     tokio::spawn(catalog::listen(pool.clone(), catalog.clone()));
 
+    let admin = config.admin.as_ref().map(|a| {
+        Arc::new(Admin::new(
+            a.password_hash.clone(),
+            &a.session_secret,
+            Duration::from_secs(a.session_ttl_secs),
+            a.name.clone(),
+        ))
+    });
+    let mut authenticators: Vec<Box<dyn Authenticator>> = Vec::new();
+    if let Some(a) = &admin {
+        authenticators.push(Box::new(a.clone()));
+    }
+    authenticators.push(Box::new(StaticTokens::new(config.tokens.clone())));
+
     let state = Arc::new(AppState {
         search: Arc::new(search::PgSearch { pool: pool.clone() }),
         pool,
         catalog,
-        auth: Arc::new(StaticTokens::new(config.tokens.clone())),
+        auth: Arc::new(Chain(authenticators)),
+        admin,
+        login_throttle: LoginThrottle::default(),
         validation: ValidationConfig {
             languages: config.languages.clone(),
         },
@@ -97,6 +118,12 @@ pub async fn build_with_pool(pool: PgPool, config: &Config) -> Result<axum::Rout
             .map(|url| Qlever::new(url, None, Duration::from_secs(config.sparql_timeout_secs))),
     });
     Ok(api::router(state)
+        // Entities change (and come back after a deletion): browsers must
+        // revalidate, never reuse a stored answer such as an old 410.
+        .layer(SetResponseHeaderLayer::if_not_present(
+            axum::http::header::CACHE_CONTROL,
+            axum::http::HeaderValue::from_static("no-cache"),
+        ))
         .layer(cors(&config.cors_origins))
         .layer(TraceLayer::new_for_http()))
 }
@@ -130,9 +157,13 @@ pub async fn run(config: Config) -> Result<(), Box<dyn std::error::Error>> {
     }
     let listener = tokio::net::TcpListener::bind(&config.listen).await?;
     tracing::info!(listen = %config.listen, "olobase listening");
-    if config.tokens.is_empty() {
-        tracing::warn!("OLOBASE_TOKENS is empty: the API is read-only");
+    if config.tokens.is_empty() && config.admin.is_none() {
+        tracing::warn!(
+            "neither OLOBASE_TOKENS nor OLOBASE_ADMIN_PASSWORD_HASH is set: the API is read-only"
+        );
     }
+    // Client addresses, for the login throttle.
+    let app = app.into_make_service_with_connect_info::<std::net::SocketAddr>();
     axum::serve(listener, app)
         .with_graceful_shutdown(shutdown())
         .await?;

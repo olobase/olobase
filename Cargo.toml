@@ -20,7 +20,10 @@ unicode-normalization = "0.1"
 chrono = { version = "0.4", default-features = false, features = ["serde", "std", "clock"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal", "net"] }
 axum = "0.8"
-tower-http = { version = "0.6", features = ["trace", "cors"] }
+argon2 = "0.5"
+hmac = "0.12"
+sha2 = "0.10"
+tower-http = { version = "0.6", features = ["trace", "cors", "set-header"] }
 sqlx = { version = "0.8", default-features = false, features = ["postgres", "runtime-tokio", "migrate", "json", "chrono", "uuid", "macros"] }
 reqwest = { version = "0.12", default-features = false, features = ["json"] }
 tracing = "0.1"
