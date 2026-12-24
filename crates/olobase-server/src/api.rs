@@ -187,11 +187,14 @@ struct LoginInput {
 async fn login(
     State(state): State<Arc<AppState>>,
     addr: Option<axum::Extension<axum::extract::ConnectInfo<std::net::SocketAddr>>>,
+    headers: HeaderMap,
     Json(input): Json<LoginInput>,
 ) -> Result<Response, ApiError> {
     let admin = state.admin.clone().ok_or(ApiError::LoginDisabled)?;
     // Without connection info (tests, unusual setups) all clients share one slot.
-    let ip = addr.map_or(std::net::IpAddr::from([0, 0, 0, 0]), |a| a.0.0.ip());
+    let peer = addr.map_or(std::net::IpAddr::from([0, 0, 0, 0]), |a| a.0.0.ip());
+    // Behind a reverse proxy every connection comes from the proxy.
+    let ip = crate::proxy::client_ip(peer, &headers, &state.trusted_proxies);
     state
         .login_throttle
         .attempt(ip)

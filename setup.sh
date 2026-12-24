@@ -9,7 +9,8 @@
 #
 # Non-interactive use: set the answers as environment variables
 # (OLOBASE_BASE_IRI, OLOBASE_PORT, OLOBASE_BIND, OLOBASE_LANGUAGES,
-# OLOBASE_FALLBACK, OLOBASE_CORS_ORIGINS, OLOBASE_ADMIN_PASSWORD,
+# OLOBASE_FALLBACK, OLOBASE_CORS_ORIGINS, OLOBASE_ADMIN_PASSWORD, INSTALL_PANEL,
+# PANEL_PORT, PANEL_URL, OLOBASE_API_URL, OLOBASE_TRUSTED_PROXIES,
 # LOGIN_MAX_FAILURES, LOGIN_LOCKOUT_MINUTES, OLOBASE_LOGIN_RATE) and pass
 # --yes. COMPOSE_PROJECT_NAME, POSTGRES_HOST_PORT and QLEVER_HOST_PORT are
 # passed through too (several installations on one machine).
@@ -111,7 +112,28 @@ ask OLOBASE_FALLBACK "Fallback chain for labels" "en"
 echo
 
 bold "Control panel"
-ask OLOBASE_CORS_ORIGINS "Address of the control panel, if served elsewhere (empty = none)" ""
+info "A wiki-like web interface for browsing and editing, served by its own container."
+ask INSTALL_PANEL "Install the control panel? (yes/no)" "yes"
+case "$INSTALL_PANEL" in
+  y|Y|yes|Yes|YES) INSTALL_PANEL=true ;;
+  *) INSTALL_PANEL=false ;;
+esac
+if $INSTALL_PANEL; then
+  ask PANEL_PORT "Panel port on this machine" "8081"
+  PANEL_BIND=${PANEL_BIND:-$OLOBASE_BIND}
+  ask PANEL_URL "Panel address as browsers reach it" "http://localhost:${PANEL_PORT}"
+  ask OLOBASE_API_URL "API address as browsers reach it" "http://localhost:${OLOBASE_PORT}"
+  # The panel calls the API from the browser: allow its origin.
+  OLOBASE_CORS_ORIGINS=${OLOBASE_CORS_ORIGINS:-${PANEL_URL%/}}
+else
+  ask OLOBASE_CORS_ORIGINS "Address of a control panel served elsewhere (empty = none)" ""
+fi
+echo
+
+bold "Reverse proxy"
+info "If olobase runs behind nginx, Caddy, Traefik or a load balancer, list its"
+info "addresses so login protection counts the real client (X-Forwarded-For)."
+ask OLOBASE_TRUSTED_PROXIES "Trusted proxy addresses or networks, comma-separated (empty = none)" ""
 echo
 
 bold "Admin account"
@@ -140,6 +162,10 @@ echo
 
 bold "Building the olobase image (the first build takes a few minutes)"
 COMPOSE_PROJECT_NAME=$PROJECT "${COMPOSE[@]}" build olobase
+if $INSTALL_PANEL; then
+  bold "Building the control panel image"
+  COMPOSE_PROJECT_NAME=$PROJECT "${COMPOSE[@]}" --profile panel build panel
+fi
 HASH=$(printf '%s\n' "$OLOBASE_ADMIN_PASSWORD" \
   | COMPOSE_PROJECT_NAME=$PROJECT "${COMPOSE[@]}" run --rm --no-deps -T olobase admin-password)
 unset OLOBASE_ADMIN_PASSWORD again
@@ -159,6 +185,9 @@ OLOBASE_BASE_IRI=$OLOBASE_BASE_IRI
 OLOBASE_LANGUAGES=$OLOBASE_LANGUAGES
 OLOBASE_FALLBACK=$OLOBASE_FALLBACK
 OLOBASE_CORS_ORIGINS=$OLOBASE_CORS_ORIGINS
+OLOBASE_TRUSTED_PROXIES=$OLOBASE_TRUSTED_PROXIES
+$( $INSTALL_PANEL && printf 'COMPOSE_PROFILES=panel\nPANEL_PORT=%s\nPANEL_BIND=%s\nOLOBASE_API_URL=%s\n' "$PANEL_PORT" "$PANEL_BIND" "$OLOBASE_API_URL" )
+${PANEL_SOURCE:+PANEL_SOURCE=$PANEL_SOURCE}
 ${POSTGRES_HOST_PORT:+POSTGRES_HOST_PORT=$POSTGRES_HOST_PORT}
 ${QLEVER_HOST_PORT:+QLEVER_HOST_PORT=$QLEVER_HOST_PORT}
 
@@ -210,6 +239,7 @@ fi
 echo
 bold "Olobase is running."
 info "API:          $URL   (public address: $OLOBASE_BASE_IRI)"
+$INSTALL_PANEL && info "Panel:        $PANEL_URL   (sign in as admin)"
 info "Health:       $URL/health"
 info "SPARQL:       $URL/sparql"
 info "Admin login:  user admin, the password you chose (POST /auth/login, or the control panel)"

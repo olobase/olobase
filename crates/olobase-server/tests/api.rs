@@ -113,6 +113,8 @@ async fn app_with(create_properties: bool) -> Option<App> {
         create_properties,
         type_property: "instance_of".into(),
         cors_origins: vec!["http://localhost:4200".into()],
+        // Tests have no connection info (peer 0.0.0.0): act as the proxy.
+        trusted_proxies: vec![olobase_server::proxy::Net::parse("0.0.0.0").unwrap()],
         admin: Some(AdminConfig {
             password_hash: olobase_server::auth::hash_password(ADMIN_PASSWORD).unwrap(),
             session_secret: "test-session-secret-0123456789abcdef".into(),
@@ -1484,4 +1486,34 @@ async fn delete_all_needs_confirmation_and_respects_links() {
         .await;
     assert_eq!(s, StatusCode::OK, "{b}");
     assert_eq!(b["deleted"], 1);
+}
+
+#[tokio::test]
+async fn login_lockout_counts_the_client_behind_the_proxy() {
+    let Some(app) = app().await else { return };
+    let login = |from: &'static str, password: &'static str| {
+        let app = &app;
+        async move {
+            app.http
+                .post(format!("{}/auth/login", app.url))
+                .header("X-Forwarded-For", from)
+                .json(&json!({ "username": "admin", "password": password }))
+                .send()
+                .await
+                .unwrap()
+                .status()
+        }
+    };
+    for _ in 0..5 {
+        assert_eq!(
+            login("203.0.113.1", "wrong").await,
+            StatusCode::UNAUTHORIZED
+        );
+    }
+    assert_eq!(
+        login("203.0.113.1", ADMIN_PASSWORD).await,
+        StatusCode::TOO_MANY_REQUESTS
+    );
+    // Another client behind the same proxy is not locked out.
+    assert_eq!(login("203.0.113.2", ADMIN_PASSWORD).await, StatusCode::OK);
 }

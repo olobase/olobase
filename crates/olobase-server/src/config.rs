@@ -14,6 +14,7 @@
 //! | `OLOBASE_CREATE_PROPERTIES` | `true`            | Create unknown property keys on write           |
 //! | `OLOBASE_TYPE_PROPERTY` | `instance_of`         | Key of the property schemas select items by     |
 //! | `OLOBASE_CORS_ORIGINS` | (empty = none)         | Browser origins allowed to call the API, comma-separated, or `*` |
+//! | `OLOBASE_TRUSTED_PROXIES` | (empty = none)      | Reverse proxies whose `X-Forwarded-For` is believed: addresses or CIDR networks, comma-separated |
 
 use std::collections::BTreeSet;
 
@@ -38,6 +39,8 @@ pub struct Config {
     pub type_property: String,
     /// Origins allowed by CORS (`https://panel.example.org`); `["*"]` for any.
     pub cors_origins: Vec<String>,
+    /// Reverse proxies whose `X-Forwarded-For` header is believed.
+    pub trusted_proxies: Vec<crate::proxy::Net>,
     /// The built-in admin account, if a password hash is configured.
     pub admin: Option<AdminConfig>,
 }
@@ -245,6 +248,20 @@ impl Config {
                         message: "expected a positive number of seconds".into(),
                     })?,
             },
+            trusted_proxies: var("OLOBASE_TRUSTED_PROXIES")
+                .unwrap_or_default()
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| {
+                    crate::proxy::Net::parse(s).ok_or(ConfigError::Invalid {
+                        var: "OLOBASE_TRUSTED_PROXIES",
+                        message: format!(
+                            "`{s}` is not an IP address or CIDR network (e.g. 10.0.0.0/8)"
+                        ),
+                    })
+                })
+                .collect::<Result<_, _>>()?,
             cors_origins: var("OLOBASE_CORS_ORIGINS")
                 .unwrap_or_default()
                 .split(',')

@@ -9,6 +9,7 @@ pub mod catalog;
 pub mod config;
 pub mod error;
 pub mod keys;
+pub mod proxy;
 pub mod qlever;
 pub mod search;
 pub mod sparql;
@@ -40,6 +41,8 @@ pub struct AppState {
     /// password hash is configured.
     pub admin: Option<Arc<Admin>>,
     pub login_throttle: LoginThrottle,
+    /// `OLOBASE_TRUSTED_PROXIES`, for the client address behind a proxy.
+    pub trusted_proxies: Vec<crate::proxy::Net>,
     pub validation: ValidationConfig,
     pub base_iri: String,
     pub fallback: Vec<LangTag>,
@@ -105,6 +108,7 @@ pub async fn build_with_pool(pool: PgPool, config: &Config) -> Result<axum::Rout
         catalog,
         auth: Arc::new(Chain(authenticators)),
         admin,
+        trusted_proxies: config.trusted_proxies.clone(),
         login_throttle: LoginThrottle::new(
             config
                 .admin

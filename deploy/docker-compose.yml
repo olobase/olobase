@@ -43,6 +43,7 @@ services:
       OLOBASE_LOGIN_LOCKOUT: ${OLOBASE_LOGIN_LOCKOUT:-300}
       OLOBASE_LOGIN_RATE: ${OLOBASE_LOGIN_RATE:-10}
       OLOBASE_CORS_ORIGINS: ${OLOBASE_CORS_ORIGINS:-}
+      OLOBASE_TRUSTED_PROXIES: ${OLOBASE_TRUSTED_PROXIES:-}
       RUST_LOG: ${RUST_LOG:-info,sqlx=warn}
     ports:
       - "${OLOBASE_BIND:-127.0.0.1}:${OLOBASE_PORT:-8080}:8080"
@@ -52,6 +53,21 @@ services:
       interval: 3s
       timeout: 3s
       retries: 20
+
+  # The control panel (github.com/olobase/olobase-panel), a static web app
+  # that talks to the API from the browser. Optional: the `panel` profile
+  # (setup.sh sets COMPOSE_PROFILES=panel). PANEL_SOURCE can point to a local
+  # checkout instead, e.g. ../../olobase-panel.
+  panel:
+    profiles: [panel]
+    build: ${PANEL_SOURCE:-https://github.com/olobase/olobase-panel.git#main}
+    image: olobase-panel:local
+    restart: unless-stopped
+    environment:
+      # The API address as browsers reach it.
+      OLOBASE_API_URL: ${OLOBASE_API_URL:-http://localhost:8080}
+    ports:
+      - "${PANEL_BIND:-127.0.0.1}:${PANEL_PORT:-8081}:8080"
 
   postgres:
     image: postgres:17

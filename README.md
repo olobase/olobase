@@ -44,8 +44,10 @@ cd olobase
 ./setup.sh
 ```
 
-The wizard asks for the port, the public address, languages and an admin
-password, generates the secrets into `deploy/.env` and starts everything.
+The wizard asks for the port, the public address, languages, an admin
+password and whether to install the control panel, generates the secrets into
+`deploy/.env` and starts everything (API on port 8080, panel on 8081 by
+default).
 Afterwards:
 
 ```sh
