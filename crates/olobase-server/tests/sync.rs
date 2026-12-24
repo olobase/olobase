@@ -108,6 +108,7 @@ async fn env() -> Option<Env> {
         sparql_timeout_secs: 30,
         create_properties: true,
         type_property: "instance_of".into(),
+        cors_origins: vec!["http://localhost:4200".into()],
     };
     let pool = olobase_server::connect(&config).await.unwrap();
     sync::ensure_consumer(&pool).await.unwrap();

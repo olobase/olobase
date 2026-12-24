@@ -109,6 +109,7 @@ async fn app_with(create_properties: bool) -> Option<App> {
         sparql_timeout_secs: 30,
         create_properties,
         type_property: "instance_of".into(),
+        cors_origins: vec!["http://localhost:4200".into()],
     };
     let router = olobase_server::build(&config).await.unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1286,4 +1287,32 @@ async fn search() {
         let (s, _) = app.get(&format!("/search?{bad}")).await;
         assert_eq!(s, StatusCode::BAD_REQUEST, "{bad}");
     }
+}
+
+#[tokio::test]
+async fn cors_for_allowed_origins() {
+    let Some(app) = app().await else { return };
+    let preflight = |origin: &'static str| {
+        app.http
+            .request(reqwest::Method::OPTIONS, format!("{}/entities", app.url))
+            .header("Origin", origin)
+            .header("Access-Control-Request-Method", "POST")
+            .header(
+                "Access-Control-Request-Headers",
+                "authorization, content-type",
+            )
+            .send()
+    };
+    let r = preflight("http://localhost:4200").await.unwrap();
+    assert!(r.status().is_success());
+    let h = r.headers();
+    assert_eq!(h["access-control-allow-origin"], "http://localhost:4200");
+    assert!(
+        h["access-control-allow-methods"]
+            .to_str()
+            .unwrap()
+            .contains("DELETE")
+    );
+    let r = preflight("https://evil.example").await.unwrap();
+    assert!(r.headers().get("access-control-allow-origin").is_none());
 }

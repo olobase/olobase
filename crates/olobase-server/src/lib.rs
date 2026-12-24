@@ -21,6 +21,7 @@ use std::time::Duration;
 use olobase_core::{LangTag, ValidationConfig};
 use sqlx::PgPool;
 use sqlx::postgres::PgPoolOptions;
+use tower_http::cors::{AllowOrigin, CorsLayer};
 use tower_http::trace::TraceLayer;
 
 use crate::auth::{Authenticator, StaticTokens};
@@ -95,7 +96,27 @@ pub async fn build_with_pool(pool: PgPool, config: &Config) -> Result<axum::Rout
             .as_deref()
             .map(|url| Qlever::new(url, None, Duration::from_secs(config.sparql_timeout_secs))),
     });
-    Ok(api::router(state).layer(TraceLayer::new_for_http()))
+    Ok(api::router(state)
+        .layer(cors(&config.cors_origins))
+        .layer(TraceLayer::new_for_http()))
+}
+
+/// CORS for browser clients on other origins, such as the control panel.
+/// Tokens travel in the `Authorization` header, not in cookies, so no
+/// credentials mode is needed.
+fn cors(origins: &[String]) -> CorsLayer {
+    use axum::http::{HeaderName, HeaderValue, Method, header};
+    let allow = if origins.iter().any(|o| o == "*") {
+        AllowOrigin::any()
+    } else {
+        AllowOrigin::list(origins.iter().filter_map(|o| HeaderValue::from_str(o).ok()))
+    };
+    CorsLayer::new()
+        .allow_origin(allow)
+        .allow_methods([Method::GET, Method::POST, Method::PUT, Method::DELETE])
+        .allow_headers([header::AUTHORIZATION, header::CONTENT_TYPE, header::ACCEPT])
+        .expose_headers([header::LOCATION, HeaderName::from_static("vary")])
+        .max_age(Duration::from_secs(3600))
 }
 
 /// Builds the app and serves it until Ctrl-C / SIGTERM.

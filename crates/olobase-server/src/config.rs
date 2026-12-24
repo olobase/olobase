@@ -13,6 +13,7 @@
 //! | `OLOBASE_SPARQL_TIMEOUT` | `60`                 | `/sparql` timeout in seconds                    |
 //! | `OLOBASE_CREATE_PROPERTIES` | `true`            | Create unknown property keys on write           |
 //! | `OLOBASE_TYPE_PROPERTY` | `instance_of`         | Key of the property schemas select items by     |
+//! | `OLOBASE_CORS_ORIGINS` | (empty = none)         | Browser origins allowed to call the API, comma-separated, or `*` |
 
 use std::collections::BTreeSet;
 
@@ -35,6 +36,8 @@ pub struct Config {
     pub create_properties: bool,
     /// Key of the type property: schemas apply to items by its values.
     pub type_property: String,
+    /// Origins allowed by CORS (`https://panel.example.org`); `["*"]` for any.
+    pub cors_origins: Vec<String>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -107,6 +110,24 @@ impl Config {
                         message: "expected a positive number of seconds".into(),
                     })?,
             },
+            cors_origins: var("OLOBASE_CORS_ORIGINS")
+                .unwrap_or_default()
+                .split(',')
+                .map(|o| o.trim().trim_end_matches('/').to_owned())
+                .filter(|o| !o.is_empty())
+                .map(|o| {
+                    if o == "*" || o.starts_with("http://") || o.starts_with("https://") {
+                        Ok(o)
+                    } else {
+                        Err(ConfigError::Invalid {
+                            var: "OLOBASE_CORS_ORIGINS",
+                            message: format!(
+                                "`{o}` is not an origin like https://panel.example.org"
+                            ),
+                        })
+                    }
+                })
+                .collect::<Result<_, _>>()?,
             type_property: match var("OLOBASE_TYPE_PROPERTY") {
                 None => "instance_of".into(),
                 Some(k) if olobase_core::validate::is_valid_key(k.trim()) => k.trim().to_owned(),
