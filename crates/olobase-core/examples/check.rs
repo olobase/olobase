@@ -29,13 +29,17 @@ fn main() -> ExitCode {
                 eprintln!("✓ valid ({} statement groups)", doc.statements.len());
                 ExitCode::SUCCESS
             } else {
+                let count = match violations.len() {
+                    1 => "1 validation error".to_string(),
+                    n => format!("{n} validation errors"),
+                };
                 let body = serde_json::json!({ "error": {
                     "code": "validation_failed",
-                    "message": format!("document has {} validation errors", violations.len()),
+                    "message": format!("document has {count}"),
                     "violations": violations,
                 } });
                 println!("{}", serde_json::to_string_pretty(&body).unwrap());
-                eprintln!("✗ {} validation errors", violations.len());
+                eprintln!("✗ {count}");
                 ExitCode::FAILURE
             }
         }

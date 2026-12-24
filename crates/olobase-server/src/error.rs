@@ -39,7 +39,7 @@ pub enum ApiError {
     /// 409: restore of an entity that is not deleted.
     #[error("{0} is not deleted")]
     NotDeleted(String),
-    #[error("document has {} validation errors", .0.len())]
+    #[error("document has {}", validation_count(.0.len()))]
     Validation(Vec<ValidationError>),
     #[error("the entity changed since revision {base_rev}; current revision is {current_rev}")]
     EditConflict { base_rev: u64, current_rev: u64 },
@@ -153,5 +153,25 @@ impl IntoResponse for ApiError {
             }
         };
         (status, Json(json!({ "error": body }))).into_response()
+    }
+}
+
+/// "1 validation error", "2 validation errors".
+fn validation_count(n: usize) -> String {
+    if n == 1 {
+        "1 validation error".into()
+    } else {
+        format!("{n} validation errors")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validation_message_counts_errors() {
+        assert_eq!(validation_count(1), "1 validation error");
+        assert_eq!(validation_count(2), "2 validation errors");
     }
 }
