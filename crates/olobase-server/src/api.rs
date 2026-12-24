@@ -999,6 +999,9 @@ fn lang_chain(state: &AppState, lang: &Option<String>) -> Result<Vec<LangTag>, A
 struct SearchParams {
     q: Option<String>,
     kind: Option<String>,
+    /// `E4,E5`: only items of these types (by the type property).
+    #[serde(rename = "type")]
+    type_ids: Option<String>,
     lang: Option<String>,
     limit: Option<i64>,
     offset: Option<i64>,
@@ -1032,6 +1035,27 @@ async fn search(
     if offset < 0 {
         return Err(ApiError::BadRequest("`offset` must not be negative".into()));
     }
+    let types = match params.type_ids.as_deref() {
+        None => None,
+        Some(list) => {
+            let ids = list
+                .split(',')
+                .map(|t| {
+                    t.trim()
+                        .parse::<olobase_core::ItemId>()
+                        .map(|i| i.to_string())
+                })
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| ApiError::BadRequest(format!("`type`: {e}")))?;
+            match state.catalog.type_property() {
+                Some(p) => Some((p.to_string(), ids)),
+                // No type property yet: nothing has a type.
+                None => {
+                    return Ok(Json(json!({ "results": [], "next_offset": null })).into_response());
+                }
+            }
+        }
+    };
     let chain = lang_chain(&state, &params.lang)?;
     let hits = state
         .search
@@ -1041,6 +1065,7 @@ async fn search(
             langs: chain.clone(),
             limit,
             offset,
+            types,
         })
         .await?;
     let ids: Vec<String> = hits.iter().map(|h| h.id.to_string()).collect();

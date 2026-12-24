@@ -29,6 +29,9 @@ pub struct SearchQuery {
     pub langs: Vec<LangTag>,
     pub limit: i64,
     pub offset: i64,
+    /// Only items with one of these types (not deprecated): the type
+    /// property and the type IDs.
+    pub types: Option<(String, Vec<String>)>,
 }
 
 /// What matched: `label`, `alias`, `id` or `key`.
@@ -108,7 +111,11 @@ async fn pg_search(pool: &PgPool, q: &SearchQuery) -> Result<Vec<SearchHit>, Api
            SELECT DISTINCT ON (h.id) h.id, h.rank, h.field_rank, h.field, h.lang, h.text
              FROM hits h
              JOIN entity e ON e.id = h.id
-            WHERE $4 = '' OR e.kind = $4
+            WHERE ($4 = '' OR e.kind = $4)
+              AND ($7 = '' OR (e.kind = 'item' AND EXISTS (
+                    SELECT 1 FROM jsonb_array_elements(coalesce(e.doc->'statements'->$7, '[]')) s
+                     WHERE s->'value'->>'value' = ANY($8)
+                       AND coalesce(s->>'rank', 'normal') <> 'deprecated')))
             ORDER BY h.id, h.rank, h.field_rank, length(h.text)
          )
          SELECT id, field, lang, text FROM best
@@ -121,6 +128,13 @@ async fn pg_search(pool: &PgPool, q: &SearchQuery) -> Result<Vec<SearchHit>, Api
     .bind(q.kind.map(kind_str).unwrap_or_default())
     .bind(q.limit)
     .bind(q.offset)
+    .bind(
+        q.types
+            .as_ref()
+            .map(|(p, _)| p.as_str())
+            .unwrap_or_default(),
+    )
+    .bind(q.types.as_ref().map(|(_, t)| t.clone()).unwrap_or_default())
     .fetch_all(pool)
     .await?;
 

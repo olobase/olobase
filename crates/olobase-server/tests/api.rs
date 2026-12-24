@@ -1696,3 +1696,40 @@ async fn stale_updates_merge() {
     let (s, b) = app.put(&path, dave).await;
     assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{b}");
 }
+
+#[tokio::test]
+async fn search_by_type() {
+    let Some(app) = app().await else { return };
+    app.seed().await; // P1 instance_of, E1 human
+    let (_, city) = app
+        .post("/entities", json!({"kind":"item","labels":{"en":"city"}}))
+        .await;
+    let city = city["id"].as_str().unwrap().to_owned();
+    for (label, ty) in [("Ada Lovelace", "E1"), ("Adana", city.as_str())] {
+        let (s, b) = app
+            .post(
+                "/entities",
+                json!({"kind":"item","labels":{"en":label},
+                    "statements":{"instance_of":[{"value":{"type":"item","value":ty}}]}}),
+            )
+            .await;
+        assert_eq!(s, StatusCode::CREATED, "{b}");
+    }
+    let labels = |b: &Value| -> Vec<String> {
+        b["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["label"]["value"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    let (_, b) = app.get("/search?q=ada").await;
+    assert_eq!(labels(&b).len(), 2, "{b}");
+    let (s, b) = app.get(&format!("/search?q=ada&type={city}")).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert_eq!(labels(&b), ["Adana"]);
+    let (_, b) = app.get(&format!("/search?q=ada&type=E1,{city}")).await;
+    assert_eq!(labels(&b).len(), 2, "{b}");
+    let (s, _) = app.get("/search?q=ada&type=P1").await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+}
