@@ -40,14 +40,57 @@ pub trait Authenticator: Send + Sync {
 }
 
 /// Static bearer tokens from the configuration.
+/// Static tokens for scripts and bots. Only SHA-256 digests are kept: the
+/// configuration may hold `name=sha256:<hex>` (preferred) or, for
+/// development, the token itself.
 pub struct StaticTokens {
-    tokens: Vec<(String, String)>,
+    tokens: Vec<(String, [u8; 32])>,
 }
 
 impl StaticTokens {
+    /// `(name, token or "sha256:<hex>")` pairs, as checked by the config.
     pub fn new(tokens: Vec<(String, String)>) -> Self {
+        let tokens = tokens
+            .into_iter()
+            .map(|(name, value)| {
+                let digest = token_digest_from_config(&value).unwrap_or_else(|| sha256(&value));
+                (name, digest)
+            })
+            .collect();
         Self { tokens }
     }
+}
+
+/// Prefix of a hashed static token in `OLOBASE_TOKENS`.
+pub const TOKEN_HASH_PREFIX: &str = "sha256:";
+
+/// The digest in a `sha256:<64 hex>` value, if it is one.
+pub fn token_digest_from_config(value: &str) -> Option<[u8; 32]> {
+    let hex = value.strip_prefix(TOKEN_HASH_PREFIX)?;
+    if hex.len() != 64 {
+        return None;
+    }
+    let mut out = [0u8; 32];
+    for (i, b) in out.iter_mut().enumerate() {
+        *b = u8::from_str_radix(hex.get(2 * i..2 * i + 2)?, 16).ok()?;
+    }
+    Some(out)
+}
+
+fn sha256(s: &str) -> [u8; 32] {
+    use sha2::Digest;
+    Sha256::digest(s.as_bytes()).into()
+}
+
+/// A new random static token and its `sha256:` form for `OLOBASE_TOKENS`.
+pub fn new_static_token() -> (String, String) {
+    let token = format!(
+        "olobase_{}{}",
+        uuid::Uuid::new_v4().simple(),
+        uuid::Uuid::new_v4().simple()
+    );
+    let hashed = format!("{TOKEN_HASH_PREFIX}{}", hex(&sha256(&token)));
+    (token, hashed)
 }
 
 impl Authenticator for StaticTokens {
@@ -62,9 +105,10 @@ impl Authenticator for StaticTokens {
             .ok_or(AuthError::Invalid)?;
         // Compare against every token without stopping early, so that timing
         // does not reveal which token (or how much of it) matched.
+        let digest = sha256(token);
         let mut found = None;
         for (name, expected) in &self.tokens {
-            if constant_time_eq(token.as_bytes(), expected.as_bytes()) {
+            if constant_time_eq(&digest, expected) {
                 found = Some(name);
             }
         }
@@ -334,7 +378,18 @@ mod tests {
 
     #[test]
     fn static_tokens() {
-        let auth = StaticTokens::new(vec![("ayse".into(), "0123456789abcdef".into())]);
+        let (bot_token, bot_hash) = new_static_token();
+        let auth = StaticTokens::new(vec![
+            ("ayse".into(), "0123456789abcdef".into()),
+            ("bot".into(), bot_hash),
+        ]);
+        assert_eq!(
+            auth.authenticate(&headers(&format!("Bearer {bot_token}"))),
+            Ok(Some(Actor {
+                id: "static:bot".into(),
+                name: "bot".into()
+            }))
+        );
         assert_eq!(auth.authenticate(&HeaderMap::new()), Ok(None));
         assert_eq!(
             auth.authenticate(&headers("Bearer 0123456789abcdef")),

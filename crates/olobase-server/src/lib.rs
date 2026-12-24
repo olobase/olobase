@@ -168,6 +168,18 @@ pub async fn run(config: Config) -> Result<(), Box<dyn std::error::Error>> {
             "neither OLOBASE_TOKENS nor OLOBASE_ADMIN_PASSWORD_HASH is set: the API is read-only"
         );
     }
+    let plain: Vec<&str> = config
+        .tokens
+        .iter()
+        .filter(|(_, t)| !t.starts_with(crate::auth::TOKEN_HASH_PREFIX))
+        .map(|(n, _)| n.as_str())
+        .collect();
+    if !plain.is_empty() {
+        tracing::warn!(
+            names = %plain.join(","),
+            "OLOBASE_TOKENS holds plain tokens; store `name=sha256:…` instead (olobase new-token)"
+        );
+    }
     // Client addresses, for the login throttle.
     let app = app.into_make_service_with_connect_info::<std::net::SocketAddr>();
     axum::serve(listener, app)

@@ -7,7 +7,7 @@
 //! | `OLOBASE_BASE_IRI`    | `http://localhost:8080` | Base of the installation's RDF IRIs             |
 //! | `OLOBASE_LANGUAGES`   | (empty = all)           | Accepted content languages, comma-separated     |
 //! | `OLOBASE_FALLBACK`    | `en`                    | Default language fallback chain, comma-separated|
-//! | `OLOBASE_TOKENS`      | (empty = read-only)     | Static write tokens: `name=token,name2=token2`  |
+//! | `OLOBASE_TOKENS`      | (empty = read-only)     | Static write tokens: `name=sha256:<hex>` (from `olobase new-token`) or `name=token`, comma-separated |
 //! | `OLOBASE_QLEVER_URL`  | (unset = no SPARQL)     | QLever endpoint, e.g. `http://qlever:7019`      |
 //! | `OLOBASE_QLEVER_TOKEN`| (unset = no worker)     | QLever access token; enables the sync worker    |
 //! | `OLOBASE_SPARQL_TIMEOUT` | `60`                 | `/sparql` timeout in seconds                    |
@@ -134,12 +134,18 @@ impl Config {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(|pair| match pair.split_once('=') {
-                Some((name, token)) if !name.trim().is_empty() && token.trim().len() >= 16 => {
+                Some((name, token))
+                    if !name.trim().is_empty()
+                        && (crate::auth::token_digest_from_config(token.trim()).is_some()
+                            || (!token.trim().starts_with(crate::auth::TOKEN_HASH_PREFIX)
+                                && token.trim().len() >= 16)) =>
+                {
                     Ok((name.trim().to_owned(), token.trim().to_owned()))
                 }
                 _ => Err(ConfigError::Invalid {
                     var: "OLOBASE_TOKENS",
-                    message: "expected `name=token` pairs with tokens of at least 16 characters"
+                    message: "expected `name=sha256:<64 hex>` (see `olobase new-token`) or \
+                              `name=token` with tokens of at least 16 characters"
                         .into(),
                 }),
             })
@@ -167,7 +173,7 @@ impl Config {
                             .into(),
                     })?;
                 let session_ttl_secs = match var("OLOBASE_SESSION_TTL") {
-                    None => 12 * 3600,
+                    None => 2 * 3600,
                     Some(v) => v
                         .trim()
                         .parse()

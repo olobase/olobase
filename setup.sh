@@ -56,6 +56,21 @@ secret() {
   fi
 }
 
+# ./setup.sh sign-out-everywhere: a new session key; every admin session
+# ends at once (sign in again). Static tokens are not affected.
+if [[ "${1:-}" == "sign-out-everywhere" ]]; then
+  [[ -f "$ENV_FILE" ]] || fail "$ENV_FILE does not exist: run ./setup.sh first."
+  grep -q '^OLOBASE_SESSION_SECRET=' "$ENV_FILE" || fail "No OLOBASE_SESSION_SECRET in $ENV_FILE."
+  tmp=$(mktemp "$DEPLOY/.env.XXXXXX")
+  sed "s/^OLOBASE_SESSION_SECRET=.*/OLOBASE_SESSION_SECRET=$(secret 32)/" "$ENV_FILE" > "$tmp"
+  chmod 600 "$tmp"
+  mv "$tmp" "$ENV_FILE"
+  bold "New session key written to $ENV_FILE; restarting olobase"
+  "${COMPOSE[@]}" up -d olobase
+  info "Every admin session has ended. Sign in again."
+  exit 0
+fi
+
 bold "Olobase setup"
 echo
 
@@ -159,7 +174,9 @@ OLOBASE_LOGIN_MAX_FAILURES=$LOGIN_MAX_FAILURES
 OLOBASE_LOGIN_LOCKOUT=$(( LOGIN_LOCKOUT_MINUTES * 60 ))
 OLOBASE_LOGIN_RATE=$OLOBASE_LOGIN_RATE
 
-# Static tokens for scripts and bots: name=token,name2=token2 (16+ characters).
+# Static tokens for scripts and bots, comma-separated. Create one with:
+#   docker compose -f deploy/docker-compose.yml run --rm --no-deps olobase new-token <name>
+# and add the printed name=sha256:... entry here.
 OLOBASE_TOKENS=
 
 POSTGRES_PASSWORD=$(secret 24)
@@ -198,3 +215,4 @@ info "SPARQL:       $URL/sparql"
 info "Admin login:  user admin, the password you chose (POST /auth/login, or the control panel)"
 info "Settings:     $ENV_FILE"
 info "Stop / start: ${COMPOSE[*]} stop | up -d"
+info "Sign out every admin session: ./setup.sh sign-out-everywhere"
