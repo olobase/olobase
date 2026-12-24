@@ -1,0 +1,200 @@
+#!/usr/bin/env bash
+# Olobase setup wizard.
+#
+#   ./setup.sh
+#
+# Asks a few questions, writes deploy/.env with fresh secrets, builds the
+# olobase image and starts olobase + PostgreSQL + QLever with docker compose.
+# Run it once per installation; afterwards use docker compose directly.
+#
+# Non-interactive use: set the answers as environment variables
+# (OLOBASE_BASE_IRI, OLOBASE_PORT, OLOBASE_BIND, OLOBASE_LANGUAGES,
+# OLOBASE_FALLBACK, OLOBASE_CORS_ORIGINS, OLOBASE_ADMIN_PASSWORD,
+# LOGIN_MAX_FAILURES, LOGIN_LOCKOUT_MINUTES, OLOBASE_LOGIN_RATE) and pass
+# --yes. COMPOSE_PROJECT_NAME, POSTGRES_HOST_PORT and QLEVER_HOST_PORT are
+# passed through too (several installations on one machine).
+
+set -euo pipefail
+
+cd "$(dirname "$0")"
+DEPLOY=deploy
+ENV_FILE=$DEPLOY/.env
+COMPOSE=(docker compose -f "$DEPLOY/docker-compose.yml")
+YES=false
+[[ "${1:-}" == "--yes" ]] && YES=true
+
+bold() { printf '\033[1m%s\033[0m\n' "$*"; }
+info() { printf '  %s\n' "$*"; }
+fail() { printf '\033[31mError:\033[0m %s\n' "$*" >&2; exit 1; }
+
+# ask VAR "Question" "default": keeps an answer given in the environment.
+ask() {
+  local var=$1 question=$2 default=${3:-} answer
+  if [[ -n "${!var:-}" ]]; then return; fi
+  if $YES; then printf -v "$var" '%s' "$default"; return; fi
+  read -r -p "  $question [${default}]: " answer
+  printf -v "$var" '%s' "${answer:-$default}"
+}
+
+# ask_number VAR "Question" default min max
+ask_number() {
+  local var=$1
+  while true; do
+    ask "$@"
+    if [[ "${!var}" =~ ^[0-9]+$ ]] && (( ${!var} >= $4 && ${!var} <= $5 )); then return; fi
+    $YES && fail "$var must be a number between $4 and $5."
+    info "Enter a number between $4 and $5."
+    printf -v "$var" '%s' ""
+  done
+}
+
+secret() {
+  if command -v openssl > /dev/null; then
+    openssl rand -hex "$1"
+  else
+    head -c "$1" /dev/urandom | od -An -tx1 | tr -d ' \n'
+  fi
+}
+
+bold "Olobase setup"
+echo
+
+# ---- checks ---------------------------------------------------------------
+
+command -v docker > /dev/null || fail "Docker is not installed (https://docs.docker.com/engine/install/)."
+docker compose version > /dev/null 2>&1 || fail "The Docker Compose plugin is missing (docker compose)."
+docker info > /dev/null 2>&1 || fail "Docker is not running, or this user may not use it (try sudo, or add the user to the docker group)."
+
+if [[ -f "$ENV_FILE" ]]; then
+  fail "$ENV_FILE already exists: this installation is set up.
+       Start it with:  ${COMPOSE[*]} up -d
+       To set up again from scratch, remove $ENV_FILE and the volumes first
+       (${COMPOSE[*]} down -v deletes ALL data)."
+fi
+
+PROJECT=${COMPOSE_PROJECT_NAME:-olobase}
+if docker volume inspect "${PROJECT}_pgdata" > /dev/null 2>&1; then
+  fail "A database volume ${PROJECT}_pgdata already exists (from an earlier run or the
+       development setup). Its password would not match the new one.
+       Either remove it (${COMPOSE[*]} down -v deletes ALL its data), or choose
+       another installation name: COMPOSE_PROJECT_NAME=olobase2 ./setup.sh"
+fi
+
+# ---- questions ------------------------------------------------------------
+
+bold "Server"
+ask OLOBASE_PORT "Port on this machine" "8080"
+ask OLOBASE_BIND "Listen on (127.0.0.1 = this machine only, 0.0.0.0 = network)" "127.0.0.1"
+ask OLOBASE_BASE_IRI "Public address, the base of every entity IRI; hard to change later" "http://localhost:${OLOBASE_PORT}"
+OLOBASE_BASE_IRI=${OLOBASE_BASE_IRI%/}
+[[ "$OLOBASE_BASE_IRI" =~ ^https?://[^[:space:]]+$ ]] || fail "The public address must start with http:// or https://."
+echo
+
+bold "Languages"
+ask OLOBASE_LANGUAGES "Accepted languages, comma-separated BCP 47 tags (empty = all)" ""
+ask OLOBASE_FALLBACK "Fallback chain for labels" "en"
+echo
+
+bold "Control panel"
+ask OLOBASE_CORS_ORIGINS "Address of the control panel, if served elsewhere (empty = none)" ""
+echo
+
+bold "Admin account"
+info "User name: admin. The password is stored only as a hash."
+if [[ -z "${OLOBASE_ADMIN_PASSWORD:-}" ]]; then
+  $YES && fail "OLOBASE_ADMIN_PASSWORD is required with --yes."
+  while true; do
+    read -r -s -p "  Admin password (at least 12 characters): " OLOBASE_ADMIN_PASSWORD; echo
+    if (( ${#OLOBASE_ADMIN_PASSWORD} < 12 )); then info "Too short."; continue; fi
+    read -r -s -p "  Again: " again; echo
+    [[ "$again" == "$OLOBASE_ADMIN_PASSWORD" ]] && break
+    info "The passwords do not match."
+  done
+fi
+(( ${#OLOBASE_ADMIN_PASSWORD} >= 12 )) || fail "The admin password must be at least 12 characters."
+echo
+
+bold "Login protection"
+info "Guards the admin password against guessing, per client address."
+ask_number LOGIN_MAX_FAILURES "Wrong passwords in a row before a lockout" 5 1 100
+ask_number LOGIN_LOCKOUT_MINUTES "Lockout length in minutes" 5 1 1440
+ask_number OLOBASE_LOGIN_RATE "Login attempts allowed per minute" 10 1 600
+echo
+
+# ---- build and hash -------------------------------------------------------
+
+bold "Building the olobase image (the first build takes a few minutes)"
+COMPOSE_PROJECT_NAME=$PROJECT "${COMPOSE[@]}" build olobase
+HASH=$(printf '%s\n' "$OLOBASE_ADMIN_PASSWORD" \
+  | COMPOSE_PROJECT_NAME=$PROJECT "${COMPOSE[@]}" run --rm --no-deps -T olobase admin-password)
+unset OLOBASE_ADMIN_PASSWORD again
+[[ "$HASH" == '$argon2id$'* ]] || fail "Could not hash the password."
+
+# ---- write deploy/.env ----------------------------------------------------
+
+umask 077
+cat > "$ENV_FILE" <<EOF
+# Written by setup.sh on $(date -u +%Y-%m-%dT%H:%M:%SZ). Contains secrets: keep it private.
+# Values in single quotes are taken literally by docker compose.
+COMPOSE_PROJECT_NAME=$PROJECT
+
+OLOBASE_PORT=$OLOBASE_PORT
+OLOBASE_BIND=$OLOBASE_BIND
+OLOBASE_BASE_IRI=$OLOBASE_BASE_IRI
+OLOBASE_LANGUAGES=$OLOBASE_LANGUAGES
+OLOBASE_FALLBACK=$OLOBASE_FALLBACK
+OLOBASE_CORS_ORIGINS=$OLOBASE_CORS_ORIGINS
+${POSTGRES_HOST_PORT:+POSTGRES_HOST_PORT=$POSTGRES_HOST_PORT}
+${QLEVER_HOST_PORT:+QLEVER_HOST_PORT=$QLEVER_HOST_PORT}
+
+# Admin account. New password:
+#   docker compose -f deploy/docker-compose.yml run --rm --no-deps olobase admin-password
+# then replace the hash below and restart olobase.
+OLOBASE_ADMIN_PASSWORD_HASH='$HASH'
+OLOBASE_SESSION_SECRET=$(secret 32)
+
+# Login protection: lockout after this many wrong passwords in a row,
+# for this many seconds; attempts per minute from one address.
+OLOBASE_LOGIN_MAX_FAILURES=$LOGIN_MAX_FAILURES
+OLOBASE_LOGIN_LOCKOUT=$(( LOGIN_LOCKOUT_MINUTES * 60 ))
+OLOBASE_LOGIN_RATE=$OLOBASE_LOGIN_RATE
+
+# Static tokens for scripts and bots: name=token,name2=token2 (16+ characters).
+OLOBASE_TOKENS=
+
+POSTGRES_PASSWORD=$(secret 24)
+OLOBASE_QLEVER_TOKEN=$(secret 24)
+EOF
+# umask is not enough where the folder has a default ACL.
+chmod 600 "$ENV_FILE"
+info "Wrote $ENV_FILE (readable by you only)."
+echo
+
+# ---- start ----------------------------------------------------------------
+
+bold "Starting olobase, PostgreSQL and QLever"
+"${COMPOSE[@]}" up -d
+
+URL="http://127.0.0.1:${OLOBASE_PORT}"
+printf '  Waiting for the server'
+for _ in $(seq 1 60); do
+  if (exec 3<>"/dev/tcp/127.0.0.1/${OLOBASE_PORT}") 2> /dev/null; then
+    if command -v curl > /dev/null && curl -fs "$URL/health" > /dev/null; then break; fi
+    command -v curl > /dev/null || break
+  fi
+  printf '.'; sleep 2
+done
+echo
+
+if command -v curl > /dev/null && ! curl -fs "$URL/health" > /dev/null; then
+  fail "The server did not answer. See the logs: ${COMPOSE[*]} logs olobase"
+fi
+
+echo
+bold "Olobase is running."
+info "API:          $URL   (public address: $OLOBASE_BASE_IRI)"
+info "Health:       $URL/health"
+info "SPARQL:       $URL/sparql"
+info "Admin login:  user admin, the password you chose (POST /auth/login, or the control panel)"
+info "Settings:     $ENV_FILE"
+info "Stop / start: ${COMPOSE[*]} stop | up -d"

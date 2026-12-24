@@ -1547,7 +1547,13 @@ pub async fn delete_all(
     }
     let written: Vec<(EntityId, u64)> = rows
         .iter()
-        .map(|(id, rev)| Ok((id.parse::<EntityId>().map_err(|_| ApiError::NotFound(id.clone()))?, *rev as u64 + 1)))
+        .map(|(id, rev)| {
+            Ok((
+                id.parse::<EntityId>()
+                    .map_err(|_| ApiError::NotFound(id.clone()))?,
+                *rev as u64 + 1,
+            ))
+        })
         .collect::<Result<_, ApiError>>()?;
     append_outbox(&mut tx, &written).await?;
     tx.commit().await?;

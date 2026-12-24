@@ -131,6 +131,15 @@ impl Checker<'_> {
             }
             _ => {}
         }
+        // Properties and schemas are vocabulary: people find and read them by
+        // name. Items may have no label (as in Wikibase; imports need this).
+        if doc.kind != EntityKind::Item && doc.labels.is_empty() {
+            self.error(
+                "labels",
+                "missing_label",
+                "a property or schema must have a label in at least one language",
+            );
+        }
         if doc.kind != EntityKind::Item && doc.key.is_none() {
             self.error("key", "missing_key", "a property or schema must have a key");
         }

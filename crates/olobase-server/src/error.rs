@@ -20,6 +20,12 @@ pub enum ApiError {
     Unauthorized,
     #[error("invalid credentials")]
     InvalidCredentials,
+    /// 429: too many failed logins from this address.
+    #[error("too many failed attempts; try again in {0} seconds")]
+    TooManyAttempts(u64),
+    /// 404: no admin password is configured.
+    #[error("password login is not enabled on this server")]
+    LoginDisabled,
     #[error("{0} not found")]
     NotFound(String),
     /// 410: the entity was deleted; its history can still be read.
@@ -108,6 +114,14 @@ impl IntoResponse for ApiError {
             ApiError::InvalidCredentials => (
                 StatusCode::UNAUTHORIZED,
                 json!({ "code": "invalid_credentials", "message": message }),
+            ),
+            ApiError::TooManyAttempts(secs) => (
+                StatusCode::TOO_MANY_REQUESTS,
+                json!({ "code": "too_many_attempts", "message": message, "retry_after": secs }),
+            ),
+            ApiError::LoginDisabled => (
+                StatusCode::NOT_FOUND,
+                json!({ "code": "login_disabled", "message": message }),
             ),
             ApiError::NotFound(_) => (
                 StatusCode::NOT_FOUND,

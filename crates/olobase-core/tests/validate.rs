@@ -86,9 +86,25 @@ fn statement_id_is_reported() {
 }
 
 #[test]
+fn properties_and_schemas_need_a_label() {
+    assert_eq!(
+        errors(json!({ "kind": "property", "key": "p_x", "datatype": "string" })),
+        [("labels".into(), "missing_label")]
+    );
+    assert_eq!(
+        errors(
+            json!({ "kind": "property", "key": "p_x", "datatype": "string", "descriptions": { "en": "only a description" } })
+        ),
+        [("labels".into(), "missing_label")]
+    );
+    // Items may have no label.
+    assert_eq!(errors(json!({ "kind": "item" })), []);
+}
+
+#[test]
 fn kind_and_datatype() {
     assert_eq!(
-        errors(json!({ "kind": "property", "key": "p_x" })),
+        errors(json!({ "kind": "property", "labels": { "en": "x" }, "key": "p_x" })),
         [("datatype".into(), "missing_datatype")]
     );
     assert_eq!(
@@ -97,19 +113,19 @@ fn kind_and_datatype() {
     );
     assert_eq!(
         errors(
-            json!({ "kind": "property", "key": "p_x", "datatype": "string", "formatter_url": "https://x.org/$1" })
+            json!({ "kind": "property", "labels": { "en": "x" }, "key": "p_x", "datatype": "string", "formatter_url": "https://x.org/$1" })
         ),
         [("formatter_url".into(), "unexpected_field")]
     );
     assert_eq!(
         errors(
-            json!({ "kind": "property", "key": "p_x", "datatype": "external_id", "equivalent_iri": "http://www.wikidata.org/entity/" })
+            json!({ "kind": "property", "labels": { "en": "x" }, "key": "p_x", "datatype": "external_id", "equivalent_iri": "http://www.wikidata.org/entity/" })
         ),
         [("equivalent_iri".into(), "invalid_url_template")]
     );
     assert!(
         errors(json!({
-            "kind": "property", "key": "p_x", "datatype": "external_id",
+            "kind": "property", "labels": { "en": "x" }, "key": "p_x", "datatype": "external_id",
             "formatter_url": "https://www.wikidata.org/wiki/$1",
             "equivalent_iri": "http://www.wikidata.org/entity/$1"
         }))

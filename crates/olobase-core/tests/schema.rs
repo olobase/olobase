@@ -92,6 +92,7 @@ fn valid_schema() {
 fn schema_structure_errors() {
     let s = doc(json!({
         "kind": "schema",
+        "labels": { "en": "Test" },
         "key": "s12",
         "datatype": "item",
         "statements": { "P1": [{ "value": { "type": "item", "value": "E1" } }] },
@@ -128,6 +129,7 @@ fn schema_structure_errors() {
 fn schema_reference_errors() {
     let s = doc(json!({
         "kind": "schema",
+        "labels": { "en": "Test" },
         "key": "event",
         "applies_to": { "P3": ["E1", "E99"] },
         "fields": [

@@ -12,13 +12,15 @@
 //!     olobase sync             sync worker only, no HTTP
 //!     olobase sync-reset <seq> set the QLever position (0 = replay everything)
 //!     olobase dump             all entities as N-Quads on stdout, for a full rebuild
+//!     olobase admin-password   reads a password, prints its hash for OLOBASE_ADMIN_PASSWORD_HASH
 
 use std::process::ExitCode;
 
 use olobase_server::config::Config;
 use tracing_subscriber::EnvFilter;
 
-const USAGE: &str = "usage: olobase [sync | sync-reset <seq> | dump]";
+const USAGE: &str = "usage: olobase [sync | sync-reset <seq> | dump | admin-password]";
+const MIN_PASSWORD: usize = 12;
 
 #[tokio::main]
 async fn main() -> ExitCode {
@@ -28,6 +30,11 @@ async fn main() -> ExitCode {
         )
         .with_writer(std::io::stderr)
         .init();
+
+    // Needs no configuration: run before it is read.
+    if std::env::args().nth(1).as_deref() == Some("admin-password") {
+        return admin_password();
+    }
 
     let config = match Config::from_env() {
         Ok(c) => c,
@@ -91,4 +98,60 @@ async fn dump(config: Config) -> Res {
         "dump corresponds to change_log seq {seq}; after indexing it run: olobase sync-reset {seq}"
     );
     Ok(())
+}
+
+/// `olobase admin-password`: reads a password (twice, hidden, on a terminal;
+/// one line otherwise) and prints its argon2id hash.
+fn admin_password() -> ExitCode {
+    use std::io::{BufRead, IsTerminal, Write};
+    let terminal = std::io::stdin().is_terminal();
+    let read = |prompt: &str| -> std::io::Result<String> {
+        if terminal {
+            eprint!("{prompt}");
+            std::io::stderr().flush()?;
+            set_echo(false);
+        }
+        let mut line = String::new();
+        let n = std::io::stdin().lock().read_line(&mut line);
+        if terminal {
+            set_echo(true);
+            eprintln!();
+        }
+        n?;
+        Ok(line.trim_end_matches(['\r', '\n']).to_owned())
+    };
+    let password = match read("Admin password: ") {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("{e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    if password.chars().count() < MIN_PASSWORD {
+        eprintln!("the password must be at least {MIN_PASSWORD} characters");
+        return ExitCode::FAILURE;
+    }
+    if terminal && read("Again: ").ok().as_deref() != Some(password.as_str()) {
+        eprintln!("the passwords do not match");
+        return ExitCode::FAILURE;
+    }
+    match olobase_server::auth::hash_password(&password) {
+        Ok(hash) => {
+            println!("{hash}");
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("{e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// Turns terminal echo off or on (Unix `stty`); without `stty` the password
+/// is visible, but nothing fails.
+fn set_echo(on: bool) {
+    let _ = std::process::Command::new("stty")
+        .arg(if on { "echo" } else { "-echo" })
+        .stdin(std::process::Stdio::inherit())
+        .status();
 }

@@ -4,3 +4,7 @@ CLAUDE.md
 docs/
 
 /target/
+
+# Kurulum sihirbazının yazdığı gizli değerler
+deploy/.env
+deploy/.env.*

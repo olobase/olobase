@@ -105,7 +105,13 @@ pub async fn build_with_pool(pool: PgPool, config: &Config) -> Result<axum::Rout
         catalog,
         auth: Arc::new(Chain(authenticators)),
         admin,
-        login_throttle: LoginThrottle::default(),
+        login_throttle: LoginThrottle::new(
+            config
+                .admin
+                .as_ref()
+                .map(|a| a.login_limits)
+                .unwrap_or_default(),
+        ),
         validation: ValidationConfig {
             languages: config.languages.clone(),
         },

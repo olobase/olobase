@@ -1,0 +1,6 @@
+target
+deploy/.env
+.git
+docs
+BRAND.md
+CLAUDE.md

@@ -192,9 +192,10 @@ async fn login(
     let admin = state.admin.clone().ok_or(ApiError::LoginDisabled)?;
     // Without connection info (tests, unusual setups) all clients share one slot.
     let ip = addr.map_or(std::net::IpAddr::from([0, 0, 0, 0]), |a| a.0.0.ip());
-    if let Some(secs) = state.login_throttle.locked(ip) {
-        return Err(ApiError::TooManyAttempts(secs));
-    }
+    state
+        .login_throttle
+        .attempt(ip)
+        .map_err(ApiError::TooManyAttempts)?;
     let checker = admin.clone();
     let ok = tokio::task::spawn_blocking(move || {
         checker.check_password(&input.username, &input.password)

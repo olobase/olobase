@@ -38,6 +38,66 @@ pub struct Config {
     pub type_property: String,
     /// Origins allowed by CORS (`https://panel.example.org`); `["*"]` for any.
     pub cors_origins: Vec<String>,
+    /// The built-in admin account, if a password hash is configured.
+    pub admin: Option<AdminConfig>,
+}
+
+/// docs/ARCHITECTURE.md §10a «Yerleşik yönetici hesabı».
+#[derive(Debug, Clone)]
+pub struct AdminConfig {
+    /// argon2id PHC string (`OLOBASE_ADMIN_PASSWORD_HASH`).
+    pub password_hash: String,
+    /// Key that signs session tokens (`OLOBASE_SESSION_SECRET`).
+    pub session_secret: String,
+    pub session_ttl_secs: u64,
+    /// Display name in revisions (`OLOBASE_ADMIN_NAME`).
+    pub name: String,
+    pub login_limits: LoginLimits,
+}
+
+/// Protection of `POST /auth/login` against password guessing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LoginLimits {
+    /// Wrong passwords in a row from one address before it is locked out
+    /// (`OLOBASE_LOGIN_MAX_FAILURES`, default 5).
+    pub max_failures: u32,
+    /// How long the lockout lasts (`OLOBASE_LOGIN_LOCKOUT`, seconds, default 300).
+    pub lockout_secs: u64,
+    /// Attempts per minute from one address, right or wrong
+    /// (`OLOBASE_LOGIN_RATE`, default 10).
+    pub per_minute: u32,
+}
+
+impl Default for LoginLimits {
+    fn default() -> Self {
+        LoginLimits {
+            max_failures: 5,
+            lockout_secs: 300,
+            per_minute: 10,
+        }
+    }
+}
+
+fn number_var<T: std::str::FromStr + PartialOrd + Copy>(
+    value: Option<String>,
+    var: &'static str,
+    default: T,
+    range: std::ops::RangeInclusive<T>,
+    what: &str,
+) -> Result<T, ConfigError> {
+    match value {
+        None => Ok(default),
+        Some(v) => {
+            v.trim()
+                .parse()
+                .ok()
+                .filter(|n| range.contains(n))
+                .ok_or(ConfigError::Invalid {
+                    var,
+                    message: what.into(),
+                })
+        }
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -85,7 +145,76 @@ impl Config {
             })
             .collect::<Result<_, _>>()?;
 
+        let admin = match var("OLOBASE_ADMIN_PASSWORD_HASH") {
+            None => None,
+            Some(hash) => {
+                let hash = hash.trim().to_owned();
+                if !crate::auth::is_password_hash(&hash) {
+                    return Err(ConfigError::Invalid {
+                        var: "OLOBASE_ADMIN_PASSWORD_HASH",
+                        message:
+                            "expected an argon2id hash, as printed by `olobase admin-password`"
+                                .into(),
+                    });
+                }
+                let session_secret = var("OLOBASE_SESSION_SECRET")
+                    .map(|s| s.trim().to_owned())
+                    .filter(|s| s.len() >= 32)
+                    .ok_or(ConfigError::Invalid {
+                        var: "OLOBASE_SESSION_SECRET",
+                        message: "at least 32 characters are required when \
+                                  OLOBASE_ADMIN_PASSWORD_HASH is set (e.g. `openssl rand -hex 32`)"
+                            .into(),
+                    })?;
+                let session_ttl_secs = match var("OLOBASE_SESSION_TTL") {
+                    None => 12 * 3600,
+                    Some(v) => v
+                        .trim()
+                        .parse()
+                        .ok()
+                        .filter(|n| (300..=30 * 86400).contains(n))
+                        .ok_or(ConfigError::Invalid {
+                            var: "OLOBASE_SESSION_TTL",
+                            message: "expected seconds, between 300 and 2592000 (30 days)".into(),
+                        })?,
+                };
+                let login_limits = LoginLimits {
+                    max_failures: number_var(
+                        var("OLOBASE_LOGIN_MAX_FAILURES"),
+                        "OLOBASE_LOGIN_MAX_FAILURES",
+                        5,
+                        1..=100,
+                        "expected a number between 1 and 100",
+                    )?,
+                    lockout_secs: number_var(
+                        var("OLOBASE_LOGIN_LOCKOUT"),
+                        "OLOBASE_LOGIN_LOCKOUT",
+                        300,
+                        10..=86400,
+                        "expected seconds, between 10 and 86400 (one day)",
+                    )?,
+                    per_minute: number_var(
+                        var("OLOBASE_LOGIN_RATE"),
+                        "OLOBASE_LOGIN_RATE",
+                        10,
+                        1..=600,
+                        "expected attempts per minute, between 1 and 600",
+                    )?,
+                };
+                Some(AdminConfig {
+                    login_limits,
+                    password_hash: hash,
+                    session_secret,
+                    session_ttl_secs,
+                    name: var("OLOBASE_ADMIN_NAME")
+                        .map(|n| n.trim().to_owned())
+                        .unwrap_or_else(|| "admin".into()),
+                })
+            }
+        };
+
         Ok(Config {
+            admin,
             database_url: var("DATABASE_URL").ok_or(ConfigError::Missing("DATABASE_URL"))?,
             listen: var("OLOBASE_LISTEN").unwrap_or_else(|| "0.0.0.0:8080".into()),
             base_iri: var("OLOBASE_BASE_IRI").unwrap_or_else(|| "http://localhost:8080".into()),

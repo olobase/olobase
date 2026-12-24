@@ -1,21 +1,68 @@
-# Olobase geliştirme ortamı: PostgreSQL + QLever.
-# olobase servisinin kendisi aşama 7'de eklenecek; şimdilik `cargo run` ile çalışır.
+# Olobase: the server, PostgreSQL and QLever.
 #
-#   docker compose -f deploy/docker-compose.yml up -d
+# Installation: run ./setup.sh in the repository root. It asks a few
+# questions, writes deploy/.env (secrets, kept out of git) and starts
+# everything:
 #
-# QLever update token'ı yalnızca senkronizasyon işçisinde bulunur (kural 1).
-# Geliştirme dışında OLOBASE_QLEVER_TOKEN'ı mutlaka değiştir.
-name: olobase
+#   ./setup.sh
+#
+# By hand, or for development without the server container:
+#
+#   docker compose -f deploy/docker-compose.yml up -d            # everything
+#   docker compose -f deploy/docker-compose.yml up -d postgres qlever
+#
+# Without deploy/.env the development defaults below apply. They are not
+# secret: never use them on a server others can reach.
+#
+# The QLever token stays with the sync worker (inside the olobase
+# container); the public /sparql endpoint is read-only.
+name: ${COMPOSE_PROJECT_NAME:-olobase}
 
 services:
+  olobase:
+    build: ..
+    image: olobase:local
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+      qlever:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: postgres://olobase:${POSTGRES_PASSWORD:-olobase}@postgres:5432/olobase
+      OLOBASE_QLEVER_URL: http://qlever:7019
+      OLOBASE_QLEVER_TOKEN: ${OLOBASE_QLEVER_TOKEN:-dev-qlever-token-change-me}
+      OLOBASE_BASE_IRI: ${OLOBASE_BASE_IRI:-http://localhost:8080}
+      OLOBASE_LANGUAGES: ${OLOBASE_LANGUAGES:-}
+      OLOBASE_FALLBACK: ${OLOBASE_FALLBACK:-en}
+      OLOBASE_TOKENS: ${OLOBASE_TOKENS:-}
+      OLOBASE_ADMIN_PASSWORD_HASH: ${OLOBASE_ADMIN_PASSWORD_HASH:-}
+      OLOBASE_ADMIN_NAME: ${OLOBASE_ADMIN_NAME:-admin}
+      OLOBASE_SESSION_SECRET: ${OLOBASE_SESSION_SECRET:-}
+      OLOBASE_LOGIN_MAX_FAILURES: ${OLOBASE_LOGIN_MAX_FAILURES:-5}
+      OLOBASE_LOGIN_LOCKOUT: ${OLOBASE_LOGIN_LOCKOUT:-300}
+      OLOBASE_LOGIN_RATE: ${OLOBASE_LOGIN_RATE:-10}
+      OLOBASE_CORS_ORIGINS: ${OLOBASE_CORS_ORIGINS:-}
+      RUST_LOG: ${RUST_LOG:-info,sqlx=warn}
+    ports:
+      - "${OLOBASE_BIND:-127.0.0.1}:${OLOBASE_PORT:-8080}:8080"
+    healthcheck:
+      # The image has no curl: open a TCP connection with bash.
+      test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/8080"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
   postgres:
     image: postgres:17
+    restart: unless-stopped
     environment:
       POSTGRES_USER: olobase
-      POSTGRES_PASSWORD: olobase
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-olobase}
       POSTGRES_DB: olobase
     ports:
-      - "127.0.0.1:55432:5432"
+      # Local only: for psql and development.
+      - "127.0.0.1:${POSTGRES_HOST_PORT:-55432}:5432"
     volumes:
       - pgdata:/var/lib/postgresql/data
     healthcheck:
@@ -24,12 +71,13 @@ services:
       timeout: 3s
       retries: 20
 
-  # Türetilmiş SPARQL indeksi. İlk açılışta boş bir indeks kurar; içeriği
-  # işçi PostgreSQL'den doldurur (`olobase sync-reset 0` ile baştan).
+  # The derived SPARQL index. On first start it builds an empty index; the
+  # sync worker fills it from PostgreSQL (`olobase sync-reset 0` replays all).
   qlever:
     image: adfreiburg/qlever:latest
-    # Resmî giriş betiği UID/GID ayarı yapıyor; doğrudan ikili dosyaları
-    # çağırıyoruz. Adlandırılmış volume root'a ait olduğu için root.
+    restart: unless-stopped
+    # The official entrypoint adjusts UID/GID; the binaries are called
+    # directly. The named volume belongs to root, hence root.
     user: root
     environment:
       QLEVER_ACCESS_TOKEN: ${OLOBASE_QLEVER_TOKEN:-dev-qlever-token-change-me}
@@ -47,10 +95,10 @@ services:
           --persist-updates \
           --rebuild-index-strategy automatic:10000:1000000:0.1 \
           --service-allowed-iri-prefixes - \
-          -m 2G
+          -m ${QLEVER_MEMORY:-2G}
     ports:
-      # Yalnızca yerel: QLever UI / hata ayıklama. Herkese açık uç olobase'in /sparql'i.
-      - "127.0.0.1:7019:7019"
+      # Local only: QLever UI and debugging. The public endpoint is olobase's /sparql.
+      - "127.0.0.1:${QLEVER_HOST_PORT:-7019}:7019"
     volumes:
       - qlever:/data
     healthcheck:

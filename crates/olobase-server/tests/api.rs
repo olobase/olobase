@@ -118,6 +118,7 @@ async fn app_with(create_properties: bool) -> Option<App> {
             session_secret: "test-session-secret-0123456789abcdef".into(),
             session_ttl_secs: 3600,
             name: "Site admin".into(),
+            login_limits: Default::default(),
         }),
     };
     let db_url = config.database_url.clone();
@@ -1441,7 +1442,10 @@ async fn delete_all_needs_confirmation_and_respects_links() {
     assert_eq!(s, StatusCode::CREATED);
 
     let (s, b) = app
-        .post("/entities/delete-all", json!({"kind":"item","confirm":"yes"}))
+        .post(
+            "/entities/delete-all",
+            json!({"kind":"item","confirm":"yes"}),
+        )
         .await;
     assert_eq!(s, StatusCode::BAD_REQUEST);
     assert_eq!(b["error"]["code"], "confirmation_required");
@@ -1457,7 +1461,10 @@ async fn delete_all_needs_confirmation_and_respects_links() {
     assert_eq!(b["error"]["code"], "entity_in_use");
 
     let (s, b) = app
-        .post("/entities/delete-all", json!({"kind":"item","confirm":"delete all items"}))
+        .post(
+            "/entities/delete-all",
+            json!({"kind":"item","confirm":"delete all items"}),
+        )
         .await;
     assert_eq!(s, StatusCode::OK, "{b}");
     assert_eq!(b["deleted"], 2);
