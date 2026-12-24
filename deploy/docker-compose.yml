@@ -74,7 +74,9 @@ services:
   # The derived SPARQL index. On first start it builds an empty index; the
   # sync worker fills it from PostgreSQL (`olobase sync-reset 0` replays all).
   qlever:
-    image: adfreiburg/qlever:latest
+    # Pinned to the build Olobase is tested with (`latest` changes daily).
+    # To upgrade: test a newer commit-* tag, then change tag and digest together.
+    image: adfreiburg/qlever:commit-173d20cff1@sha256:6482604498b7b084e7a831745ebbe5b688850ef236f8eb608708d7920018f8ce
     restart: unless-stopped
     # The official entrypoint adjusts UID/GID; the binaries are called
     # directly. The named volume belongs to root, hence root.
