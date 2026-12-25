@@ -5,171 +5,14 @@
 //! creates its own throwaway database; without the variable the tests are
 //! skipped so CI without PostgreSQL still passes.
 
-use olobase_server::config::{AdminConfig, Config};
+mod common;
+
+use common::*;
 use reqwest::StatusCode;
 use serde_json::{Value, json};
-use sqlx::{Connection, Executor, PgConnection};
+use sqlx::{Connection, PgConnection};
 
-const TOKEN: &str = "ayse-token-0123456789";
-const ADMIN_PASSWORD: &str = "correct horse battery staple";
-
-struct App {
-    url: String,
-    http: reqwest::Client,
-    /// The test's own database, for setting up states the API cannot make.
-    db_url: String,
-    /// The server the database lives on, and its name: dropped at the end.
-    admin_url: String,
-    db_name: String,
-}
-
-impl Drop for App {
-    fn drop(&mut self) {
-        drop_database(&self.admin_url, &self.db_name);
-    }
-}
-
-/// Drops a test database. Runs on its own thread and runtime, because
-/// `Drop` cannot await; `FORCE` closes the test server's connections.
-fn drop_database(admin_url: &str, name: &str) {
-    let (url, sql) = (
-        admin_url.to_owned(),
-        format!("DROP DATABASE IF EXISTS {name} WITH (FORCE)"),
-    );
-    let _ = std::thread::spawn(move || {
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        rt.block_on(async {
-            if let Ok(mut conn) = PgConnection::connect(&url).await {
-                let _ = conn.execute(sql.as_str()).await;
-            }
-        });
-    })
-    .join();
-}
-
-impl App {
-    async fn post(&self, path: &str, body: Value) -> (StatusCode, Value) {
-        let r = self
-            .http
-            .post(format!("{}{path}", self.url))
-            .bearer_auth(TOKEN)
-            .json(&body)
-            .send()
-            .await
-            .unwrap();
-        (r.status(), r.json().await.unwrap_or(Value::Null))
-    }
-
-    async fn put(&self, path: &str, body: Value) -> (StatusCode, Value) {
-        let r = self
-            .http
-            .put(format!("{}{path}", self.url))
-            .bearer_auth(TOKEN)
-            .json(&body)
-            .send()
-            .await
-            .unwrap();
-        (r.status(), r.json().await.unwrap_or(Value::Null))
-    }
-
-    async fn get(&self, path: &str) -> (StatusCode, Value) {
-        let r = self
-            .http
-            .get(format!("{}{path}", self.url))
-            .send()
-            .await
-            .unwrap();
-        (r.status(), r.json().await.unwrap_or(Value::Null))
-    }
-
-    async fn get_text(&self, path: &str) -> (StatusCode, String) {
-        let r = self
-            .http
-            .get(format!("{}{path}", self.url))
-            .send()
-            .await
-            .unwrap();
-        (r.status(), r.text().await.unwrap())
-    }
-
-    /// Creates `P1` (item) "instance of" and `E1` "human".
-    async fn seed(&self) {
-        let (s, _) = self
-            .post("/entities", json!({"kind":"property","datatype":"item","labels":{"en":"instance of","tr":"örneği"}}))
-            .await;
-        assert_eq!(s, StatusCode::CREATED);
-        let (s, _) = self
-            .post(
-                "/entities",
-                json!({"kind":"item","labels":{"en":"human","tr":"insan"}}),
-            )
-            .await;
-        assert_eq!(s, StatusCode::CREATED);
-    }
-}
-
-async fn app() -> Option<App> {
-    app_with(true).await
-}
-
-async fn app_with(create_properties: bool) -> Option<App> {
-    let Ok(admin_url) = std::env::var("TEST_DATABASE_URL") else {
-        eprintln!("TEST_DATABASE_URL not set; skipping");
-        return None;
-    };
-    let name = format!("olobase_test_{}", uuid::Uuid::new_v4().simple());
-    let mut conn = PgConnection::connect(&admin_url).await.unwrap();
-    conn.execute(format!("CREATE DATABASE {name}").as_str())
-        .await
-        .unwrap();
-    let db_url = match admin_url.rsplit_once('/') {
-        Some((base, _)) => format!("{base}/{name}"),
-        None => panic!("TEST_DATABASE_URL must end with /<database>"),
-    };
-
-    let config = Config {
-        database_url: db_url,
-        listen: "127.0.0.1:0".into(),
-        base_iri: "https://data.example.org".into(),
-        languages: Default::default(),
-        fallback: vec!["en".parse().unwrap()],
-        tokens: vec![("ayse".into(), TOKEN.into())],
-        qlever_url: None,
-        qlever_token: None,
-        sparql_timeout_secs: 30,
-        create_properties,
-        type_property: "instance_of".into(),
-        cors_origins: vec!["http://localhost:4200".into()],
-        // Tests have no connection info (peer 0.0.0.0): act as the proxy.
-        trusted_proxies: vec![olobase_server::proxy::Net::parse("0.0.0.0").unwrap()],
-        admin: Some(AdminConfig {
-            password_hash: olobase_server::auth::hash_password(ADMIN_PASSWORD).unwrap(),
-            session_secret: "test-session-secret-0123456789abcdef".into(),
-            session_ttl_secs: 3600,
-            name: "Site admin".into(),
-            login_limits: Default::default(),
-        }),
-        public_url: None,
-        secret_key: Some("test-secret-key-0123456789abcdef0123".into()),
-    };
-    let db_url = config.database_url.clone();
-    let router = olobase_server::build(&config).await.unwrap();
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
-    Some(App {
-        url: format!("http://{addr}"),
-        http: reqwest::Client::new(),
-        db_url,
-        admin_url,
-        db_name: name,
-    })
-}
-
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn admin_login_issues_a_session_token() {
     let Some(app) = app().await else { return };
     let login = |user: &'static str, password: &'static str| {
@@ -229,7 +72,7 @@ async fn admin_login_issues_a_session_token() {
     );
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn create_get_and_update_with_revisions() {
     let Some(app) = app().await else { return };
     app.seed().await;
@@ -312,7 +155,7 @@ async fn create_get_and_update_with_revisions() {
     assert!(ttl.contains("obd:P1 obe:E1"), "{ttl}");
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn validation_collects_all_violations() {
     let Some(app) = app().await else { return };
     app.seed().await;
@@ -357,7 +200,7 @@ async fn validation_collects_all_violations() {
     assert_eq!(s, StatusCode::NOT_FOUND);
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn property_labels_are_unique_per_language() {
     let Some(app) = app().await else { return };
     app.seed().await;
@@ -375,7 +218,7 @@ async fn property_labels_are_unique_per_language() {
     );
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn bad_requests_and_auth() {
     let Some(app) = app().await else { return };
 
@@ -421,7 +264,7 @@ async fn bad_requests_and_auth() {
     assert_eq!(body["error"]["code"], "not_found");
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn property_keys() {
     let Some(app) = app_with(false).await else {
         return;
@@ -574,7 +417,7 @@ async fn property_keys() {
     assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY);
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn unknown_keys_create_properties() {
     let Some(app) = app().await else { return };
     let codes = |body: &Value| -> Vec<(String, String)> {
@@ -711,7 +554,7 @@ async fn unknown_keys_create_properties() {
 
 /// Writes that introduce the same keys at the same time all succeed and share
 /// one property per key.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn concurrent_writes_share_new_properties() {
     let Some(app) = app().await else { return };
     let writes = (0..16).map(|i| {
@@ -749,7 +592,7 @@ async fn concurrent_writes_share_new_properties() {
 
 /// A document as read, or as returned by a write, can be sent back unchanged:
 /// `rev` counts as `base_rev`, response-only fields are ignored.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn documents_round_trip() {
     let Some(app) = app().await else { return };
     app.seed().await;
@@ -794,7 +637,7 @@ async fn documents_round_trip() {
     assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY);
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn schemas_warn_but_never_block() {
     let Some(app) = app().await else { return };
     // Types (E1 event, E2 venue); `instance_of` is created on the fly.
@@ -914,7 +757,7 @@ async fn schemas_warn_but_never_block() {
     assert_eq!(b["warnings"][0]["path"], "statements.P4", "{b}");
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn rdf_formats() {
     let Some(app) = app().await else { return };
     app.seed().await;
@@ -981,7 +824,7 @@ async fn rdf_formats() {
     assert_eq!(s, StatusCode::NOT_FOUND);
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn restore_is_not_blocked_by_newer_document_rules() {
     let Some(app) = app().await else { return };
     let (s, p) = app
@@ -1020,7 +863,7 @@ async fn restore_is_not_blocked_by_newer_document_rules() {
     assert_eq!(body["rev"], 3);
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn delete_and_restore() {
     let Some(app) = app().await else { return };
     app.seed().await; // P1 instance_of, E1 human
@@ -1173,7 +1016,7 @@ async fn delete_and_restore() {
 /// Two items updated at the same time, each linking to the other: the
 /// `FOR KEY SHARE` locks on link targets must not deadlock with the update
 /// locks (`FOR NO KEY UPDATE`).
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mutual_links_update_concurrently() {
     let Some(app) = app().await else { return };
     app.seed().await; // P1 instance_of, E1
@@ -1197,7 +1040,7 @@ async fn mutual_links_update_concurrently() {
     }
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn list_entities() {
     let Some(app) = app().await else { return };
     app.seed().await; // P1 instance_of, E1 human
@@ -1294,7 +1137,7 @@ async fn list_entities() {
     assert_eq!(s, StatusCode::OK, "{b}");
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn recent_changes() {
     let Some(app) = app().await else { return };
     app.seed().await; // P1 (rev 1), E1 (rev 1)
@@ -1365,86 +1208,7 @@ async fn recent_changes() {
     assert_eq!(props["changes"].as_array().unwrap().len(), 1);
 }
 
-#[tokio::test]
-async fn search() {
-    let Some(app) = app().await else { return };
-    app.seed().await; // P1 instance_of ("instance of" / "örneği"), E1 human / insan
-    for doc in [
-        json!({"kind":"item","labels":{"tr":"İstanbul"},"descriptions":{"tr":"şehir"}}), // E2
-        json!({"kind":"item","labels":{"en":"Istanbul University"}}),                    // E3
-        json!({"kind":"item","labels":{"en":"Constantinople"},"aliases":{"en":["Old Istanbul"]}}), // E4
-        json!({"kind":"item","labels":{"en":"100% juice"}}), // E5
-    ] {
-        let (s, b) = app.post("/entities", doc).await;
-        assert_eq!(s, StatusCode::CREATED, "{b}");
-    }
-    let ids = |b: &Value| -> Vec<String> {
-        b["results"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|r| r["id"].as_str().unwrap().to_owned())
-            .collect()
-    };
-
-    // Turkish casing: "istanbul" finds "İstanbul"; exact before prefix
-    // before alias-contains.
-    let (s, b) = app.get("/search?q=istanbul&lang=tr").await;
-    assert_eq!(s, StatusCode::OK, "{b}");
-    assert_eq!(ids(&b), ["E2", "E3", "E4"]);
-    assert_eq!(
-        b["results"][0]["match"],
-        json!({ "type": "label", "lang": "tr", "text": "İstanbul" })
-    );
-    assert_eq!(
-        b["results"][0]["description"],
-        json!({ "lang": "tr", "value": "şehir" })
-    );
-    assert_eq!(b["results"][2]["match"]["type"], "alias");
-    assert_eq!(b["results"][2]["label"]["value"], "Constantinople");
-    let (_, b) = app.get("/search?q=İSTANBUL&lang=tr").await;
-    assert_eq!(ids(&b)[0], "E2");
-
-    // IDs and keys; kind filter; LIKE characters are literal.
-    let (_, b) = app.get("/search?q=instance_of").await;
-    assert_eq!(ids(&b), ["P1"]);
-    assert_eq!(b["results"][0]["match"]["type"], "key");
-    let (_, b) = app.get("/search?q=E3").await;
-    assert_eq!(ids(&b), ["E3"]);
-    let (_, b) = app.get("/search?q=örn&kind=property").await;
-    assert_eq!(ids(&b), ["P1"]);
-    let (_, b) = app.get("/search?q=hum&kind=property").await;
-    assert_eq!(ids(&b), Vec::<String>::new());
-    let (_, b) = app.get("/search?q=0%25").await; // "0%"
-    assert_eq!(ids(&b), ["E5"]);
-    let (_, b) = app.get("/search?q=_").await;
-    // `_` is not a wildcard: no label or alias contains it (keys match exactly).
-    assert_eq!(ids(&b), Vec::<String>::new());
-    // Pages.
-    let (_, b) = app.get("/search?q=istanbul&limit=2").await;
-    assert_eq!(b["next_offset"], 2);
-    let (_, b) = app.get("/search?q=istanbul&limit=2&offset=2").await;
-    assert_eq!(ids(&b), ["E4"]);
-    assert_eq!(b["next_offset"], Value::Null);
-
-    // Deleted entities are not found.
-    let r = app
-        .http
-        .delete(format!("{}/entities/E3?base_rev=1", app.url))
-        .bearer_auth(TOKEN)
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(r.status(), StatusCode::OK);
-    let (_, b) = app.get("/search?q=istanbul").await;
-    assert_eq!(ids(&b), ["E2", "E4"]);
-    for bad in ["", "q=", "q=x&limit=101", "q=x&offset=-1", "q=x&kind=thing"] {
-        let (s, _) = app.get(&format!("/search?{bad}")).await;
-        assert_eq!(s, StatusCode::BAD_REQUEST, "{bad}");
-    }
-}
-
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cors_for_allowed_origins() {
     let Some(app) = app().await else { return };
     let preflight = |origin: &'static str| {
@@ -1472,7 +1236,7 @@ async fn cors_for_allowed_origins() {
     assert!(r.headers().get("access-control-allow-origin").is_none());
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn delete_all_needs_confirmation_and_respects_links() {
     let Some(app) = app().await else { return };
     app.seed().await; // P1 instance_of, E1 human
@@ -1530,7 +1294,7 @@ async fn delete_all_needs_confirmation_and_respects_links() {
     assert_eq!(b["deleted"], 1);
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn login_lockout_counts_the_client_behind_the_proxy() {
     let Some(app) = app().await else { return };
     let login = |from: &'static str, password: &'static str| {
@@ -1560,7 +1324,7 @@ async fn login_lockout_counts_the_client_behind_the_proxy() {
     assert_eq!(login("203.0.113.2", ADMIN_PASSWORD).await, StatusCode::OK);
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn diff_between_revisions() {
     let Some(app) = app().await else { return };
     app.seed().await; // P1 instance_of, E1 human
@@ -1617,7 +1381,7 @@ async fn diff_between_revisions() {
     assert_eq!(s, StatusCode::NOT_FOUND);
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn revert_brings_back_an_earlier_revision() {
     let Some(app) = app().await else { return };
     app.seed().await; // P1 instance_of, E1 human
@@ -1664,7 +1428,7 @@ async fn revert_brings_back_an_earlier_revision() {
     assert_eq!(s, StatusCode::BAD_REQUEST);
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn stale_updates_merge() {
     let Some(app) = app().await else { return };
     app.seed().await; // P1 instance_of, E1 human
@@ -1729,43 +1493,6 @@ async fn stale_updates_merge() {
     dave["rev"] = json!(9);
     let (s, b) = app.put(&path, dave).await;
     assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{b}");
-}
-
-#[tokio::test]
-async fn search_by_type() {
-    let Some(app) = app().await else { return };
-    app.seed().await; // P1 instance_of, E1 human
-    let (_, city) = app
-        .post("/entities", json!({"kind":"item","labels":{"en":"city"}}))
-        .await;
-    let city = city["id"].as_str().unwrap().to_owned();
-    for (label, ty) in [("Ada Lovelace", "E1"), ("Adana", city.as_str())] {
-        let (s, b) = app
-            .post(
-                "/entities",
-                json!({"kind":"item","labels":{"en":label},
-                    "statements":{"instance_of":[{"value":{"type":"item","value":ty}}]}}),
-            )
-            .await;
-        assert_eq!(s, StatusCode::CREATED, "{b}");
-    }
-    let labels = |b: &Value| -> Vec<String> {
-        b["results"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|r| r["label"]["value"].as_str().unwrap().to_owned())
-            .collect()
-    };
-    let (_, b) = app.get("/search?q=ada").await;
-    assert_eq!(labels(&b).len(), 2, "{b}");
-    let (s, b) = app.get(&format!("/search?q=ada&type={city}")).await;
-    assert_eq!(s, StatusCode::OK, "{b}");
-    assert_eq!(labels(&b), ["Adana"]);
-    let (_, b) = app.get(&format!("/search?q=ada&type=E1,{city}")).await;
-    assert_eq!(labels(&b).len(), 2, "{b}");
-    let (s, _) = app.get("/search?q=ada&type=P1").await;
-    assert_eq!(s, StatusCode::BAD_REQUEST);
 }
 
 // ---------------------------------------------------------------------------
@@ -1856,7 +1583,7 @@ fn now() -> u64 {
         .as_secs()
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn oidc_providers_and_tokens() {
     let Some(app) = app().await else { return };
     let (issuer, _) = fake_provider().await;
@@ -2126,7 +1853,7 @@ fn param(part: &str, name: &str) -> Option<String> {
     })
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn server_sign_in() {
     let Some(app) = app().await else { return };
     let (issuer, nonce) = fake_provider().await;
@@ -2310,7 +2037,7 @@ async fn server_sign_in() {
     assert_eq!(r.status(), StatusCode::UNPROCESSABLE_ENTITY);
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn api_tokens_managed_by_the_admin() {
     let Some(app) = app().await else { return };
     let (_, s) = app
@@ -2456,7 +2183,7 @@ async fn api_tokens_managed_by_the_admin() {
     assert_eq!(r.status(), StatusCode::NOT_FOUND);
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn labels_and_prefixes() {
     let Some(app) = app().await else { return };
     app.seed().await; // P1 instance_of ("instance of" / "örneği"), E1 human / insan
@@ -2477,7 +2204,7 @@ async fn labels_and_prefixes() {
     assert!(p.iter().any(|x| x["prefix"] == "rdfs"));
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn sparql_model() {
     let Some(app) = app().await else { return };
     app.seed().await; // P1 instance_of ("instance of" / "örneği"), E1 human / insan

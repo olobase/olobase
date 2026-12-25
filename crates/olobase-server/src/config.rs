@@ -17,6 +17,10 @@
 //! | `OLOBASE_TRUSTED_PROXIES` | (empty = none)      | Reverse proxies whose `X-Forwarded-For` is believed: addresses or CIDR networks, comma-separated |
 //! | `OLOBASE_PUBLIC_URL`  | (from the `Host` header) | Address of this server as browsers reach it; sign-in providers send people back to it |
 //! | `OLOBASE_SECRET_KEY`  | (unset)                 | Encrypts sign-in providers' client secrets in the database; at least 32 characters |
+//! | `OLOBASE_SEARCH`      | `postgres`              | Search engine: `postgres`, `meilisearch` or `opensearch` |
+//! | `OLOBASE_SEARCH_URL`  | (required for an engine) | Engine address, e.g. `http://meilisearch:7700`, `https://opensearch:9200` |
+//! | `OLOBASE_SEARCH_KEY`  | (unset)                 | Meilisearch: API key; OpenSearch: `user:password` |
+//! | `OLOBASE_SEARCH_INDEX`| `olobase`               | Index name: lower-case letters, digits, `-` and `_` |
 
 use std::collections::BTreeSet;
 
@@ -49,6 +53,90 @@ pub struct Config {
     pub public_url: Option<String>,
     /// Encrypts client secrets of sign-in providers.
     pub secret_key: Option<String>,
+    /// The search engine.
+    pub search: SearchConfig,
+}
+
+/// Where `GET /search` looks (user guide: operations/search).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum SearchConfig {
+    /// PostgreSQL: no extra service, no indexing worker.
+    #[default]
+    Postgres,
+    /// Meilisearch, kept up to date by the search worker.
+    Meilisearch {
+        url: String,
+        key: Option<String>,
+        index: String,
+    },
+    /// OpenSearch, kept up to date by the search worker. `key` is
+    /// `user:password` (basic authentication).
+    OpenSearch {
+        url: String,
+        key: Option<String>,
+        index: String,
+    },
+}
+
+impl SearchConfig {
+    /// `postgres`, `meilisearch` or `opensearch`.
+    pub fn engine(&self) -> &'static str {
+        match self {
+            SearchConfig::Postgres => "postgres",
+            SearchConfig::Meilisearch { .. } => "meilisearch",
+            SearchConfig::OpenSearch { .. } => "opensearch",
+        }
+    }
+}
+
+fn search_config(
+    var: impl Fn(&'static str) -> Option<String>,
+) -> Result<SearchConfig, ConfigError> {
+    let engine = var("OLOBASE_SEARCH").unwrap_or_else(|| "postgres".into());
+    match engine.trim() {
+        "postgres" => Ok(SearchConfig::Postgres),
+        engine @ ("meilisearch" | "opensearch") => {
+            let url = var("OLOBASE_SEARCH_URL").ok_or(ConfigError::Invalid {
+                var: "OLOBASE_SEARCH_URL",
+                message: format!(
+                    "required with OLOBASE_SEARCH={engine}, e.g. http://{engine}:{}",
+                    if engine == "opensearch" { 9200 } else { 7700 }
+                ),
+            })?;
+            let index = var("OLOBASE_SEARCH_INDEX").unwrap_or_else(|| "olobase".into());
+            // Both engines accept these; OpenSearch wants lower case.
+            if index.is_empty()
+                || index.len() > 200
+                || index.starts_with(['-', '_'])
+                || !index
+                    .chars()
+                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_')
+            {
+                return Err(ConfigError::Invalid {
+                    var: "OLOBASE_SEARCH_INDEX",
+                    message: "expected lower-case letters, digits, `-` and `_`".into(),
+                });
+            }
+            let (url, key) = (url.trim().to_owned(), var("OLOBASE_SEARCH_KEY"));
+            if engine == "opensearch" {
+                if key.as_deref().is_some_and(|k| !k.contains(':')) {
+                    return Err(ConfigError::Invalid {
+                        var: "OLOBASE_SEARCH_KEY",
+                        message: "expected `user:password` for OpenSearch".into(),
+                    });
+                }
+                Ok(SearchConfig::OpenSearch { url, key, index })
+            } else {
+                Ok(SearchConfig::Meilisearch { url, key, index })
+            }
+        }
+        other => Err(ConfigError::Invalid {
+            var: "OLOBASE_SEARCH",
+            message: format!(
+                "unknown search engine `{other}`; expected `postgres`, `meilisearch` or `opensearch`"
+            ),
+        }),
+    }
 }
 
 /// The built-in admin account (API reference: authentication).
@@ -229,6 +317,7 @@ impl Config {
         };
 
         Ok(Config {
+            search: search_config(var)?,
             admin,
             database_url: var("DATABASE_URL").ok_or(ConfigError::Missing("DATABASE_URL"))?,
             listen: var("OLOBASE_LISTEN").unwrap_or_else(|| "0.0.0.0:8080".into()),

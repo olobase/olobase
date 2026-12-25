@@ -1,4 +1,4 @@
-# Olobase: the server, PostgreSQL and QLever.
+# Olobase: the server, PostgreSQL and QLever (+ optional panel and search engine).
 #
 # Installation: run ./setup.sh in the repository root. It asks a few
 # questions, writes deploy/.env (secrets, kept out of git) and starts
@@ -10,6 +10,11 @@
 #
 #   docker compose -f deploy/docker-compose.yml up -d            # everything
 #   docker compose -f deploy/docker-compose.yml up -d postgres qlever
+#
+# Meilisearch or OpenSearch as the search engine (optional; PostgreSQL
+# search needs no extra service): set OLOBASE_SEARCH, OLOBASE_SEARCH_URL and
+# OLOBASE_SEARCH_KEY in deploy/.env (setup.sh does) and add the profile,
+# e.g. COMPOSE_PROFILES=panel,meilisearch.
 #
 # Without deploy/.env the development defaults below apply. They are not
 # secret: never use them on a server others can reach.
@@ -28,6 +33,12 @@ services:
         condition: service_healthy
       qlever:
         condition: service_healthy
+      meilisearch:
+        condition: service_healthy
+        required: false
+      opensearch:
+        condition: service_healthy
+        required: false
     environment:
       DATABASE_URL: postgres://olobase:${POSTGRES_PASSWORD:-olobase}@postgres:5432/olobase
       OLOBASE_QLEVER_URL: http://qlever:7019
@@ -46,6 +57,11 @@ services:
       OLOBASE_LOGIN_RATE: ${OLOBASE_LOGIN_RATE:-10}
       OLOBASE_CORS_ORIGINS: ${OLOBASE_CORS_ORIGINS:-}
       OLOBASE_TRUSTED_PROXIES: ${OLOBASE_TRUSTED_PROXIES:-}
+      # Search engine: postgres (default), meilisearch or opensearch, with
+      # the profile of the same name below. setup.sh writes all three.
+      OLOBASE_SEARCH: ${OLOBASE_SEARCH:-postgres}
+      OLOBASE_SEARCH_URL: ${OLOBASE_SEARCH_URL:-http://meilisearch:7700}
+      OLOBASE_SEARCH_KEY: ${OLOBASE_SEARCH_KEY:-}
       RUST_LOG: ${RUST_LOG:-info,sqlx=warn}
     ports:
       - "${OLOBASE_BIND:-127.0.0.1}:${OLOBASE_PORT:-8080}:8080"
@@ -131,6 +147,61 @@ services:
       timeout: 3s
       retries: 30
 
+  # Optional search engine: the `meilisearch` profile, with
+  # OLOBASE_SEARCH=meilisearch. A derived index like QLever: the search worker
+  # fills it from PostgreSQL (`olobase search-reset` empties and refills it).
+  meilisearch:
+    profiles: [meilisearch]
+    # Pinned to the version Olobase is tested with.
+    image: getmeili/meilisearch:v1.60.2@sha256:b157ba34b1b66bd0a9bfe88a67b50bcd75048a33eea23d5b3a421b42de9fcc64
+    restart: unless-stopped
+    environment:
+      MEILI_MASTER_KEY: ${MEILI_MASTER_KEY:-dev-meili-master-key-change-me}
+      MEILI_ENV: production
+      MEILI_NO_ANALYTICS: "true"
+    ports:
+      # Local only: debugging. Clients search through olobase's /search.
+      - "127.0.0.1:${MEILI_HOST_PORT:-7700}:7700"
+    volumes:
+      - meili:/meili_data
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fs http://localhost:7700/health > /dev/null"]
+      interval: 3s
+      timeout: 3s
+      retries: 30
+
+  # Optional search engine for large installations: the `opensearch`
+  # profile, with OLOBASE_SEARCH=opensearch and
+  # OLOBASE_SEARCH_URL=http://opensearch:9200. A single node on the internal
+  # network, without the security plugin: never publish its port. For a
+  # managed or secured cluster point OLOBASE_SEARCH_URL at it (https) and set
+  # OLOBASE_SEARCH_KEY=user:password.
+  opensearch:
+    profiles: [opensearch]
+    # Pinned to the version Olobase is tested with.
+    image: opensearchproject/opensearch:3.10.1@sha256:e4376b22e50c281676aba06a35eefcb28c6481d956ac751c71f2a4551eb4a108
+    restart: unless-stopped
+    environment:
+      discovery.type: single-node
+      DISABLE_SECURITY_PLUGIN: "true"
+      DISABLE_INSTALL_DEMO_CONFIG: "true"
+      OPENSEARCH_JAVA_OPTS: -Xms${OPENSEARCH_HEAP:-1g} -Xmx${OPENSEARCH_HEAP:-1g}
+    ulimits:
+      memlock: { soft: -1, hard: -1 }
+      nofile: { soft: 65536, hard: 65536 }
+    ports:
+      # Local only: debugging. Clients search through olobase's /search.
+      - "127.0.0.1:${OPENSEARCH_HOST_PORT:-9200}:9200"
+    volumes:
+      - opensearch:/usr/share/opensearch/data
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fs 'http://localhost:9200/_cluster/health?wait_for_status=yellow&timeout=2s' > /dev/null"]
+      interval: 5s
+      timeout: 5s
+      retries: 40
+
 volumes:
   pgdata:
   qlever:
+  meili:
+  opensearch:

@@ -11,6 +11,7 @@
 //!     olobase                  API server (+ sync worker if OLOBASE_QLEVER_TOKEN is set)
 //!     olobase sync             sync worker only, no HTTP
 //!     olobase sync-reset <seq> set the QLever position (0 = replay everything)
+//!     olobase search-reset     empty the search engine's index and refill it from PostgreSQL
 //!     olobase dump             all entities as N-Quads on stdout, for a full rebuild
 //!     olobase admin-password   reads a password, prints its hash for OLOBASE_ADMIN_PASSWORD_HASH
 //!     olobase new-token <name> prints a new static token and its OLOBASE_TOKENS entry
@@ -20,8 +21,7 @@ use std::process::ExitCode;
 use olobase_server::config::Config;
 use tracing_subscriber::EnvFilter;
 
-const USAGE: &str =
-    "usage: olobase [sync | sync-reset <seq> | dump | admin-password | new-token <name>]";
+const USAGE: &str = "usage: olobase [sync | sync-reset <seq> | search-reset | dump | admin-password | new-token <name>]";
 const MIN_PASSWORD: usize = 12;
 
 #[tokio::main]
@@ -69,6 +69,7 @@ async fn main() -> ExitCode {
                 return ExitCode::FAILURE;
             }
         },
+        ["search-reset"] => search_reset(config).await,
         ["dump"] => dump(config).await,
         _ => {
             eprintln!("{USAGE}");
@@ -100,6 +101,19 @@ async fn sync_reset(config: Config, seq: i64) -> Res {
     let pool = olobase_server::connect(&config).await?;
     olobase_server::sync::reset(&pool, seq).await?;
     eprintln!("QLever sync position set to {seq}");
+    Ok(())
+}
+
+async fn search_reset(config: Config) -> Res {
+    let pool = olobase_server::connect(&config).await?;
+    let (_, indexer) = olobase_server::search_engine(&pool, &config);
+    let Some(indexer) = indexer else {
+        return Err("OLOBASE_SEARCH is `postgres`: there is no separate index to reset".into());
+    };
+    olobase_server::search_sync::reset(&pool, indexer.as_ref()).await?;
+    eprintln!(
+        "search index emptied; the search worker of a running server refills it from PostgreSQL"
+    );
     Ok(())
 }
 

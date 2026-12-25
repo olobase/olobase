@@ -31,6 +31,9 @@ pub struct Catalog {
     schemas: RwLock<Arc<Vec<Entity>>>,
     /// Key of the type property (`OLOBASE_TYPE_PROPERTY`).
     type_key: String,
+    /// One reload at a time: a reload that started before a commit must not
+    /// finish after one that started after it and overwrite the newer state.
+    reloading: tokio::sync::Mutex<()>,
 }
 
 impl Catalog {
@@ -40,6 +43,7 @@ impl Catalog {
             keys: Default::default(),
             schemas: Default::default(),
             type_key: type_key.to_owned(),
+            reloading: Default::default(),
         }
     }
 
@@ -79,6 +83,7 @@ impl Catalog {
 
     /// Loads every property from the database, replacing the cache.
     pub async fn reload(&self, pool: &PgPool) -> Result<usize, sqlx::Error> {
+        let _one_at_a_time = self.reloading.lock().await;
         // (id, datatype, equivalent_iri, key)
         type Row = (String, Option<String>, Option<String>, Option<String>);
         let rows: Vec<Row> = sqlx::query_as(

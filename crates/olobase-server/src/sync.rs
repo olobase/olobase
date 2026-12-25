@@ -78,7 +78,7 @@ pub async fn run(pool: PgPool, qlever: Qlever, base_iri: String) {
     }
 }
 
-async fn connect_listener(pool: &PgPool) -> Option<PgListener> {
+pub(crate) async fn connect_listener(pool: &PgPool) -> Option<PgListener> {
     let mut l = PgListener::connect_with(pool).await.ok()?;
     l.listen(CHANNEL).await.ok()?;
     Some(l)
@@ -86,7 +86,7 @@ async fn connect_listener(pool: &PgPool) -> Option<PgListener> {
 
 /// Waits for a notification, at most [`IDLE_POLL`]. Without a working
 /// listener it simply polls.
-async fn wait_for_change(pool: &PgPool, listener: &mut Option<PgListener>) {
+pub(crate) async fn wait_for_change(pool: &PgPool, listener: &mut Option<PgListener>) {
     let Some(l) = listener else {
         tokio::time::sleep(IDLE_POLL).await;
         *listener = connect_listener(pool).await;
@@ -189,7 +189,7 @@ async fn rdf_context(conn: &mut PgConnection, base_iri: &str) -> Result<RdfConte
     Ok(ctx)
 }
 
-async fn load_entities(
+pub(crate) async fn load_entities(
     conn: &mut PgConnection,
     ids: &[String],
 ) -> Result<HashMap<String, Entity>, SyncError> {
@@ -297,11 +297,16 @@ pub async fn dump(pool: &PgPool, base_iri: &str, out: &mut impl Write) -> Result
 /// `change_log` rows not yet applied to QLever (`None` before the worker
 /// ever ran).
 pub async fn lag(pool: &PgPool) -> Result<Option<i64>, sqlx::Error> {
+    lag_of(pool, CONSUMER).await
+}
+
+/// `change_log` rows a consumer has not applied yet (`None` if it never ran).
+pub async fn lag_of(pool: &PgPool, consumer: &str) -> Result<Option<i64>, sqlx::Error> {
     let row: Option<(i64,)> = sqlx::query_as(
         "SELECT (SELECT COALESCE(MAX(seq), 0) FROM change_log) - last_seq
          FROM sync_state WHERE consumer = $1",
     )
-    .bind(CONSUMER)
+    .bind(consumer)
     .fetch_optional(pool)
     .await?;
     Ok(row.map(|(n,)| n.max(0)))

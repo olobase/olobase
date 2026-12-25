@@ -149,6 +149,7 @@ async fn env() -> Option<Env> {
         admin: None,
         public_url: None,
         secret_key: None,
+        search: Default::default(),
     };
     let pool = olobase_server::connect(&config).await.unwrap();
     sync::ensure_consumer(&pool).await.unwrap();
@@ -171,7 +172,7 @@ async fn env() -> Option<Env> {
     })
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn changes_reach_sparql() {
     let Some(env) = env().await else { return };
     use reqwest::Method;
@@ -262,7 +263,7 @@ async fn changes_reach_sparql() {
     assert_eq!(env.select(&labels).await, vec!["\"Augusta Ada King\"@en"]);
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn sparql_endpoint_is_read_only() {
     let Some(env) = env().await else { return };
     let r = env

@@ -993,6 +993,11 @@ async fn health(State(state): State<Arc<AppState>>) -> Response {
         Some(q) => json!(q.ping().await),
         None => json!(null),
     };
+    let (engine, consumer) = &state.search_engine;
+    let search_lag = match (db, consumer) {
+        (true, Some(c)) => crate::sync::lag_of(&state.pool, c).await.ok().flatten(),
+        _ => None,
+    };
     let status = if db {
         StatusCode::OK
     } else {
@@ -1005,6 +1010,7 @@ async fn health(State(state): State<Arc<AppState>>) -> Response {
             "database": db,
             "qlever": qlever,
             "sync_lag": lag,
+            "search": { "engine": engine, "lag": search_lag },
             "login": state.admin.is_some(),
         })),
     )
@@ -1919,17 +1925,20 @@ async fn search(
         }
     };
     let chain = lang_chain(&state, &params.lang)?;
-    let hits = state
-        .search
-        .search(&crate::search::SearchQuery {
+    let hits = crate::search::search(
+        &state.pool,
+        state.search.as_ref(),
+        crate::search::SearchQuery {
             text,
             kind: parse_kind(params.kind.as_deref())?,
             langs: chain.clone(),
             limit,
             offset,
             types,
-        })
-        .await?;
+            exclude: Vec::new(),
+        },
+    )
+    .await?;
     let ids: Vec<String> = hits.iter().map(|h| h.id.to_string()).collect();
     let labels = store::terms(&state.pool, &ids, "label").await?;
     let descriptions = store::terms(&state.pool, &ids, "description").await?;

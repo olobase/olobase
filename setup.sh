@@ -10,7 +10,7 @@
 # Non-interactive use: set the answers as environment variables
 # (OLOBASE_BASE_IRI, OLOBASE_PORT, OLOBASE_BIND, OLOBASE_LANGUAGES,
 # OLOBASE_FALLBACK, OLOBASE_CORS_ORIGINS, OLOBASE_ADMIN_PASSWORD, INSTALL_PANEL,
-# PANEL_PORT, PANEL_URL, OLOBASE_API_URL, OLOBASE_TRUSTED_PROXIES,
+# PANEL_PORT, PANEL_URL, OLOBASE_API_URL, SEARCH_ENGINE, OLOBASE_TRUSTED_PROXIES,
 # LOGIN_MAX_FAILURES, LOGIN_LOCKOUT_MINUTES, OLOBASE_LOGIN_RATE) and pass
 # --yes. COMPOSE_PROJECT_NAME, POSTGRES_HOST_PORT and QLEVER_HOST_PORT are
 # passed through too (several installations on one machine).
@@ -130,6 +130,17 @@ else
 fi
 echo
 
+bold "Search engine"
+info "postgres needs no extra service. meilisearch (light, typo tolerance) and"
+info "opensearch (large installations; needs 2 GB of memory or more) run as one"
+info "more container, filled from PostgreSQL."
+ask SEARCH_ENGINE "Search engine (postgres/meilisearch/opensearch)" "postgres"
+case "$SEARCH_ENGINE" in
+  postgres|meilisearch|opensearch) ;;
+  *) fail "Unknown search engine: $SEARCH_ENGINE (expected postgres, meilisearch or opensearch)" ;;
+esac
+echo
+
 bold "Reverse proxy"
 info "If olobase runs behind nginx, Caddy, Traefik or a load balancer, list its"
 info "addresses so login protection counts the real client (X-Forwarded-For)."
@@ -173,6 +184,16 @@ unset OLOBASE_ADMIN_PASSWORD again
 
 # ---- write deploy/.env ----------------------------------------------------
 
+# Search engine address and key, as the olobase container reaches it.
+MEILI_KEY=$(secret 32)
+case "$SEARCH_ENGINE" in
+  meilisearch) SEARCH_URL=http://meilisearch:7700; SEARCH_KEY=$MEILI_KEY ;;
+  opensearch) SEARCH_URL=http://opensearch:9200; SEARCH_KEY= ;;
+  *) SEARCH_URL=; SEARCH_KEY= ;;
+esac
+PROFILES=""
+if $INSTALL_PANEL; then PROFILES=panel; fi
+if [ "$SEARCH_ENGINE" != postgres ]; then PROFILES=${PROFILES:+$PROFILES,}$SEARCH_ENGINE; fi
 umask 077
 cat > "$ENV_FILE" <<EOF
 # Written by setup.sh on $(date -u +%Y-%m-%dT%H:%M:%SZ). Contains secrets: keep it private.
@@ -186,7 +207,11 @@ OLOBASE_LANGUAGES=$OLOBASE_LANGUAGES
 OLOBASE_FALLBACK=$OLOBASE_FALLBACK
 OLOBASE_CORS_ORIGINS=$OLOBASE_CORS_ORIGINS
 OLOBASE_TRUSTED_PROXIES=$OLOBASE_TRUSTED_PROXIES
-$( $INSTALL_PANEL && printf 'COMPOSE_PROFILES=panel\nPANEL_PORT=%s\nPANEL_BIND=%s\nOLOBASE_API_URL=%s\n' "$PANEL_PORT" "$PANEL_BIND" "$OLOBASE_API_URL" )
+COMPOSE_PROFILES=$PROFILES
+$( $INSTALL_PANEL && printf 'PANEL_PORT=%s\nPANEL_BIND=%s\nOLOBASE_API_URL=%s\n' "$PANEL_PORT" "$PANEL_BIND" "$OLOBASE_API_URL" )
+OLOBASE_SEARCH=$SEARCH_ENGINE
+OLOBASE_SEARCH_URL=$SEARCH_URL
+OLOBASE_SEARCH_KEY=$SEARCH_KEY
 ${PANEL_SOURCE:+PANEL_SOURCE=$PANEL_SOURCE}
 ${POSTGRES_HOST_PORT:+POSTGRES_HOST_PORT=$POSTGRES_HOST_PORT}
 ${QLEVER_HOST_PORT:+QLEVER_HOST_PORT=$QLEVER_HOST_PORT}
@@ -216,6 +241,7 @@ OLOBASE_TOKENS=
 
 POSTGRES_PASSWORD=$(secret 24)
 OLOBASE_QLEVER_TOKEN=$(secret 24)
+MEILI_MASTER_KEY=$MEILI_KEY
 EOF
 # umask is not enough where the folder has a default ACL.
 chmod 600 "$ENV_FILE"
@@ -248,6 +274,7 @@ info "API:          $URL   (public address: $OLOBASE_BASE_IRI)"
 $INSTALL_PANEL && info "Panel:        $PANEL_URL   (sign in as admin)"
 info "Health:       $URL/health"
 info "SPARQL:       $URL/sparql"
+info "Search:       $SEARCH_ENGINE"
 info "Admin login:  user admin, the password you chose (POST /auth/login, or the control panel)"
 info "Settings:     $ENV_FILE"
 info "Stop / start: ${COMPOSE[*]} stop | up -d"

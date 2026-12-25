@@ -10,12 +10,16 @@ pub mod catalog;
 pub mod config;
 pub mod error;
 pub mod keys;
+pub mod meili;
 pub mod members;
 pub mod notify;
 pub mod oidc;
+pub mod opensearch;
 pub mod proxy;
 pub mod qlever;
+pub mod rank;
 pub mod search;
+pub mod search_sync;
 pub mod secret_box;
 pub mod sparql;
 pub mod store;
@@ -33,7 +37,7 @@ use tower_http::trace::TraceLayer;
 
 use crate::auth::{Admin, Authenticator, Chain, LoginThrottle, StaticTokens};
 use crate::catalog::Catalog;
-use crate::config::Config;
+use crate::config::{Config, SearchConfig};
 use crate::qlever::Qlever;
 
 /// Shared state of every request handler. The server keeps no other state
@@ -55,8 +59,10 @@ pub struct AppState {
     pub create_properties: bool,
     /// Read-only QLever client (no token) for `/sparql`.
     pub qlever: Option<Qlever>,
-    /// `GET /search` (PostgreSQL in v0.1).
+    /// `GET /search`: the configured engine.
     pub search: Arc<dyn search::SearchIndex>,
+    /// `postgres`, `meilisearch` or `opensearch`, and the search worker's consumer name.
+    pub search_engine: (&'static str, Option<String>),
     /// OpenID Connect sign-in providers, managed by the admin.
     pub oidc: Arc<oidc::Oidc>,
     /// Signs session tokens (admin, and sign-ins through the server); `None`
@@ -101,7 +107,39 @@ pub async fn build(config: &Config) -> Result<axum::Router, Box<dyn std::error::
     Ok(build_with_pool(pool, config).await?)
 }
 
+/// The search engine, and its indexer if it is an external one.
+pub fn search_engine(
+    pool: &PgPool,
+    config: &Config,
+) -> (
+    Arc<dyn search::SearchIndex>,
+    Option<Arc<dyn search::SearchIndexer>>,
+) {
+    match &config.search {
+        SearchConfig::Postgres => (Arc::new(search::PgSearch { pool: pool.clone() }), None),
+        SearchConfig::Meilisearch { url, key, index } => {
+            let m = Arc::new(meili::Meili::new(url, key.clone(), index));
+            (m.clone(), Some(m))
+        }
+        SearchConfig::OpenSearch { url, key, index } => {
+            let o = Arc::new(opensearch::OpenSearch::new(url, key.as_deref(), index));
+            (o.clone(), Some(o))
+        }
+    }
+}
+
+/// Builds the app and, with an external search engine, starts the search
+/// worker (every replica may run it; one works at a time).
 pub async fn build_with_pool(pool: PgPool, config: &Config) -> Result<axum::Router, sqlx::Error> {
+    let (search, indexer) = search_engine(&pool, config);
+    let search_consumer = indexer.as_ref().map(|i| i.consumer().to_owned());
+    if let Some(indexer) = indexer {
+        tokio::spawn(search_sync::run(
+            pool.clone(),
+            indexer,
+            config.type_property.clone(),
+        ));
+    }
     let catalog = Arc::new(Catalog::new(&config.type_property));
     catalog.reload(&pool).await?;
 
@@ -148,7 +186,8 @@ pub async fn build_with_pool(pool: PgPool, config: &Config) -> Result<axum::Rout
     authenticators.push(Box::new(StaticTokens::new(config.tokens.clone())));
 
     let state = Arc::new(AppState {
-        search: Arc::new(search::PgSearch { pool: pool.clone() }),
+        search,
+        search_engine: (config.search.engine(), search_consumer),
         oidc,
         sessions,
         api_tokens,

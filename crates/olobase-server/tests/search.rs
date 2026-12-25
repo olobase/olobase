@@ -1,0 +1,356 @@
+//! Search conformance: the behaviour every search engine must share.
+//!
+//! The tests go through `GET /search`, so the same suite runs against each
+//! engine: `postgres::…` needs `TEST_DATABASE_URL` (see `common`),
+//! `meilisearch::…` also `TEST_MEILI_URL` (and `TEST_MEILI_KEY`),
+//! `opensearch::…` also `TEST_OPENSEARCH_URL` (and `TEST_OPENSEARCH_KEY`,
+//! `user:password`); tests without their variables are skipped.
+//!
+//! Shared: word and word-prefix matches, the ranking groups, language-aware
+//! case, exact ID / key matches first, filters, pages, following edits and
+//! deletions. Not shared: matches inside a word (`0%` in `100%`: PostgreSQL
+//! and OpenSearch), typos (Meilisearch and OpenSearch).
+
+mod common;
+
+use std::time::{Duration, Instant};
+
+use common::*;
+use olobase_server::config::SearchConfig;
+use reqwest::StatusCode;
+use serde_json::{Value, json};
+
+/// The suite once per engine: `postgres::name`, `meilisearch::name`, `opensearch::name`.
+macro_rules! conformance {
+    ($($name:ident),* $(,)?) => {
+        mod postgres {
+            $(
+                #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+                async fn $name() {
+                    if let Some(app) = super::app().await {
+                        super::$name(app).await;
+                    }
+                }
+            )*
+        }
+        mod meilisearch {
+            $(
+                #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+                async fn $name() {
+                    if let Some(app) = super::app_meili().await {
+                        super::$name(app).await;
+                    }
+                }
+            )*
+        }
+        mod opensearch {
+            $(
+                #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+                async fn $name() {
+                    if let Some(app) = super::app_opensearch().await {
+                        super::$name(app).await;
+                    }
+                }
+            )*
+        }
+    };
+}
+
+conformance!(
+    ranking_and_language_aware_case,
+    ids_and_keys_come_first_and_once,
+    type_filter,
+    edits_and_deletes_are_followed,
+    bad_requests,
+);
+
+/// Waits until the engine has seen every write: external engines index
+/// asynchronously, PostgreSQL search is up to date at once.
+async fn settle(app: &App) {
+    if app.search == SearchConfig::Postgres {
+        return;
+    }
+    let start = Instant::now();
+    loop {
+        let (_, h) = app.get("/health").await;
+        if h["search"]["lag"] == 0 {
+            return;
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(30),
+            "search index lags: {h}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+fn ids(b: &Value) -> Vec<String> {
+    b["results"]
+        .as_array()
+        .unwrap_or_else(|| panic!("no results: {b}"))
+        .iter()
+        .map(|r| r["id"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+async fn create(app: &App, doc: Value) -> String {
+    let (s, b) = app.post("/entities", doc).await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+    b["id"].as_str().unwrap().to_owned()
+}
+
+async fn search(app: &App, query: &str) -> Value {
+    let (s, b) = app.get(&format!("/search?{query}")).await;
+    assert_eq!(s, StatusCode::OK, "{query}: {b}");
+    b
+}
+
+async fn ranking_and_language_aware_case(app: App) {
+    app.seed().await; // P1 instance_of ("instance of" / "örneği"), E1 human / insan
+    for doc in [
+        json!({"kind":"item","labels":{"tr":"İstanbul"},"descriptions":{"tr":"şehir"}}), // E2
+        json!({"kind":"item","labels":{"en":"Istanbul University"}}),                    // E3
+        json!({"kind":"item","labels":{"en":"Constantinople"},"aliases":{"en":["Old Istanbul"]}}), // E4
+        json!({"kind":"item","labels":{"en":"100% juice"}}), // E5
+    ] {
+        create(&app, doc).await;
+    }
+    settle(&app).await;
+
+    // Turkish casing: "istanbul" finds "İstanbul"; exact before prefix
+    // before alias-contains.
+    let b = search(&app, "q=istanbul&lang=tr").await;
+    assert_eq!(ids(&b), ["E2", "E3", "E4"]);
+    assert_eq!(
+        b["results"][0]["match"],
+        json!({ "type": "label", "lang": "tr", "text": "İstanbul" })
+    );
+    assert_eq!(
+        b["results"][0]["description"],
+        json!({ "lang": "tr", "value": "şehir" })
+    );
+    assert_eq!(b["results"][2]["match"]["type"], "alias");
+    assert_eq!(b["results"][2]["label"]["value"], "Constantinople");
+    let b = search(&app, "q=İSTANBUL&lang=tr").await;
+    assert_eq!(ids(&b)[0], "E2");
+
+    // Kind filter; special characters are literal.
+    assert_eq!(ids(&search(&app, "q=örn&kind=property").await), ["P1"]);
+    assert!(ids(&search(&app, "q=hum&kind=property").await).is_empty());
+    // `_` is not a wildcard: no label or alias contains it (keys match exactly).
+    assert!(ids(&search(&app, "q=_").await).is_empty());
+
+    // Pages.
+    let b = search(&app, "q=istanbul&limit=2").await;
+    assert_eq!(b["next_offset"], 2);
+    let b = search(&app, "q=istanbul&limit=2&offset=2").await;
+    assert_eq!(ids(&b), ["E4"]);
+    assert_eq!(b["next_offset"], Value::Null);
+}
+
+async fn ids_and_keys_come_first_and_once(app: App) {
+    app.seed().await; // P1 instance_of, E1 human
+    // A property whose key and label are both "city", an item with the same
+    // label, and one that starts with it.
+    let p = create(
+        &app,
+        json!({"kind":"property","datatype":"string","key":"city","labels":{"en":"city"}}),
+    )
+    .await;
+    let city = create(&app, json!({"kind":"item","labels":{"en":"city"}})).await;
+    let hall = create(&app, json!({"kind":"item","labels":{"en":"city hall"}})).await;
+    settle(&app).await;
+
+    let b = search(&app, "q=city").await;
+    assert_eq!(ids(&b), [p.as_str(), city.as_str(), hall.as_str()]);
+    assert_eq!(b["results"][0]["match"]["type"], "key");
+    // Pages across the boundary between exact and text matches.
+    let b = search(&app, "q=city&limit=1").await;
+    assert_eq!(
+        (ids(&b), b["next_offset"].clone()),
+        (vec![p.clone()], json!(1))
+    );
+    let b = search(&app, "q=city&limit=1&offset=1").await;
+    assert_eq!(ids(&b), [city.as_str()]);
+    let b = search(&app, "q=city&limit=2&offset=1").await;
+    assert_eq!(ids(&b), [city.as_str(), hall.as_str()]);
+    let b = search(&app, "q=city&limit=5&offset=2").await;
+    assert_eq!(ids(&b), [hall.as_str()]);
+    assert_eq!(b["next_offset"], Value::Null);
+    // Filters apply to exact matches too.
+    assert_eq!(
+        ids(&search(&app, "q=city&kind=item").await),
+        [city.as_str(), hall.as_str()]
+    );
+
+    // An entity ID; "instance_of" as a key.
+    let b = search(&app, &format!("q={hall}")).await;
+    assert_eq!(ids(&b), [hall.as_str()]);
+    assert_eq!(
+        b["results"][0]["match"],
+        json!({ "type": "id", "text": hall })
+    );
+    let b = search(&app, "q=instance_of").await;
+    assert_eq!(ids(&b), ["P1"]);
+    assert_eq!(b["results"][0]["match"]["type"], "key");
+}
+
+async fn type_filter(app: App) {
+    app.seed().await; // P1 instance_of, E1 human
+    let city = create(&app, json!({"kind":"item","labels":{"en":"city"}})).await;
+    for (label, ty, rank) in [
+        ("Ada Lovelace", "E1", "normal"),
+        ("Adana", city.as_str(), "normal"),
+        ("Adapazarı", city.as_str(), "deprecated"),
+    ] {
+        create(
+            &app,
+            json!({"kind":"item","labels":{"en":label},
+                "statements":{"instance_of":[{"value":{"type":"item","value":ty},"rank":rank}]}}),
+        )
+        .await;
+    }
+    settle(&app).await;
+    let labels = |b: &Value| -> Vec<String> {
+        b["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["label"]["value"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    assert_eq!(labels(&search(&app, "q=ada").await).len(), 3);
+    // A deprecated type does not count.
+    assert_eq!(
+        labels(&search(&app, &format!("q=ada&type={city}")).await),
+        ["Adana"]
+    );
+    let b = search(&app, &format!("q=ada&type=E1,{city}")).await;
+    assert_eq!(labels(&b), ["Adana", "Ada Lovelace"]);
+    let (s, _) = app.get("/search?q=ada&type=P1").await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+}
+
+async fn edits_and_deletes_are_followed(app: App) {
+    let e = create(&app, json!({"kind":"item","labels":{"en":"Smyrna"}})).await;
+    let other = create(&app, json!({"kind":"item","labels":{"en":"Smyrna Bay"}})).await;
+    settle(&app).await;
+    assert_eq!(
+        ids(&search(&app, "q=smyrna").await),
+        [e.as_str(), other.as_str()]
+    );
+
+    // Renamed: found by the new label and the new alias, not the old label.
+    let (s, b) = app
+        .put(
+            &format!("/entities/{e}"),
+            json!({"base_rev":1,"kind":"item","labels":{"en":"Izmir"},"aliases":{"en":["Smyrna (old name)"]}}),
+        )
+        .await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    settle(&app).await;
+    assert_eq!(ids(&search(&app, "q=izmir").await), [e.as_str()]);
+    let b = search(&app, "q=smyrna").await;
+    assert_eq!(ids(&b), [other.as_str(), e.as_str()]);
+    assert_eq!(b["results"][1]["match"]["type"], "alias");
+
+    // Deleted: gone, also by ID; restored: back.
+    let r = app
+        .http
+        .delete(format!("{}/entities/{other}?base_rev=1", app.url))
+        .bearer_auth(TOKEN)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    settle(&app).await;
+    assert_eq!(ids(&search(&app, "q=smyrna").await), [e.as_str()]);
+    assert!(ids(&search(&app, &format!("q={other}")).await).is_empty());
+    let r = app
+        .http
+        .post(format!("{}/entities/{other}/restore?base_rev=2", app.url))
+        .bearer_auth(TOKEN)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    settle(&app).await;
+    assert_eq!(
+        ids(&search(&app, "q=smyrna").await),
+        [other.as_str(), e.as_str()]
+    );
+}
+
+async fn bad_requests(app: App) {
+    for bad in ["", "q=", "q=x&limit=101", "q=x&offset=-1", "q=x&kind=thing"] {
+        let (s, _) = app.get(&format!("/search?{bad}")).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{bad}");
+    }
+    let long = "x".repeat(251);
+    let (s, _) = app.get(&format!("/search?q={long}")).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+}
+
+/// PostgreSQL and OpenSearch also match inside words, with `%`, `_`, `*`
+/// and `?` taken literally.
+async fn matches_inside_words(app: App) {
+    let e = create(&app, json!({"kind":"item","labels":{"en":"100% juice"}})).await;
+    let s = create(&app, json!({"kind":"item","labels":{"en":"snake_case?"}})).await;
+    create(&app, json!({"kind":"item","labels":{"en":"plain"}})).await;
+    settle(&app).await;
+    assert_eq!(ids(&search(&app, "q=0%25").await), [e.as_str()]); // "0%"
+    assert_eq!(ids(&search(&app, "q=uic").await), [e.as_str()]);
+    assert_eq!(ids(&search(&app, "q=e_c").await), [s.as_str()]);
+    assert_eq!(ids(&search(&app, "q=e%3F").await), [s.as_str()]); // "e?"
+    assert!(ids(&search(&app, "q=%2A").await).is_empty()); // "*"
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn postgres_matches_inside_words() {
+    if let Some(app) = app().await {
+        matches_inside_words(app).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn opensearch_matches_inside_words() {
+    if let Some(app) = app_opensearch().await {
+        matches_inside_words(app).await;
+    }
+}
+
+/// Typos are found after every real match.
+async fn tolerates_typos(app: App) {
+    let c = create(
+        &app,
+        json!({"kind":"item","labels":{"en":"Istanbul"},"aliases":{"en":["Constantinople"]}}),
+    )
+    .await;
+    let p = create(
+        &app,
+        json!({"kind":"item","labels":{"en":"Constantinopel Street"}}),
+    )
+    .await;
+    settle(&app).await;
+    let b = search(&app, "q=constantinopel").await;
+    assert_eq!(ids(&b), [p.as_str(), c.as_str()]);
+    // The alias that matched, not the first label.
+    assert_eq!(
+        b["results"][1]["match"],
+        json!({ "type": "alias", "lang": "en", "text": "Constantinople" })
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn opensearch_tolerates_typos() {
+    if let Some(app) = app_opensearch().await {
+        tolerates_typos(app).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn meilisearch_tolerates_typos() {
+    if let Some(app) = app_meili().await {
+        tolerates_typos(app).await;
+    }
+}
