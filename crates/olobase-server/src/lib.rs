@@ -115,7 +115,18 @@ pub fn search_engine(
     Arc<dyn search::SearchIndex>,
     Option<Arc<dyn search::SearchIndexer>>,
 ) {
-    match &config.search {
+    search_engine_for(pool, &config.search)
+}
+
+/// [`search_engine`] from the search settings alone.
+pub fn search_engine_for(
+    pool: &PgPool,
+    search: &SearchConfig,
+) -> (
+    Arc<dyn search::SearchIndex>,
+    Option<Arc<dyn search::SearchIndexer>>,
+) {
+    match search {
         SearchConfig::Postgres => (Arc::new(search::PgSearch { pool: pool.clone() }), None),
         SearchConfig::Meilisearch { url, key, index } => {
             let m = Arc::new(meili::Meili::new(url, key.clone(), index));

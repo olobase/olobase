@@ -154,8 +154,49 @@ async fn type_property(
     Ok(row.and_then(|(id,)| id.parse().ok()))
 }
 
-/// Empties the index and replays everything into it.
-pub async fn reset(pool: &PgPool, indexer: &dyn SearchIndexer) -> Result<(), SearchSyncError> {
+/// What `olobase search status` shows.
+#[derive(Debug)]
+pub struct Status {
+    pub describe: String,
+    pub consumer: String,
+    /// Documents in the index; `None` if it does not exist.
+    pub documents: Option<u64>,
+    /// Entities in PostgreSQL that are not deleted: what a complete index holds.
+    pub entities: i64,
+    /// Changes not indexed yet; `None` if the worker never ran.
+    pub lag: Option<i64>,
+}
+
+pub async fn status(pool: &PgPool, indexer: &dyn SearchIndexer) -> Result<Status, SearchSyncError> {
+    let (entities,): (i64,) = sqlx::query_as("SELECT count(*) FROM entity WHERE NOT deleted")
+        .fetch_one(pool)
+        .await?;
+    Ok(Status {
+        describe: indexer.describe(),
+        consumer: indexer.consumer().to_owned(),
+        documents: indexer.count().await?,
+        entities,
+        lag: crate::sync::lag_of(pool, indexer.consumer()).await?,
+    })
+}
+
+/// Creates the index and its settings if needed, and the worker's position
+/// (a new position replays everything).
+pub async fn create(pool: &PgPool, indexer: &dyn SearchIndexer) -> Result<(), SearchSyncError> {
+    indexer.prepare().await?;
+    ensure_consumer(pool, indexer.consumer()).await?;
+    Ok(())
+}
+
+/// Empties the index and fills it again from PostgreSQL, until every change
+/// is in. Works without a running server; if a server's worker holds the
+/// position, waits for it to finish. `progress` gets the rows applied so far.
+pub async fn reindex(
+    pool: &PgPool,
+    indexer: &dyn SearchIndexer,
+    type_key: &str,
+    mut progress: impl FnMut(usize),
+) -> Result<(), SearchSyncError> {
     indexer.reset().await?;
     sqlx::query(
         "INSERT INTO sync_state (consumer, last_seq) VALUES ($1, 0)
@@ -164,5 +205,32 @@ pub async fn reset(pool: &PgPool, indexer: &dyn SearchIndexer) -> Result<(), Sea
     .bind(indexer.consumer())
     .execute(pool)
     .await?;
+    let mut done = 0;
+    loop {
+        match pass(pool, indexer, type_key).await? {
+            Pass::Applied { rows, .. } => {
+                done += rows;
+                progress(done);
+            }
+            Pass::Idle => return Ok(()),
+            Pass::Busy => {
+                // Another worker is indexing: wait until it caught up.
+                if crate::sync::lag_of(pool, indexer.consumer()).await? == Some(0) {
+                    return Ok(());
+                }
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
+        }
+    }
+}
+
+/// Deletes the index and the worker's position. Running servers stop
+/// indexing into it (their worker finds no position) until they restart.
+pub async fn drop(pool: &PgPool, indexer: &dyn SearchIndexer) -> Result<(), SearchSyncError> {
+    indexer.drop_index().await?;
+    sqlx::query("DELETE FROM sync_state WHERE consumer = $1")
+        .bind(indexer.consumer())
+        .execute(pool)
+        .await?;
     Ok(())
 }

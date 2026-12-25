@@ -149,7 +149,7 @@ services:
 
   # Optional search engine: the `meilisearch` profile, with
   # OLOBASE_SEARCH=meilisearch. A derived index like QLever: the search worker
-  # fills it from PostgreSQL (`olobase search-reset` empties and refills it).
+  # fills it from PostgreSQL (`olobase search reindex` empties and refills it).
   meilisearch:
     profiles: [meilisearch]
     # Pinned to the version Olobase is tested with.

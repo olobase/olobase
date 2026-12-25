@@ -135,6 +135,12 @@ pub trait SearchIndexer: Send + Sync {
     fn delete<'a>(&'a self, ids: &'a [EntityId]) -> BoxFuture<'a, Result<(), ApiError>>;
     /// Empties the index and (re)creates its settings.
     fn reset(&self) -> BoxFuture<'_, Result<(), ApiError>>;
+    /// Deletes the index; nothing if it does not exist.
+    fn drop_index(&self) -> BoxFuture<'_, Result<(), ApiError>>;
+    /// Documents in the index; `None` if it does not exist.
+    fn count(&self) -> BoxFuture<'_, Result<Option<u64>, ApiError>>;
+    /// The engine and index, for messages: `meilisearch index olobase`.
+    fn describe(&self) -> String;
 }
 
 /// Items with one of the types: `$3` the type property, `$4` the type IDs

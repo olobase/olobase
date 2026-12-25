@@ -415,6 +415,54 @@ async fn opensearch_tolerates_typos() {
     }
 }
 
+/// `olobase search status|create|reindex|drop`: the same for every engine.
+/// The test's server and its search worker keep running meanwhile, so only
+/// the end state is checked.
+async fn index_commands(app: App) {
+    use olobase_server::search_sync;
+    app.seed().await; // two entities
+    for label in ["Smyrna", "Izmir", "Ankara"] {
+        create(&app, json!({"kind":"item","labels":{"en":label}})).await;
+    }
+    settle(&app).await;
+    let pool = sqlx::PgPool::connect(&app.db_url).await.unwrap();
+    let (_, indexer) = olobase_server::search_engine_for(&pool, &app.search);
+    let indexer = indexer.expect("an external engine");
+    let indexer = indexer.as_ref();
+
+    let s = search_sync::status(&pool, indexer).await.unwrap();
+    assert_eq!((s.documents, s.entities, s.lag), (Some(5), 5, Some(0)));
+
+    search_sync::drop(&pool, indexer).await.unwrap();
+    search_sync::create(&pool, indexer).await.unwrap();
+    let mut applied = 0;
+    search_sync::reindex(&pool, indexer, "instance_of", |n| applied += n)
+        .await
+        .unwrap();
+    let s = search_sync::status(&pool, indexer).await.unwrap();
+    assert_eq!(
+        (s.documents, s.lag),
+        (Some(5), Some(0)),
+        "applied {applied}"
+    );
+    assert_eq!(ids(&search(&app, "q=izmir").await).len(), 1);
+    pool.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn meilisearch_index_commands() {
+    if let Some(app) = app_meili().await {
+        index_commands(app).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn opensearch_index_commands() {
+    if let Some(app) = app_opensearch().await {
+        index_commands(app).await;
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn meilisearch_tolerates_typos() {
     if let Some(app) = app_meili().await {

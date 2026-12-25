@@ -353,6 +353,32 @@ impl SearchIndexer for OpenSearch {
         })
     }
 
+    fn drop_index(&self) -> BoxFuture<'_, Result<(), ApiError>> {
+        Box::pin(async move {
+            if self.exists().await? {
+                self.send(self.request(reqwest::Method::DELETE, &format!("/{}", self.index)))
+                    .await?;
+            }
+            Ok(())
+        })
+    }
+
+    fn count(&self) -> BoxFuture<'_, Result<Option<u64>, ApiError>> {
+        Box::pin(async move {
+            if !self.exists().await? {
+                return Ok(None);
+            }
+            let body = self
+                .send(self.request(reqwest::Method::GET, &format!("/{}/_count", self.index)))
+                .await?;
+            Ok(body["count"].as_u64())
+        })
+    }
+
+    fn describe(&self) -> String {
+        format!("opensearch index {} at {}", self.index, self.url)
+    }
+
     fn reset(&self) -> BoxFuture<'_, Result<(), ApiError>> {
         Box::pin(async move {
             if self.exists().await? {

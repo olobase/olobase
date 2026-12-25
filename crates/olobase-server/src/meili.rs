@@ -70,6 +70,10 @@ impl Meili {
     /// Meilisearch's message.
     async fn send(&self, req: reqwest::RequestBuilder) -> Result<Value, ApiError> {
         let res = req.send().await.map_err(unavailable)?;
+        self.send_response(res).await
+    }
+
+    async fn send_response(&self, res: reqwest::Response) -> Result<Value, ApiError> {
         let status = res.status();
         let body: Value = res.json().await.unwrap_or(Value::Null);
         if status.is_success() {
@@ -326,6 +330,50 @@ impl SearchIndexer for Meili {
             }
             Ok(())
         })
+    }
+
+    fn drop_index(&self) -> BoxFuture<'_, Result<(), ApiError>> {
+        Box::pin(async move {
+            let res = self
+                .request(reqwest::Method::DELETE, &format!("/indexes/{}", self.index))
+                .send()
+                .await
+                .map_err(unavailable)?;
+            if res.status() == reqwest::StatusCode::NOT_FOUND {
+                return Ok(());
+            }
+            let status = res.status();
+            let body: Value = res.json().await.unwrap_or(Value::Null);
+            if !status.is_success() {
+                return Err(ApiError::Unavailable(format!(
+                    "Meilisearch answered {status}: {}",
+                    body["message"].as_str().unwrap_or("no message")
+                )));
+            }
+            self.wait(body).await
+        })
+    }
+
+    fn count(&self) -> BoxFuture<'_, Result<Option<u64>, ApiError>> {
+        Box::pin(async move {
+            let res = self
+                .request(
+                    reqwest::Method::GET,
+                    &format!("/indexes/{}/stats", self.index),
+                )
+                .send()
+                .await
+                .map_err(unavailable)?;
+            if res.status() == reqwest::StatusCode::NOT_FOUND {
+                return Ok(None);
+            }
+            let body = self.send_response(res).await?;
+            Ok(body["numberOfDocuments"].as_u64())
+        })
+    }
+
+    fn describe(&self) -> String {
+        format!("meilisearch index {} at {}", self.index, self.url)
     }
 
     fn reset(&self) -> BoxFuture<'_, Result<(), ApiError>> {

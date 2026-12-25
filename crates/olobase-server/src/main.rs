@@ -11,7 +11,10 @@
 //!     olobase                  API server (+ sync worker if OLOBASE_QLEVER_TOKEN is set)
 //!     olobase sync             sync worker only, no HTTP
 //!     olobase sync-reset <seq> set the QLever position (0 = replay everything)
-//!     olobase search-reset     empty the search engine's index and refill it from PostgreSQL
+//!     olobase search status    the search index: engine, documents, entities, lag
+//!     olobase search create    create the search index and its settings (if missing)
+//!     olobase search reindex   empty the search index and fill it again from PostgreSQL
+//!     olobase search drop      delete the search index and the search worker's position
 //!     olobase dump             all entities as N-Quads on stdout, for a full rebuild
 //!     olobase admin-password   reads a password, prints its hash for OLOBASE_ADMIN_PASSWORD_HASH
 //!     olobase new-token <name> prints a new static token and its OLOBASE_TOKENS entry
@@ -21,7 +24,7 @@ use std::process::ExitCode;
 use olobase_server::config::Config;
 use tracing_subscriber::EnvFilter;
 
-const USAGE: &str = "usage: olobase [sync | sync-reset <seq> | search-reset | dump | admin-password | new-token <name>]";
+const USAGE: &str = "usage: olobase [sync | sync-reset <seq> | search status|create|reindex|drop | dump | admin-password | new-token <name>]";
 const MIN_PASSWORD: usize = 12;
 
 #[tokio::main]
@@ -69,7 +72,7 @@ async fn main() -> ExitCode {
                 return ExitCode::FAILURE;
             }
         },
-        ["search-reset"] => search_reset(config).await,
+        ["search", cmd @ ("status" | "create" | "reindex" | "drop")] => search(config, cmd).await,
         ["dump"] => dump(config).await,
         _ => {
             eprintln!("{USAGE}");
@@ -104,16 +107,67 @@ async fn sync_reset(config: Config, seq: i64) -> Res {
     Ok(())
 }
 
-async fn search_reset(config: Config) -> Res {
+/// `olobase search …`: the same commands for every search engine.
+async fn search(config: Config, cmd: &str) -> Res {
+    use olobase_server::search_sync;
     let pool = olobase_server::connect(&config).await?;
     let (_, indexer) = olobase_server::search_engine(&pool, &config);
     let Some(indexer) = indexer else {
-        return Err("OLOBASE_SEARCH is `postgres`: there is no separate index to reset".into());
+        if cmd == "status" {
+            println!("engine: postgres (searches PostgreSQL directly; no separate index)");
+            return Ok(());
+        }
+        return Err("OLOBASE_SEARCH is `postgres`: there is no separate index".into());
     };
-    olobase_server::search_sync::reset(&pool, indexer.as_ref()).await?;
-    eprintln!(
-        "search index emptied; the search worker of a running server refills it from PostgreSQL"
-    );
+    let indexer = indexer.as_ref();
+    match cmd {
+        "status" => {
+            let s = search_sync::status(&pool, indexer).await?;
+            let documents = match s.documents {
+                Some(n) => n.to_string(),
+                None => "- (no index: run `olobase search create`)".into(),
+            };
+            let lag = match s.lag {
+                Some(n) => n.to_string(),
+                None => "- (never indexed)".into(),
+            };
+            println!("engine:    {}", s.describe);
+            println!("documents: {documents}");
+            println!("entities:  {} (not deleted, in PostgreSQL)", s.entities);
+            println!("lag:       {lag}");
+            if s.documents.map(|d| d as i64) != Some(s.entities) && s.lag == Some(0) {
+                println!("documents and entities differ: run `olobase search reindex`");
+            }
+        }
+        "create" => {
+            search_sync::create(&pool, indexer).await?;
+            eprintln!(
+                "{} is ready; a running server's search worker fills it",
+                indexer.describe()
+            );
+        }
+        "reindex" => {
+            eprintln!("reindexing {} from PostgreSQL …", indexer.describe());
+            search_sync::reindex(&pool, indexer, &config.type_property, |n| {
+                eprintln!("  {n} changes applied");
+            })
+            .await?;
+            let s = search_sync::status(&pool, indexer).await?;
+            eprintln!(
+                "done: {} documents, {} entities",
+                s.documents.unwrap_or(0),
+                s.entities
+            );
+        }
+        "drop" => {
+            search_sync::drop(&pool, indexer).await?;
+            eprintln!(
+                "{} deleted; servers still configured for it stop indexing until restarted",
+                indexer.describe()
+            );
+        }
+        _ => unreachable!("matched above"),
+    }
     Ok(())
 }
 
