@@ -9,6 +9,7 @@ pub mod catalog;
 pub mod config;
 pub mod error;
 pub mod keys;
+pub mod oidc;
 pub mod proxy;
 pub mod qlever;
 pub mod search;
@@ -52,6 +53,8 @@ pub struct AppState {
     pub qlever: Option<Qlever>,
     /// `GET /search` (PostgreSQL in v0.1).
     pub search: Arc<dyn search::SearchIndex>,
+    /// OpenID Connect sign-in providers, managed by the admin.
+    pub oidc: Arc<oidc::Oidc>,
 }
 
 /// Connects to PostgreSQL and applies migrations.
@@ -96,14 +99,22 @@ pub async fn build_with_pool(pool: PgPool, config: &Config) -> Result<axum::Rout
             a.name.clone(),
         ))
     });
+    let oidc = oidc::Oidc::new();
+    oidc.reload(&pool).await?;
+    tokio::spawn(oidc::listen(pool.clone(), oidc.clone()));
+
+    // Each tries only tokens of its own shape: session tokens, JWTs, then
+    // static tokens.
     let mut authenticators: Vec<Box<dyn Authenticator>> = Vec::new();
     if let Some(a) = &admin {
         authenticators.push(Box::new(a.clone()));
     }
+    authenticators.push(Box::new(oidc.clone()));
     authenticators.push(Box::new(StaticTokens::new(config.tokens.clone())));
 
     let state = Arc::new(AppState {
         search: Arc::new(search::PgSearch { pool: pool.clone() }),
+        oidc,
         pool,
         catalog,
         auth: Arc::new(Chain(authenticators)),

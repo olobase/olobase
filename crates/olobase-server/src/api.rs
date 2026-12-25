@@ -28,6 +28,16 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/health", get(health))
         .route("/auth/login", post(login))
         .route("/auth/whoami", get(whoami))
+        .route("/auth/config", get(auth_config))
+        .route(
+            "/admin/oidc-providers",
+            get(list_providers).post(create_provider),
+        )
+        .route("/admin/oidc-providers/test", post(test_provider))
+        .route(
+            "/admin/oidc-providers/{id}",
+            axum::routing::put(update_provider).delete(delete_provider),
+        )
         .route("/entities", post(create).get(list))
         .route("/entities/delete-all", post(delete_all))
         .route("/entities/{id}", get(read).put(update).delete(delete))
@@ -227,7 +237,215 @@ async fn whoami(
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
     let actor = require_actor(&state, &headers)?;
-    Ok(Json(json!({ "id": actor.id, "name": actor.name })).into_response())
+    let admin = actor.id == crate::auth::ADMIN_USER;
+    Ok(Json(json!({ "id": actor.id, "name": actor.name, "admin": admin })).into_response())
+}
+
+/// The built-in admin, or an error: managing sign-in providers is theirs
+/// alone, since whoever adds a provider decides who can write.
+fn require_admin(state: &AppState, headers: &HeaderMap) -> Result<Actor, ApiError> {
+    let actor = require_actor(state, headers)?;
+    if actor.id == crate::auth::ADMIN_USER {
+        Ok(actor)
+    } else {
+        Err(ApiError::AdminOnly)
+    }
+}
+
+/// `GET /auth/config`: how to sign in here, for clients such as the panel.
+/// Public: only what a sign-in page shows.
+async fn auth_config(State(state): State<Arc<AppState>>) -> Result<Response, ApiError> {
+    let rows: Vec<crate::oidc::Provider> =
+        sqlx::query_as("SELECT * FROM oidc_provider WHERE enabled ORDER BY name")
+            .fetch_all(&state.pool)
+            .await?;
+    let oidc: Vec<_> = rows
+        .iter()
+        .map(|p| {
+            json!({ "id": p.id, "name": p.name, "issuer": p.issuer,
+                    "client_id": p.client_id, "scopes": p.scopes })
+        })
+        .collect();
+    Ok(Json(json!({ "password_login": state.admin.is_some(), "oidc": oidc })).into_response())
+}
+
+/// `GET /admin/oidc-providers`: every provider, with the state of its keys
+/// (`null` for disabled ones).
+async fn list_providers(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    require_admin(&state, &headers)?;
+    let rows: Vec<crate::oidc::Provider> =
+        sqlx::query_as("SELECT * FROM oidc_provider ORDER BY name")
+            .fetch_all(&state.pool)
+            .await?;
+    let status = state.oidc.status();
+    let list: Vec<_> = rows
+        .into_iter()
+        .map(|p| {
+            let keys = p.enabled.then(|| status.get(&p.issuer).cloned()).flatten();
+            let mut v = json!(p);
+            v["keys"] = json!(keys);
+            v
+        })
+        .collect();
+    Ok(Json(json!({ "providers": list })).into_response())
+}
+
+/// Checks a provider before it is saved: its settings, and that its
+/// discovery document and keys can be fetched (enabled providers only).
+async fn checked_provider(
+    state: &AppState,
+    id: uuid::Uuid,
+    body: &Bytes,
+) -> Result<crate::oidc::Provider, ApiError> {
+    let input: crate::oidc::ProviderInput = serde_json::from_slice(body)
+        .map_err(|e| ApiError::BadRequest(format!("invalid request body: {e}")))?;
+    let p = input.into_provider(id).map_err(|errors| {
+        ApiError::Validation(
+            errors
+                .into_iter()
+                .map(|(field, message)| ValidationError {
+                    path: field.into(),
+                    statement_id: None,
+                    code: "invalid_value",
+                    message,
+                    params: Default::default(),
+                })
+                .collect(),
+        )
+    })?;
+    if p.enabled {
+        state
+            .oidc
+            .fetch_keys(&p.issuer)
+            .await
+            .map_err(|e| ApiError::violation("issuer", "provider_unreachable", e))?;
+    }
+    Ok(p)
+}
+
+/// Stores a provider and tells every server copy.
+async fn save_provider(
+    state: &AppState,
+    p: &crate::oidc::Provider,
+    insert: bool,
+) -> Result<bool, ApiError> {
+    let sql = if insert {
+        "INSERT INTO oidc_provider
+           (id, name, issuer, audience, client_id, scopes, id_claim, name_claim, enabled)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)"
+    } else {
+        "UPDATE oidc_provider SET name = $2, issuer = $3, audience = $4, client_id = $5,
+           scopes = $6, id_claim = $7, name_claim = $8, enabled = $9, updated_at = now()
+         WHERE id = $1"
+    };
+    let mut tx = state.pool.begin().await?;
+    let done = sqlx::query(sql)
+        .bind(p.id)
+        .bind(&p.name)
+        .bind(&p.issuer)
+        .bind(&p.audience)
+        .bind(&p.client_id)
+        .bind(&p.scopes)
+        .bind(&p.id_claim)
+        .bind(&p.name_claim)
+        .bind(p.enabled)
+        .execute(&mut *tx)
+        .await;
+    let done = match done {
+        Ok(r) => r.rows_affected() > 0,
+        Err(sqlx::Error::Database(e)) if e.is_unique_violation() => {
+            return Err(ApiError::violation(
+                "issuer",
+                "duplicate_issuer",
+                "another provider has this issuer",
+            ));
+        }
+        Err(e) => return Err(e.into()),
+    };
+    notify_oidc(&mut tx).await?;
+    tx.commit().await?;
+    state.oidc.reload(&state.pool).await?;
+    Ok(done)
+}
+
+async fn notify_oidc(tx: &mut sqlx::Transaction<'_, sqlx::Postgres>) -> Result<(), ApiError> {
+    sqlx::query("SELECT pg_notify($1, '')")
+        .bind(crate::oidc::CHANNEL)
+        .execute(&mut **tx)
+        .await?;
+    Ok(())
+}
+
+/// `POST /admin/oidc-providers`.
+async fn create_provider(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Response, ApiError> {
+    require_admin(&state, &headers)?;
+    let p = checked_provider(&state, uuid::Uuid::new_v4(), &body).await?;
+    save_provider(&state, &p, true).await?;
+    Ok((StatusCode::CREATED, Json(json!(p))).into_response())
+}
+
+/// `PUT /admin/oidc-providers/{id}`.
+async fn update_provider(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<uuid::Uuid>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Response, ApiError> {
+    require_admin(&state, &headers)?;
+    let p = checked_provider(&state, id, &body).await?;
+    if !save_provider(&state, &p, false).await? {
+        return Err(ApiError::NotFound(format!("provider {id}")));
+    }
+    Ok(Json(json!(p)).into_response())
+}
+
+/// `DELETE /admin/oidc-providers/{id}`: its tokens stop working at once.
+async fn delete_provider(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<uuid::Uuid>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    require_admin(&state, &headers)?;
+    let mut tx = state.pool.begin().await?;
+    let n = sqlx::query("DELETE FROM oidc_provider WHERE id = $1")
+        .bind(id)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+    if n == 0 {
+        return Err(ApiError::NotFound(format!("provider {id}")));
+    }
+    notify_oidc(&mut tx).await?;
+    tx.commit().await?;
+    state.oidc.reload(&state.pool).await?;
+    Ok(StatusCode::NO_CONTENT.into_response())
+}
+
+/// `POST /admin/oidc-providers/test` `{ "issuer" }`: can the provider's
+/// discovery document and keys be fetched? Saves nothing.
+async fn test_provider(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(body): Json<serde_json::Value>,
+) -> Result<Response, ApiError> {
+    require_admin(&state, &headers)?;
+    let issuer = body["issuer"]
+        .as_str()
+        .ok_or_else(|| ApiError::BadRequest("expected `{ \"issuer\": … }`".into()))?
+        .trim();
+    crate::oidc::check_issuer(issuer).map_err(ApiError::BadRequest)?;
+    Ok(Json(match state.oidc.fetch_keys(issuer).await {
+        Ok(keys) => json!({ "ok": true, "keys": keys.keys.len() }),
+        Err(e) => json!({ "ok": false, "error": e }),
+    })
+    .into_response())
 }
 
 async fn health(State(state): State<Arc<AppState>>) -> Response {

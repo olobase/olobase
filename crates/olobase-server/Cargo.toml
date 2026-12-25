@@ -28,5 +28,8 @@ thiserror.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 reqwest.workspace = true
+jsonwebtoken.workspace = true
 
 [dev-dependencies]
+# Tests sign tokens with a PEM key.
+jsonwebtoken = { workspace = true, features = ["use_pem"] }

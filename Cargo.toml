@@ -25,6 +25,9 @@ hmac = "0.12"
 sha2 = "0.10"
 tower-http = { version = "0.6", features = ["trace", "cors", "set-header"] }
 sqlx = { version = "0.8", default-features = false, features = ["postgres", "runtime-tokio", "migrate", "json", "chrono", "uuid", "macros"] }
-reqwest = { version = "0.12", default-features = false, features = ["json"] }
+# `rustls-tls`: OIDC providers are on https (QLever is usually plain http).
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+# Verifies OIDC access tokens (JWT, RS256/ES256) with the provider's keys (JWKS).
+jsonwebtoken = { version = "12", default-features = false, features = ["aws_lc_rs"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }

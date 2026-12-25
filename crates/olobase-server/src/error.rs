@@ -23,6 +23,9 @@ pub enum ApiError {
     /// 429: too many failed logins from this address.
     #[error("too many failed attempts; try again in {0} seconds")]
     TooManyAttempts(u64),
+    /// 403: signed in, but this needs the built-in admin.
+    #[error("only the built-in admin account may do this")]
+    AdminOnly,
     /// 404: no admin password is configured.
     #[error("password login is not enabled on this server")]
     LoginDisabled,
@@ -127,6 +130,10 @@ impl IntoResponse for ApiError {
             ApiError::TooManyAttempts(secs) => (
                 StatusCode::TOO_MANY_REQUESTS,
                 json!({ "code": "too_many_attempts", "message": message, "retry_after": secs }),
+            ),
+            ApiError::AdminOnly => (
+                StatusCode::FORBIDDEN,
+                json!({ "code": "admin_only", "message": message }),
             ),
             ApiError::LoginDisabled => (
                 StatusCode::NOT_FOUND,

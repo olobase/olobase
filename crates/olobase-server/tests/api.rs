@@ -1733,3 +1733,226 @@ async fn search_by_type() {
     let (s, _) = app.get("/search?q=ada&type=P1").await;
     assert_eq!(s, StatusCode::BAD_REQUEST);
 }
+
+// ---------------------------------------------------------------------------
+// OpenID Connect
+// ---------------------------------------------------------------------------
+
+/// The fake provider's signing key (P-256) and its public coordinates.
+const OIDC_KEY: &str = "-----BEGIN PRIVATE KEY-----
+MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgKRAq/IE3TeBjG0tW
+R9EBuKnnWONz3RI87d3zl2hymRuhRANCAAQhE/BXua0M5VH1tBq5kzugXu+/IZe6
++q/uoWElgFFE6pCHSRpSJLLQa8YP/BIZSz9MmMIQSDqfXR9dw9mEGdbP
+-----END PRIVATE KEY-----";
+const OIDC_X: &str = "IRPwV7mtDOVR9bQauZM7oF7vvyGXuvqv7qFhJYBRROo";
+const OIDC_Y: &str = "kIdJGlIkstBrxg_8EhlLP0yYwhBIOp9dH13D2YQZ1s8";
+/// Another key, unknown to the provider.
+const OTHER_KEY: &str = "-----BEGIN PRIVATE KEY-----
+MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgggy3GgXRQq8Gf+HL
+szC7X5ZGLtdQpVe8RYO5e6VYkk+hRANCAAQzXzNbLWJzVgCridDdVqIBTGP3Rfi9
+xxD4JZRJGlFyNk8QcETxk/I4J9Dr8JPQ5aNdXtewwxz7ZwigEFXTFQaK
+-----END PRIVATE KEY-----";
+
+/// Serves a discovery document and keys; returns the issuer.
+async fn fake_provider() -> String {
+    use axum::{Json, Router, routing::get};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let issuer = format!("http://{}", listener.local_addr().unwrap());
+    let doc = json!({ "issuer": issuer, "jwks_uri": format!("{issuer}/keys") });
+    let keys = json!({ "keys": [{ "kty": "EC", "crv": "P-256", "kid": "k1", "use": "sig",
+                                   "alg": "ES256", "x": OIDC_X, "y": OIDC_Y }] });
+    let router = Router::new()
+        .route(
+            "/.well-known/openid-configuration",
+            get(move || async move { Json(doc) }),
+        )
+        .route("/keys", get(move || async move { Json(keys) }));
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    issuer
+}
+
+fn jwt(key: &str, kid: &str, claims: Value) -> String {
+    let mut header = jsonwebtoken::Header::new(jsonwebtoken::Algorithm::ES256);
+    header.kid = Some(kid.into());
+    let key = jsonwebtoken::EncodingKey::from_ec_pem(key.as_bytes()).unwrap();
+    jsonwebtoken::encode(&header, &claims, &key).unwrap()
+}
+
+fn now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+}
+
+#[tokio::test]
+async fn oidc_providers_and_tokens() {
+    let Some(app) = app().await else { return };
+    let issuer = fake_provider().await;
+    let r = app
+        .http
+        .post(format!("{}/auth/login", app.url))
+        .json(&json!({ "username": "admin", "password": ADMIN_PASSWORD }))
+        .send()
+        .await
+        .unwrap();
+    let admin = r.json::<Value>().await.unwrap()["token"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let send = |method: reqwest::Method, path: &str, token: &str, body: Option<Value>| {
+        let mut req = app
+            .http
+            .request(method, format!("{}{path}", app.url))
+            .bearer_auth(token);
+        if let Some(b) = body {
+            req = req.json(&b);
+        }
+        async move {
+            let r = req.send().await.unwrap();
+            let status = r.status();
+            (status, r.json::<Value>().await.unwrap_or(Value::Null))
+        }
+    };
+    let provider = json!({ "name": "Test IdP", "issuer": issuer, "audience": "olobase",
+                           "client_id": "olobase-panel" });
+    let post = reqwest::Method::POST;
+
+    // Only the built-in admin manages providers.
+    let (s, b) = send(
+        post.clone(),
+        "/admin/oidc-providers",
+        TOKEN,
+        Some(provider.clone()),
+    )
+    .await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "{b}");
+    assert_eq!(b["error"]["code"], "admin_only");
+
+    // An unreachable provider is refused with the reason.
+    let mut bad = provider.clone();
+    bad["issuer"] = json!("http://127.0.0.1:1");
+    let (s, b) = send(post.clone(), "/admin/oidc-providers", &admin, Some(bad)).await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{b}");
+    assert_eq!(b["error"]["violations"][0]["code"], "provider_unreachable");
+
+    let (s, b) = send(
+        post.clone(),
+        "/admin/oidc-providers",
+        &admin,
+        Some(provider.clone()),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+    let id = b["id"].as_str().unwrap().to_owned();
+    assert_eq!(b["scopes"], "openid profile email");
+    let (s, b) = send(
+        post.clone(),
+        "/admin/oidc-providers",
+        &admin,
+        Some(provider.clone()),
+    )
+    .await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{b}");
+    assert_eq!(b["error"]["violations"][0]["code"], "duplicate_issuer");
+
+    let (s, b) = send(reqwest::Method::GET, "/admin/oidc-providers", &admin, None).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert_eq!(b["providers"][0]["keys"]["keys"], 1, "{b}");
+    let (_, cfg) = app.get("/auth/config").await;
+    assert_eq!(cfg["password_login"], true);
+    assert_eq!(cfg["oidc"][0]["client_id"], "olobase-panel");
+    assert!(cfg["oidc"][0].get("audience").is_none());
+
+    let (s, b) = send(
+        post.clone(),
+        "/admin/oidc-providers/test",
+        &admin,
+        Some(json!({ "issuer": issuer })),
+    )
+    .await;
+    assert_eq!(
+        (s, b["ok"].clone(), b["keys"].clone()),
+        (StatusCode::OK, json!(true), json!(1))
+    );
+
+    // A valid token writes; the revision names the person.
+    let claims = |aud: &str, exp: u64| {
+        json!({ "iss": issuer, "aud": aud, "exp": exp, "sub": "u42",
+                "name": "Ayşe Yılmaz", "preferred_username": "ayse" })
+    };
+    let good = jwt(OIDC_KEY, "k1", claims("olobase", now() + 300));
+    let (s, b) = send(reqwest::Method::GET, "/auth/whoami", &good, None).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    let host = issuer.trim_start_matches("http://");
+    assert_eq!(b["id"], format!("oidc:{host}:u42"));
+    assert_eq!(b["name"], "Ayşe Yılmaz");
+    assert_eq!(b["admin"], false);
+    let (s, b) = send(
+        post.clone(),
+        "/entities",
+        &good,
+        Some(json!({"kind":"item","labels":{"en":"Ada"}})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+    let item = b["id"].as_str().unwrap().to_owned();
+    let (_, h) = app.get(&format!("/entities/{item}/history")).await;
+    assert_eq!(h["revisions"][0]["author"], format!("oidc:{host}:u42"));
+    assert_eq!(h["revisions"][0]["author_name"], "Ayşe Yılmaz");
+
+    // An OIDC user is not the admin.
+    let (s, _) = send(reqwest::Method::GET, "/admin/oidc-providers", &good, None).await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+
+    // Refused: expired, wrong audience, wrong key, unknown key, unknown issuer.
+    let refused = [
+        jwt(OIDC_KEY, "k1", claims("olobase", now() - 3600)),
+        jwt(OIDC_KEY, "k1", claims("someone-else", now() + 300)),
+        jwt(OTHER_KEY, "k1", claims("olobase", now() + 300)),
+        jwt(OIDC_KEY, "k9", claims("olobase", now() + 300)),
+        jwt(
+            OIDC_KEY,
+            "k1",
+            json!({ "iss": "https://elsewhere.example.org", "aud": "olobase",
+                                    "exp": now() + 300, "sub": "u42" }),
+        ),
+    ];
+    for t in &refused {
+        let (s, b) = send(reqwest::Method::GET, "/auth/whoami", t, None).await;
+        assert_eq!(s, StatusCode::UNAUTHORIZED, "{b}");
+    }
+
+    // Disabled: its tokens stop working, and it leaves the public list.
+    let mut off = provider.clone();
+    off["enabled"] = json!(false);
+    let (s, b) = send(
+        reqwest::Method::PUT,
+        &format!("/admin/oidc-providers/{id}"),
+        &admin,
+        Some(off),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    let (s, _) = send(reqwest::Method::GET, "/auth/whoami", &good, None).await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED);
+    let (_, cfg) = app.get("/auth/config").await;
+    assert_eq!(cfg["oidc"].as_array().unwrap().len(), 0);
+
+    let (s, _) = send(
+        reqwest::Method::DELETE,
+        &format!("/admin/oidc-providers/{id}"),
+        &admin,
+        None,
+    )
+    .await;
+    assert_eq!(s, StatusCode::NO_CONTENT);
+    let (s, _) = send(
+        reqwest::Method::DELETE,
+        &format!("/admin/oidc-providers/{id}"),
+        &admin,
+        None,
+    )
+    .await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+}
