@@ -47,6 +47,12 @@ pub struct Namespaces {
     pub statement: String,
     /// `obno:` `{BASE}/prop/novalue/`
     pub novalue: String,
+    /// `obvn:` `{BASE}/prop/value-node/`: statement → value node (quantities)
+    pub value_node: String,
+    /// `obqn:` `{BASE}/prop/qualifier-node/`
+    pub qualifier_node: String,
+    /// `obrn:` `{BASE}/prop/reference-node/`
+    pub reference_node: String,
 }
 
 impl Namespaces {
@@ -62,6 +68,9 @@ impl Namespaces {
             reference: format!("{base}/prop/reference/"),
             statement: format!("{base}/statement/"),
             novalue: format!("{base}/prop/novalue/"),
+            value_node: format!("{base}/prop/value-node/"),
+            qualifier_node: format!("{base}/prop/qualifier-node/"),
+            reference_node: format!("{base}/prop/reference-node/"),
         }
     }
 
@@ -78,6 +87,9 @@ impl Namespaces {
             ("obr", self.reference.as_str()),
             ("obs", self.statement.as_str()),
             ("obno", self.novalue.as_str()),
+            ("obvn", self.value_node.as_str()),
+            ("obqn", self.qualifier_node.as_str()),
+            ("obrn", self.reference_node.as_str()),
             ("rdf", RDF),
             ("rdfs", RDFS),
             ("xsd", XSD),
@@ -360,12 +372,14 @@ impl Gen<'_> {
         self.add(node, &format!("{OB}rank"), Term::iri(format!("{OB}{rank}")));
 
         let value_pred = format!("{}{property}", ns.value);
-        self.snak(node, &value_pred, property, &s.value, "v");
+        let node_pred = format!("{}{property}", ns.value_node);
+        self.snak(node, (&value_pred, &node_pred), property, &s.value, "v");
 
         for (q, values) in &s.qualifiers {
             let pred = format!("{}{q}", ns.qualifier);
+            let node_pred = format!("{}{q}", ns.qualifier_node);
             for (i, v) in values.iter().enumerate() {
-                self.snak(node, &pred, *q, v, &format!("q{q}x{i}"));
+                self.snak(node, (&pred, &node_pred), *q, v, &format!("q{q}x{i}"));
             }
         }
         for (r, reference) in s.references.iter().enumerate() {
@@ -373,19 +387,27 @@ impl Gen<'_> {
             self.add(node, &format!("{OB}reference"), ref_node.clone());
             for (p, values) in reference {
                 let pred = format!("{}{p}", ns.reference);
+                let node_pred = format!("{}{p}", ns.reference_node);
                 for (i, v) in values.iter().enumerate() {
-                    self.snak(&ref_node, &pred, *p, v, &format!("r{r}p{p}x{i}"));
+                    self.snak(
+                        &ref_node,
+                        (&pred, &node_pred),
+                        *p,
+                        v,
+                        &format!("r{r}p{p}x{i}"),
+                    );
                 }
             }
         }
     }
 
     /// One value position: a value, an unknown value (blank node) or "no
-    /// value" (`subject a obno:P`).
+    /// value" (`subject a obno:P`). `predicates` are the simple-value
+    /// predicate (`obv:P5`) and the value-node predicate (`obvn:P5`).
     fn snak(
         &mut self,
         subject: &Term,
-        predicate: &str,
+        (predicate, node_predicate): (&str, &str),
         property: PropertyId,
         snak: &SnakValue,
         tag: &str,
@@ -394,6 +416,14 @@ impl Gen<'_> {
             SnakValue::Value(v) => {
                 let object = self.value(v);
                 self.add(subject, predicate, object);
+                if let Value::Quantity { .. } = v {
+                    let node = match subject {
+                        Term::Blank(b) => Term::Blank(format!("{b}{tag}n")),
+                        _ => self.blank(subject, &format!("{tag}n")),
+                    };
+                    self.add(subject, node_predicate, node.clone());
+                    self.value_node(&node, v);
+                }
             }
             SnakValue::SomeValue => {
                 let blank = match subject {
@@ -406,6 +436,35 @@ impl Gen<'_> {
                 let class = format!("{}{property}", self.ctx.ns.novalue);
                 self.add(subject, &format!("{RDF}type"), Term::iri(class));
             }
+        }
+    }
+
+    /// The full value of a quantity: amount, unit and bounds, which the
+    /// simple value (a plain decimal) leaves out.
+    fn value_node(&mut self, node: &Term, v: &Value) {
+        let Value::Quantity {
+            amount,
+            unit,
+            bounds,
+        } = v
+        else {
+            return;
+        };
+        let ns_entity = |id: ItemId| Term::iri(self.ctx.ns.entity_iri(id));
+        let unit = unit.map(ns_entity);
+        self.add(
+            node,
+            &format!("{RDF}type"),
+            Term::iri(format!("{OB}QuantityValue")),
+        );
+        let dec = |d: &rust_decimal::Decimal| Term::typed(d.normalize().to_string(), "decimal");
+        self.add(node, &format!("{OB}amount"), dec(amount));
+        if let Some(u) = unit {
+            self.add(node, &format!("{OB}unit"), u);
+        }
+        if let Some(b) = bounds {
+            self.add(node, &format!("{OB}lowerBound"), dec(&b.lower));
+            self.add(node, &format!("{OB}upperBound"), dec(&b.upper));
         }
     }
 

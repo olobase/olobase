@@ -18,6 +18,36 @@ struct App {
     http: reqwest::Client,
     /// The test's own database, for setting up states the API cannot make.
     db_url: String,
+    /// The server the database lives on, and its name: dropped at the end.
+    admin_url: String,
+    db_name: String,
+}
+
+impl Drop for App {
+    fn drop(&mut self) {
+        drop_database(&self.admin_url, &self.db_name);
+    }
+}
+
+/// Drops a test database. Runs on its own thread and runtime, because
+/// `Drop` cannot await; `FORCE` closes the test server's connections.
+fn drop_database(admin_url: &str, name: &str) {
+    let (url, sql) = (
+        admin_url.to_owned(),
+        format!("DROP DATABASE IF EXISTS {name} WITH (FORCE)"),
+    );
+    let _ = std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            if let Ok(mut conn) = PgConnection::connect(&url).await {
+                let _ = conn.execute(sql.as_str()).await;
+            }
+        });
+    })
+    .join();
 }
 
 impl App {
@@ -134,6 +164,8 @@ async fn app_with(create_properties: bool) -> Option<App> {
         url: format!("http://{addr}"),
         http: reqwest::Client::new(),
         db_url,
+        admin_url,
+        db_name: name,
     })
 }
 

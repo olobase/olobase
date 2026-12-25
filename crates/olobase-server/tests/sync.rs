@@ -25,6 +25,42 @@ struct Env {
     pool: PgPool,
     qlever: Qlever,
     base: String,
+    /// Cleanup at the end: the database (on this server) and the graphs the
+    /// test wrote to QLever (all under `base`).
+    admin_url: String,
+    db_name: String,
+    qlever_url: String,
+    qlever_token: String,
+}
+
+impl Drop for Env {
+    fn drop(&mut self) {
+        let drop_db = format!("DROP DATABASE IF EXISTS {} WITH (FORCE)", self.db_name);
+        let clear = format!(
+            "DELETE {{ GRAPH ?g {{ ?s ?p ?o }} }} WHERE {{ GRAPH ?g {{ ?s ?p ?o }} FILTER(STRSTARTS(STR(?g), \"{}/\")) }}",
+            self.base
+        );
+        let (url, qurl, qtoken) = (
+            self.admin_url.clone(),
+            self.qlever_url.clone(),
+            self.qlever_token.clone(),
+        );
+        let _ = std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            rt.block_on(async {
+                let _ = Qlever::new(&qurl, Some(qtoken), Duration::from_secs(30))
+                    .update(&clear)
+                    .await;
+                if let Ok(mut conn) = PgConnection::connect(&url).await {
+                    let _ = conn.execute(drop_db.as_str()).await;
+                }
+            });
+        })
+        .join();
+    }
 }
 
 impl Env {
@@ -126,8 +162,12 @@ async fn env() -> Option<Env> {
         url: format!("http://{addr}"),
         http: reqwest::Client::new(),
         pool,
-        qlever: Qlever::new(&qurl, Some(qtoken), Duration::from_secs(30)),
+        qlever: Qlever::new(&qurl, Some(qtoken.clone()), Duration::from_secs(30)),
         base,
+        admin_url,
+        db_name: name,
+        qlever_url: qurl,
+        qlever_token: qtoken,
     })
 }
 

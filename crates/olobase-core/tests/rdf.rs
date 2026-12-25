@@ -407,3 +407,63 @@ fn jsonld_is_compact_and_complete() {
         .sum();
     assert_eq!(count, triples.len());
 }
+
+#[test]
+fn quantity_value_nodes() {
+    let e = entity(json!({
+        "id": "E7", "rev": 1, "kind": "item",
+        "statements": {
+            "P9": [{
+                "id": S1, "rank": "normal",
+                "value": { "type": "quantity", "amount": "1.50", "unit": "E9",
+                           "bounds": { "lower": "1.45", "upper": "1.55" } },
+                "qualifiers": { "P8": [{ "type": "quantity", "amount": "3" }] },
+                "references": [{ "P7": [{ "type": "quantity", "amount": "-2.0", "unit": "E10" }] }]
+            }]
+        }
+    }));
+    let out = nt(&e);
+    let st = format!("<{BASE}/statement/{S1}>");
+    let node = format!("_:s{}vn", S1.replace('-', ""));
+    let xsd = "http://www.w3.org/2001/XMLSchema#";
+    let ob = "https://olobase.org/ns#";
+    assert_has(
+        &out,
+        &[
+            // The simple value stays a plain decimal; obd: too.
+            &format!("{st} <{BASE}/prop/value/P9> \"1.5\"^^<{xsd}decimal> ."),
+            &format!("<{BASE}/entity/E7> <{BASE}/prop/direct/P9> \"1.5\"^^<{xsd}decimal> ."),
+            &format!("{st} <{BASE}/prop/value-node/P9> {node} ."),
+            &format!(
+                "{node} <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <{ob}QuantityValue> ."
+            ),
+            &format!("{node} <{ob}amount> \"1.5\"^^<{xsd}decimal> ."),
+            &format!("{node} <{ob}unit> <{BASE}/entity/E9> ."),
+            &format!("{node} <{ob}lowerBound> \"1.45\"^^<{xsd}decimal> ."),
+            &format!("{node} <{ob}upperBound> \"1.55\"^^<{xsd}decimal> ."),
+        ],
+    );
+    // Qualifier and reference quantities get nodes of their own.
+    assert!(
+        out.contains(&format!("{st} <{BASE}/prop/qualifier-node/P8> _:")),
+        "{out}"
+    );
+    assert!(
+        out.contains(&format!("<{BASE}/prop/reference-node/P7> _:")),
+        "{out}"
+    );
+    assert!(
+        out.contains(&format!("<{ob}unit> <{BASE}/entity/E10> .")),
+        "{out}"
+    );
+    // A quantity without unit or bounds: amount only.
+    assert_eq!(out.matches(&format!("<{ob}unit>")).count(), 2, "{out}");
+    assert_eq!(
+        out.matches(&format!("<{ob}lowerBound>")).count(),
+        1,
+        "{out}"
+    );
+    // Non-quantity values get no node.
+    let plain = nt(&ada());
+    assert_lacks(&plain, "value-node");
+}
