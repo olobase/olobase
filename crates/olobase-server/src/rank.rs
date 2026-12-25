@@ -13,7 +13,7 @@ use olobase_core::lang::normalize;
 use olobase_core::{EntityId, LangTag};
 use serde_json::Value;
 
-use crate::search::{Match, SearchHit};
+use crate::search::{Facet, FacetCounts, Match, SearchHit, SearchQuery, top};
 
 /// The normalized query texts: one per distinct case folding of the
 /// language chain plus `en`, and the one to send to the engine (the first
@@ -134,6 +134,35 @@ fn levenshtein(a: &str, b: &str) -> usize {
         }
     }
     row[b.len()]
+}
+
+/// Facet counts over candidates (engine documents with `kind` and `types`),
+/// for when the engine's own counts cannot be used.
+pub fn local_facets(q: &SearchQuery, docs: &[&Value]) -> FacetCounts {
+    let count = |field: &str| {
+        let mut counts: Vec<(String, u64)> = Vec::new();
+        for d in docs {
+            let values: Vec<String> = match &d[field] {
+                Value::String(s) => vec![s.clone()],
+                Value::Array(a) => a
+                    .iter()
+                    .filter_map(|v| v.as_str().map(str::to_owned))
+                    .collect(),
+                _ => Vec::new(),
+            };
+            for v in values {
+                match counts.iter_mut().find(|(x, _)| *x == v) {
+                    Some(e) => e.1 += 1,
+                    None => counts.push((v, 1)),
+                }
+            }
+        }
+        top(counts)
+    };
+    FacetCounts {
+        kind: q.facets.contains(&Facet::Kind).then(|| count("kind")),
+        types: q.facets.contains(&Facet::Type).then(|| count("types")),
+    }
 }
 
 /// Orders the candidates (in the engine's order) and returns one page.

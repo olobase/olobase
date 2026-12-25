@@ -19,7 +19,10 @@ use olobase_core::{EntityId, EntityKind, SearchDoc};
 use serde_json::{Value, json};
 
 use crate::error::ApiError;
-use crate::search::{BoxFuture, SearchIndex, SearchIndexer, SearchQuery, SearchResults};
+use crate::search::{
+    BoxFuture, Facet, FacetCounts, SearchIndex, SearchIndexer, SearchQuery, SearchResults, Total,
+    top,
+};
 
 /// Candidates ordered by the adapter per search (and Meilisearch's
 /// `maxTotalHits`): pages beyond it are empty.
@@ -184,6 +187,35 @@ fn hint(hit: &Value) -> Option<crate::rank::Hint> {
         })
 }
 
+fn facet_fields(q: &SearchQuery) -> Vec<&'static str> {
+    q.facets
+        .iter()
+        .map(|f| match f {
+            Facet::Kind => "kind",
+            Facet::Type => "types",
+        })
+        .collect()
+}
+
+/// `facetDistribution` (`{"kind": {"item": 3}}`) as facet counts.
+fn facet_counts(q: &SearchQuery, dist: &Value) -> FacetCounts {
+    let list = |field: &str| {
+        let counts = dist[field]
+            .as_object()
+            .map(|m| {
+                m.iter()
+                    .map(|(k, v)| (k.clone(), v.as_u64().unwrap_or(0)))
+                    .collect()
+            })
+            .unwrap_or_default();
+        top(counts)
+    };
+    FacetCounts {
+        kind: q.facets.contains(&Facet::Kind).then(|| list("kind")),
+        types: q.facets.contains(&Facet::Type).then(|| list("types")),
+    }
+}
+
 impl SearchIndex for Meili {
     fn search<'a>(&'a self, q: &'a SearchQuery) -> BoxFuture<'a, Result<SearchResults, ApiError>> {
         Box::pin(async move {
@@ -193,6 +225,7 @@ impl SearchIndex for Meili {
                 return Ok(SearchResults {
                     hits: Vec::new(),
                     total: None,
+                    facets: Default::default(),
                 });
             }
             let window = (q.offset + q.limit).max(MIN_WINDOW);
@@ -207,25 +240,43 @@ impl SearchIndex for Meili {
                         "limit": window,
                         "offset": 0,
                         "filter": filter(q),
-                        "attributesToRetrieve": ["id", "labels", "aliases"],
+                        "attributesToRetrieve": ["id", "kind", "types", "labels", "aliases"],
                         "showMatchesPosition": true,
+                        "facets": facet_fields(q),
                     })),
                 )
                 .await?;
-            let total = res["estimatedTotalHits"].as_u64();
-            let hits = res["hits"].as_array().cloned().unwrap_or_default();
-            let candidates = hits.iter().filter_map(|h| {
+            let searchable = crate::rank::searchable(text);
+            let found = res["hits"].as_array().cloned().unwrap_or_default();
+            let candidates = found.iter().filter_map(|h| {
                 let id = h["id"].as_str()?.parse::<EntityId>().ok()?;
                 Some((id, h, hint(h)))
             });
-            let hits = crate::rank::order(
-                candidates,
-                &queries,
-                crate::rank::searchable(text),
-                q.offset,
-                q.limit,
-            );
-            Ok(SearchResults { hits, total })
+            let hits = crate::rank::order(candidates, &queries, searchable, q.offset, q.limit);
+            let (total, facets) = if searchable {
+                let total = res["estimatedTotalHits"].as_u64().map(|value| Total {
+                    value,
+                    exact: false,
+                });
+                (total, facet_counts(q, &res["facetDistribution"]))
+            } else {
+                // Meilisearch matched everything: count the real matches
+                // among the candidates instead.
+                let real: Vec<&Value> = found
+                    .iter()
+                    .filter(|h| crate::rank::best_match(h, &queries, None).is_some_and(|m| m.0 < 4))
+                    .collect();
+                let total = Total {
+                    value: real.len() as u64,
+                    exact: (found.len() as i64) < window,
+                };
+                (Some(total), crate::rank::local_facets(q, &real))
+            };
+            Ok(SearchResults {
+                hits,
+                total,
+                facets,
+            })
         })
     }
 }

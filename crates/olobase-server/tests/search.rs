@@ -61,6 +61,7 @@ conformance!(
     ids_and_keys_come_first_and_once,
     type_filter,
     edits_and_deletes_are_followed,
+    totals_and_facets,
     bad_requests,
 );
 
@@ -138,7 +139,10 @@ async fn ranking_and_language_aware_case(app: App) {
     assert_eq!(ids(&search(&app, "q=örn&kind=property").await), ["P1"]);
     assert!(ids(&search(&app, "q=hum&kind=property").await).is_empty());
     // `_` is not a wildcard: no label or alias contains it (keys match exactly).
-    assert!(ids(&search(&app, "q=_").await).is_empty());
+    let b = search(&app, "q=_&facets=kind").await;
+    assert!(ids(&b).is_empty());
+    assert_eq!(b["total"]["value"], 0, "{b}");
+    assert_eq!(b["facets"]["kind"], json!([]));
 
     // Pages.
     let b = search(&app, "q=istanbul&limit=2").await;
@@ -279,6 +283,69 @@ async fn edits_and_deletes_are_followed(app: App) {
         ids(&search(&app, "q=smyrna").await),
         [other.as_str(), e.as_str()]
     );
+}
+
+async fn totals_and_facets(app: App) {
+    app.seed().await; // P1 instance_of, E1 human
+    let city = create(&app, json!({"kind":"item","labels":{"en":"city"}})).await;
+    // Found by its key (the exact path) and counted with the text matches.
+    let p = create(
+        &app,
+        json!({"kind":"property","datatype":"string","key":"ada","labels":{"en":"ADA number"}}),
+    )
+    .await;
+    for (label, ty, rank) in [
+        ("Ada Lovelace", "E1", "normal"),
+        ("Adana", city.as_str(), "normal"),
+        ("Adapazarı", city.as_str(), "deprecated"),
+    ] {
+        create(
+            &app,
+            json!({"kind":"item","labels":{"en":label},
+                "statements":{"instance_of":[{"value":{"type":"item","value":ty},"rank":rank}]}}),
+        )
+        .await;
+    }
+    settle(&app).await;
+
+    let b = search(&app, "q=ada&facets=kind,type").await;
+    assert_eq!(ids(&b)[0], p);
+    assert_eq!(b["total"]["value"], 4, "{b}");
+    assert!(b["total"]["exact"].is_boolean());
+    assert_eq!(
+        b["facets"]["kind"],
+        json!([{ "value": "item", "count": 3 }, { "value": "property", "count": 1 }])
+    );
+    // The deprecated type does not count; most frequent, then by ID.
+    assert_eq!(
+        b["facets"]["type"],
+        json!([
+            { "id": "E1", "count": 1, "label": { "lang": "en", "value": "human" } },
+            { "id": city, "count": 1, "label": { "lang": "en", "value": "city" } },
+        ])
+    );
+
+    // Counts follow the filters, and the page size does not change them.
+    let b = search(&app, "q=ada&kind=item&facets=kind&limit=1").await;
+    assert_eq!(b["total"]["value"], 3);
+    assert_eq!(
+        b["facets"]["kind"],
+        json!([{ "value": "item", "count": 3 }])
+    );
+    assert!(b["facets"].get("type").is_none());
+    let b = search(&app, &format!("q=ada&type={city}&facets=type")).await;
+    assert_eq!(b["total"]["value"], 1);
+    assert_eq!(b["facets"]["type"][0]["id"], city);
+    // A page that only holds the exact match still counts everything.
+    let b = search(&app, "q=ada&limit=1").await;
+    assert_eq!(
+        (ids(&b), b["total"]["value"].clone()),
+        (vec![p.clone()], json!(4))
+    );
+    // No facets unless asked.
+    assert!(b.get("facets").is_none());
+    let (s, _) = app.get("/search?q=ada&facets=color").await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
 }
 
 async fn bad_requests(app: App) {

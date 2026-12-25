@@ -17,7 +17,10 @@ use olobase_core::{EntityId, EntityKind, SearchDoc};
 use serde_json::{Value, json};
 
 use crate::error::ApiError;
-use crate::search::{BoxFuture, SearchIndex, SearchIndexer, SearchQuery, SearchResults};
+use crate::search::{
+    BoxFuture, FACET_SIZE, Facet, FacetCounts, SearchIndex, SearchIndexer, SearchQuery,
+    SearchResults, Total, top,
+};
 
 /// Candidates ordered per search; pages beyond it are empty.
 pub const WINDOW: i64 = 1000;
@@ -228,7 +231,19 @@ fn query(q: &SearchQuery, queries: &[String], searchable: bool, size: i64) -> Va
         }
     }
     let exclude: Vec<String> = q.exclude.iter().map(|id| id.to_string()).collect();
+    let mut aggs = serde_json::Map::new();
+    for f in &q.facets {
+        let (name, field) = match f {
+            Facet::Kind => ("kind", "kind"),
+            Facet::Type => ("types", "types"),
+        };
+        aggs.insert(
+            name.into(),
+            json!({ "terms": { "field": field, "size": FACET_SIZE } }),
+        );
+    }
     json!({
+        "aggs": aggs,
         "size": size,
         "_source": ["id", "labels", "aliases"],
         "track_total_hits": true,
@@ -241,6 +256,23 @@ fn query(q: &SearchQuery, queries: &[String], searchable: bool, size: i64) -> Va
     })
 }
 
+/// `terms` aggregations (`{"kind": {"buckets": [...]}}`) as facet counts.
+fn facet_counts(q: &SearchQuery, aggs: &Value) -> FacetCounts {
+    let list = |name: &str| {
+        let counts = aggs[name]["buckets"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|b| Some((b["key"].as_str()?.to_owned(), b["doc_count"].as_u64()?)))
+            .collect();
+        top(counts)
+    };
+    FacetCounts {
+        kind: q.facets.contains(&Facet::Kind).then(|| list("kind")),
+        types: q.facets.contains(&Facet::Type).then(|| list("types")),
+    }
+}
+
 impl SearchIndex for OpenSearch {
     fn search<'a>(&'a self, q: &'a SearchQuery) -> BoxFuture<'a, Result<SearchResults, ApiError>> {
         Box::pin(async move {
@@ -250,6 +282,7 @@ impl SearchIndex for OpenSearch {
                 return Ok(SearchResults {
                     hits: Vec::new(),
                     total: None,
+                    facets: Default::default(),
                 });
             }
             let searchable = crate::rank::searchable(text);
@@ -260,14 +293,22 @@ impl SearchIndex for OpenSearch {
                         .json(&query(q, &queries, searchable, size)),
                 )
                 .await?;
-            let total = res["hits"]["total"]["value"].as_u64();
+            let total = res["hits"]["total"]["value"].as_u64().map(|value| Total {
+                value,
+                exact: res["hits"]["total"]["relation"] == "eq",
+            });
+            let facets = facet_counts(q, &res["aggregations"]);
             let hits = res["hits"]["hits"].as_array().cloned().unwrap_or_default();
             let candidates = hits.iter().filter_map(|h| {
                 let id = h["_id"].as_str()?.parse::<EntityId>().ok()?;
                 Some((id, &h["_source"], None))
             });
             let hits = crate::rank::order(candidates, &queries, searchable, q.offset, q.limit);
-            Ok(SearchResults { hits, total })
+            Ok(SearchResults {
+                hits,
+                total,
+                facets,
+            })
         })
     }
 }
@@ -338,6 +379,8 @@ mod tests {
             offset: 0,
             types: Some(("P1".into(), vec!["E5".into()])),
             exclude: vec!["E2".parse().unwrap()],
+            type_property: Some("P1".into()),
+            facets: vec![Facet::Kind],
         };
         let body = query(&q, &["ada".into()], true, 100);
         let b = &body["query"]["bool"];

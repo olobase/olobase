@@ -1873,6 +1873,8 @@ struct SearchParams {
     lang: Option<String>,
     limit: Option<i64>,
     offset: Option<i64>,
+    /// `kind,type`: counts of all matches by these fields.
+    facets: Option<String>,
 }
 
 const SEARCH_LIMIT: i64 = 20;
@@ -1919,13 +1921,33 @@ async fn search(
                 Some(p) => Some((p.to_string(), ids)),
                 // No type property yet: nothing has a type.
                 None => {
-                    return Ok(Json(json!({ "results": [], "next_offset": null })).into_response());
+                    return Ok(Json(json!({
+                        "results": [], "next_offset": null,
+                        "total": { "value": 0, "exact": true },
+                    }))
+                    .into_response());
                 }
             }
         }
     };
+    let mut facets = Vec::new();
+    for f in params.facets.as_deref().unwrap_or_default().split(',') {
+        let f = match f.trim() {
+            "" => continue,
+            "kind" => crate::search::Facet::Kind,
+            "type" => crate::search::Facet::Type,
+            other => {
+                return Err(ApiError::BadRequest(format!(
+                    "`facets`: unknown facet `{other}`; expected `kind` and/or `type`"
+                )));
+            }
+        };
+        if !facets.contains(&f) {
+            facets.push(f);
+        }
+    }
     let chain = lang_chain(&state, &params.lang)?;
-    let hits = crate::search::search(
+    let found = crate::search::search(
         &state.pool,
         state.search.as_ref(),
         crate::search::SearchQuery {
@@ -1936,10 +1958,21 @@ async fn search(
             offset,
             types,
             exclude: Vec::new(),
+            type_property: state.catalog.type_property().map(|p| p.to_string()),
+            facets,
         },
     )
     .await?;
-    let ids: Vec<String> = hits.iter().map(|h| h.id.to_string()).collect();
+    let hits = &found.hits;
+    let mut ids: Vec<String> = hits.iter().map(|h| h.id.to_string()).collect();
+    let type_ids: Vec<String> = found
+        .facets
+        .types
+        .iter()
+        .flatten()
+        .map(|(t, _)| t.clone())
+        .collect();
+    ids.extend(type_ids.iter().cloned());
     let labels = store::terms(&state.pool, &ids, "label").await?;
     let descriptions = store::terms(&state.pool, &ids, "description").await?;
     let term = |map: Option<&BTreeMap<LangTag, String>>| {
@@ -1960,8 +1993,40 @@ async fn search(
             r
         })
         .collect();
-    let next_offset = (hits.len() as i64 == limit).then_some(offset + limit);
-    Ok(Json(json!({ "results": results, "next_offset": next_offset })).into_response())
+    let more = match found.total {
+        Some(t) if t.exact => ((offset + limit) as u64) < t.value,
+        _ => hits.len() as i64 == limit,
+    };
+    let next_offset = (more && hits.len() as i64 == limit).then_some(offset + limit);
+    let mut body = json!({ "results": results, "next_offset": next_offset });
+    if let Some(t) = found.total {
+        body["total"] = json!(t);
+    }
+    let mut facet_body = serde_json::Map::new();
+    if let Some(kinds) = &found.facets.kind {
+        let list: Vec<_> = kinds
+            .iter()
+            .map(|(k, n)| json!({ "value": k, "count": n }))
+            .collect();
+        facet_body.insert("kind".into(), json!(list));
+    }
+    if let Some(types) = &found.facets.types {
+        let list: Vec<_> = types
+            .iter()
+            .map(|(t, n)| {
+                let mut v = json!({ "id": t, "count": n });
+                if let Some(l) = term(labels.get(t)) {
+                    v["label"] = l;
+                }
+                v
+            })
+            .collect();
+        facet_body.insert("type".into(), json!(list));
+    }
+    if !facet_body.is_empty() {
+        body["facets"] = serde_json::Value::Object(facet_body);
+    }
+    Ok(Json(body).into_response())
 }
 
 /// `GET /entities?external=P5:Q42` (the property by ID or key).

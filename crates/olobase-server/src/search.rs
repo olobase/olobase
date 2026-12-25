@@ -38,6 +38,57 @@ pub struct SearchQuery {
     pub types: Option<(String, Vec<String>)>,
     /// Entities not to return (already found as exact ID / key matches).
     pub exclude: Vec<EntityId>,
+    /// The installation's type property (ID), for the `type` facet.
+    pub type_property: Option<String>,
+    /// Counts to return besides the hits.
+    pub facets: Vec<Facet>,
+}
+
+/// A count of all matches by one field.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Facet {
+    /// By entity kind: item, property, schema.
+    Kind,
+    /// By type (the type property's values that are not deprecated).
+    Type,
+}
+
+/// Most values per facet.
+pub const FACET_SIZE: usize = 20;
+
+/// How many entities match in all.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct Total {
+    pub value: u64,
+    /// `false` if the engine estimated it.
+    pub exact: bool,
+}
+
+/// Facet counts, most frequent first: `(value, count)`. `None` if not asked.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FacetCounts {
+    pub kind: Option<Vec<(String, u64)>>,
+    pub types: Option<Vec<(String, u64)>>,
+}
+
+/// Sorts by count (most first), then value, and keeps [`FACET_SIZE`].
+pub fn top(mut counts: Vec<(String, u64)>) -> Vec<(String, u64)> {
+    counts.retain(|(_, n)| *n > 0);
+    counts.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    counts.truncate(FACET_SIZE);
+    counts
+}
+
+/// Adds counts to a facet list (summing equal values).
+fn add_counts(list: &mut Option<Vec<(String, u64)>>, more: impl IntoIterator<Item = String>) {
+    let Some(list) = list else { return };
+    for v in more {
+        match list.iter_mut().find(|(x, _)| *x == v) {
+            Some(e) => e.1 += 1,
+            None => list.push((v, 1)),
+        }
+    }
+    *list = top(std::mem::take(list));
 }
 
 /// What matched: `label`, `alias`, `id` or `key`.
@@ -59,7 +110,9 @@ pub struct SearchResults {
     /// Best matches first.
     pub hits: Vec<SearchHit>,
     /// All matches, if the engine counts them.
-    pub total: Option<u64>,
+    pub total: Option<Total>,
+    /// The facets the query asked for.
+    pub facets: FacetCounts,
 }
 
 /// Text search in labels and aliases. Implemented by every engine.
@@ -95,40 +148,87 @@ macro_rules! type_filter_3_4 {
     };
 }
 
+/// The distinct item values of `$5` (the type property; `''`: none) in
+/// statements of `e` that are not deprecated, as `text[]`.
+macro_rules! types_of_e_5 {
+    () => {
+        "coalesce((SELECT array_agg(DISTINCT s->'value'->>'value')
+            FROM jsonb_array_elements(coalesce(e.doc->'statements'->$5, '[]')) s
+           WHERE s->'value'->>'type' = 'item'
+             AND coalesce(s->>'rank', 'normal') <> 'deprecated'), '{}')"
+    };
+}
+
+/// [`types_of_e_5`] with the type property in `$7`.
+macro_rules! types_of_e_7 {
+    () => {
+        "coalesce((SELECT array_agg(DISTINCT s->'value'->>'value')
+            FROM jsonb_array_elements(coalesce(e.doc->'statements'->$7, '[]')) s
+           WHERE s->'value'->>'type' = 'item'
+             AND coalesce(s->>'rank', 'normal') <> 'deprecated'), '{}')"
+    };
+}
+
 /// Exact ID / key matches first (from PostgreSQL), then the engine's text
-/// matches, without duplicates. `limit` and `offset` apply to the whole list.
+/// matches, without duplicates. `limit` and `offset` apply to the whole
+/// list; the total and the facets count both.
 pub async fn search(
     pool: &PgPool,
     index: &dyn SearchIndex,
     q: SearchQuery,
-) -> Result<Vec<SearchHit>, ApiError> {
+) -> Result<SearchResults, ApiError> {
     let exact = exact_matches(pool, &q).await?;
     let skip = usize::try_from(q.offset).unwrap_or(0);
     let take = usize::try_from(q.limit).unwrap_or(0);
-    let exclude: Vec<EntityId> = exact.iter().map(|h| h.id).collect();
+    let exclude: Vec<EntityId> = exact.iter().map(|e| e.hit.id).collect();
     let count = exact.len() as i64;
-    let mut hits: Vec<SearchHit> = exact.into_iter().skip(skip).take(take).collect();
+    let kinds: Vec<String> = exact.iter().map(|e| e.kind.clone()).collect();
+    let types: Vec<String> = exact.iter().flat_map(|e| e.types.clone()).collect();
+    let mut hits: Vec<SearchHit> = exact
+        .into_iter()
+        .skip(skip)
+        .take(take)
+        .map(|e| e.hit)
+        .collect();
+    // Always asked, also for an empty rest: the total and facets come from it.
     let rest = q.limit - hits.len() as i64;
-    if rest > 0 {
-        let q = SearchQuery {
-            limit: rest,
-            offset: (q.offset - count).max(0),
-            exclude,
-            ..q
-        };
-        hits.extend(index.search(&q).await?.hits);
-    }
-    Ok(hits)
+    let q = SearchQuery {
+        limit: rest,
+        offset: (q.offset - count).max(0),
+        exclude,
+        ..q
+    };
+    let mut res = index.search(&q).await?;
+    hits.append(&mut res.hits);
+    let total = res.total.map(|t| Total {
+        value: t.value + count as u64,
+        exact: t.exact,
+    });
+    add_counts(&mut res.facets.kind, kinds);
+    add_counts(&mut res.facets.types, types);
+    Ok(SearchResults {
+        hits,
+        total,
+        facets: res.facets,
+    })
+}
+
+/// An exact ID / key match, with what the facets need.
+struct Exact {
+    hit: SearchHit,
+    kind: String,
+    types: Vec<String>,
 }
 
 /// The entity with this ID, the property and the schema with this key, if
 /// they exist, are not deleted and pass the filters.
-async fn exact_matches(pool: &PgPool, q: &SearchQuery) -> Result<Vec<SearchHit>, ApiError> {
+async fn exact_matches(pool: &PgPool, q: &SearchQuery) -> Result<Vec<Exact>, ApiError> {
     let text = q.text.trim();
     if text.is_empty() {
         return Ok(Vec::new());
     }
-    let rows: Vec<(String, String, String)> = sqlx::query_as(concat!(
+    type Row = (String, String, String, String, Vec<String>);
+    let rows: Vec<Row> = sqlx::query_as(concat!(
         "WITH hits AS (
            SELECT e.id, 'id' AS field, e.id AS text FROM entity e WHERE e.id = $1
            UNION ALL
@@ -136,7 +236,9 @@ async fn exact_matches(pool: &PgPool, q: &SearchQuery) -> Result<Vec<SearchHit>,
            UNION ALL
            SELECT k.schema_id, 'key', k.key FROM schema_key k WHERE k.key = $1
          )
-         SELECT DISTINCT ON (h.id) h.id, h.field, h.text
+         SELECT DISTINCT ON (h.id) h.id, h.field, h.text, e.kind, ",
+        types_of_e_5!(),
+        "
            FROM hits h JOIN entity e ON e.id = h.id
           WHERE NOT e.deleted AND ($2 = '' OR e.kind = $2) AND ",
         type_filter_3_4!(),
@@ -147,23 +249,28 @@ async fn exact_matches(pool: &PgPool, q: &SearchQuery) -> Result<Vec<SearchHit>,
     .bind(q.kind.map(kind_str).unwrap_or_default())
     .bind(type_property(q))
     .bind(type_ids(q))
+    .bind(q.type_property.as_deref().unwrap_or_default())
     .fetch_all(pool)
     .await?;
-    let mut hits: Vec<SearchHit> = rows
+    let mut hits: Vec<Exact> = rows
         .into_iter()
-        .filter_map(|(id, field, text)| {
-            Some(SearchHit {
-                id: id.parse().ok()?,
-                matched: Match {
-                    field,
-                    lang: None,
-                    text,
+        .filter_map(|(id, field, text, kind, types)| {
+            Some(Exact {
+                hit: SearchHit {
+                    id: id.parse().ok()?,
+                    matched: Match {
+                        field,
+                        lang: None,
+                        text,
+                    },
                 },
+                kind,
+                types,
             })
         })
         .collect();
     // An ID before a key, then by ID.
-    hits.sort_by_key(|h| (h.matched.field != "id", h.id.to_string()));
+    hits.sort_by_key(|e| (e.hit.matched.field != "id", e.hit.id.to_string()));
     Ok(hits)
 }
 
@@ -185,12 +292,7 @@ pub struct PgSearch {
 
 impl SearchIndex for PgSearch {
     fn search<'a>(&'a self, q: &'a SearchQuery) -> BoxFuture<'a, Result<SearchResults, ApiError>> {
-        Box::pin(async move {
-            Ok(SearchResults {
-                hits: pg_search(&self.pool, q).await?,
-                total: None,
-            })
-        })
+        Box::pin(pg_search(&self.pool, q))
     }
 }
 
@@ -198,10 +300,17 @@ impl SearchIndex for PgSearch {
 /// starts with the text (2), one that contains it (3).
 /// Labels come before aliases, then shorter texts, then the entity ID. Each
 /// entity appears once, with its best match.
-async fn pg_search(pool: &PgPool, q: &SearchQuery) -> Result<Vec<SearchHit>, ApiError> {
+async fn pg_search(pool: &PgPool, q: &SearchQuery) -> Result<SearchResults, ApiError> {
     let text = q.text.trim();
     if text.is_empty() {
-        return Ok(Vec::new());
+        return Ok(SearchResults {
+            hits: Vec::new(),
+            total: Some(Total {
+                value: 0,
+                exact: true,
+            }),
+            facets: FacetCounts::default(),
+        });
     }
     // One normalized form per distinct case folding (Turkish differs).
     let mut norms: Vec<String> = q.langs.iter().map(|l| normalize(text, l)).collect();
@@ -210,51 +319,56 @@ async fn pg_search(pool: &PgPool, q: &SearchQuery) -> Result<Vec<SearchHit>, Api
     norms.sort();
     norms.dedup();
     let patterns: Vec<String> = norms.iter().map(|n| like_escape(n)).collect();
+    let exclude: Vec<String> = q.exclude.iter().map(|id| id.to_string()).collect();
+    let kind = q.kind.map(kind_str).unwrap_or_default();
+    let (type_prop, type_list) = (type_property(q), type_ids(q));
 
+    // $1 exclude, $2 kind, $3/$4 type filter, $5 norms, $6 patterns.
+    macro_rules! best {
+        () => {
+            concat!(
+                "WITH hits AS (
+                   SELECT t.entity_id AS id,
+                          CASE WHEN t.norm = ANY($5) THEN 1
+                               WHEN t.norm LIKE ANY(SELECT p || '%' FROM unnest($6::text[]) p) THEN 2
+                               ELSE 3 END AS rank,
+                          CASE t.kind WHEN 'label' THEN 0 ELSE 1 END AS field_rank,
+                          t.kind AS field, t.lang, t.value AS text
+                     FROM term t
+                    WHERE t.kind IN ('label', 'alias')
+                      AND t.norm LIKE ANY(SELECT '%' || p || '%' FROM unnest($6::text[]) p)
+                      AND t.entity_id <> ALL($1)
+                 ),
+                 best AS (
+                   SELECT DISTINCT ON (h.id) h.id, h.rank, h.field_rank, h.field, h.lang, h.text
+                     FROM hits h
+                     JOIN entity e ON e.id = h.id
+                    WHERE NOT e.deleted AND ($2 = '' OR e.kind = $2) AND ",
+                type_filter_3_4!(),
+                "
+                    ORDER BY h.id, h.rank, h.field_rank, length(h.text)
+                 ) "
+            )
+        };
+    }
     type Row = (String, String, Option<String>, String);
     let rows: Vec<Row> = sqlx::query_as(concat!(
-        "WITH hits AS (
-           SELECT t.entity_id AS id,
-                  CASE WHEN t.norm = ANY($5) THEN 1
-                       WHEN t.norm LIKE ANY(SELECT p || '%' FROM unnest($6::text[]) p) THEN 2
-                       ELSE 3 END AS rank,
-                  CASE t.kind WHEN 'label' THEN 0 ELSE 1 END AS field_rank,
-                  t.kind AS field, t.lang, t.value AS text
-             FROM term t
-            WHERE t.kind IN ('label', 'alias')
-              AND t.norm LIKE ANY(SELECT '%' || p || '%' FROM unnest($6::text[]) p)
-              AND t.entity_id <> ALL($1)
-         ),
-         best AS (
-           SELECT DISTINCT ON (h.id) h.id, h.rank, h.field_rank, h.field, h.lang, h.text
-             FROM hits h
-             JOIN entity e ON e.id = h.id
-            WHERE NOT e.deleted AND ($2 = '' OR e.kind = $2) AND ",
-        type_filter_3_4!(),
-        "
-            ORDER BY h.id, h.rank, h.field_rank, length(h.text)
-         )
-         SELECT id, field, lang, text FROM best
+        best!(),
+        "SELECT id, field, lang, text FROM best
          ORDER BY rank, field_rank, length(text), id
          LIMIT $7 OFFSET $8"
     ))
-    .bind(
-        q.exclude
-            .iter()
-            .map(|id| id.to_string())
-            .collect::<Vec<_>>(),
-    )
-    .bind(q.kind.map(kind_str).unwrap_or_default())
-    .bind(type_property(q))
-    .bind(type_ids(q))
+    .bind(&exclude)
+    .bind(kind)
+    .bind(type_prop)
+    .bind(&type_list)
     .bind(&norms)
     .bind(&patterns)
     .bind(q.limit)
     .bind(q.offset)
     .fetch_all(pool)
     .await?;
-
-    Ok(rows
+    let hits = rows
         .into_iter()
         .filter_map(|(id, field, lang, text)| {
             Some(SearchHit {
@@ -262,7 +376,68 @@ async fn pg_search(pool: &PgPool, q: &SearchQuery) -> Result<Vec<SearchHit>, Api
                 matched: Match { field, lang, text },
             })
         })
-        .collect())
+        .collect();
+
+    let (total,): (i64,) = sqlx::query_as(concat!(best!(), "SELECT count(*) FROM best"))
+        .bind(&exclude)
+        .bind(kind)
+        .bind(type_prop)
+        .bind(&type_list)
+        .bind(&norms)
+        .bind(&patterns)
+        .fetch_one(pool)
+        .await?;
+
+    let mut facets = FacetCounts::default();
+    if q.facets.contains(&Facet::Kind) {
+        let rows: Vec<(String, i64)> = sqlx::query_as(concat!(
+            best!(),
+            "SELECT e.kind, count(*) FROM best b JOIN entity e ON e.id = b.id GROUP BY e.kind"
+        ))
+        .bind(&exclude)
+        .bind(kind)
+        .bind(type_prop)
+        .bind(&type_list)
+        .bind(&norms)
+        .bind(&patterns)
+        .fetch_all(pool)
+        .await?;
+        facets.kind = Some(top(rows.into_iter().map(|(k, n)| (k, n as u64)).collect()));
+    }
+    if q.facets.contains(&Facet::Type) {
+        let rows: Vec<(String, i64)> = match q.type_property.as_deref() {
+            None => Vec::new(),
+            Some(tp) => {
+                sqlx::query_as(concat!(
+                    best!(),
+                    "SELECT t, count(*) FROM best b JOIN entity e ON e.id = b.id,
+                            unnest(",
+                    types_of_e_7!(),
+                    ") t
+                     GROUP BY t ORDER BY count(*) DESC, t LIMIT $8"
+                ))
+                .bind(&exclude)
+                .bind(kind)
+                .bind(type_prop)
+                .bind(&type_list)
+                .bind(&norms)
+                .bind(&patterns)
+                .bind(tp)
+                .bind(FACET_SIZE as i64)
+                .fetch_all(pool)
+                .await?
+            }
+        };
+        facets.types = Some(top(rows.into_iter().map(|(t, n)| (t, n as u64)).collect()));
+    }
+    Ok(SearchResults {
+        hits,
+        total: Some(Total {
+            value: total as u64,
+            exact: true,
+        }),
+        facets,
+    })
 }
 
 /// Escapes `%`, `_` and `\` for a `LIKE` pattern.
