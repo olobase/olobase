@@ -14,6 +14,7 @@
 //!     olobase search status    the search index: engine, documents, entities, lag
 //!     olobase search create    create the search index and its settings (if missing)
 //!     olobase search reindex   empty the search index and fill it again from PostgreSQL
+//!     olobase search reindex <id>…  index only these entities again (deleted ones are removed)
 //!     olobase search drop      delete the search index and the search worker's position
 //!     olobase dump             all entities as N-Quads on stdout, for a full rebuild
 //!     olobase admin-password   reads a password, prints its hash for OLOBASE_ADMIN_PASSWORD_HASH
@@ -24,7 +25,7 @@ use std::process::ExitCode;
 use olobase_server::config::Config;
 use tracing_subscriber::EnvFilter;
 
-const USAGE: &str = "usage: olobase [sync | sync-reset <seq> | search status|create|reindex|drop | dump | admin-password | new-token <name>]";
+const USAGE: &str = "usage: olobase [sync | sync-reset <seq> | search status|create|reindex [<id>…]|drop | dump | admin-password | new-token <name>]";
 const MIN_PASSWORD: usize = 12;
 
 #[tokio::main]
@@ -72,7 +73,10 @@ async fn main() -> ExitCode {
                 return ExitCode::FAILURE;
             }
         },
-        ["search", cmd @ ("status" | "create" | "reindex" | "drop")] => search(config, cmd).await,
+        ["search", cmd @ ("status" | "create" | "reindex" | "drop")] => {
+            search(config, cmd, &[]).await
+        }
+        ["search", "reindex", ids @ ..] => search(config, "reindex", ids).await,
         ["dump"] => dump(config).await,
         _ => {
             eprintln!("{USAGE}");
@@ -108,7 +112,14 @@ async fn sync_reset(config: Config, seq: i64) -> Res {
 }
 
 /// `olobase search …`: the same commands for every search engine.
-async fn search(config: Config, cmd: &str) -> Res {
+async fn search(config: Config, cmd: &str, ids: &[&str]) -> Res {
+    let ids = ids
+        .iter()
+        .map(|s| {
+            s.parse::<olobase_core::EntityId>()
+                .map_err(|_| format!("not an entity ID: {s}"))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
     use olobase_server::search_sync;
     let pool = olobase_server::connect(&config).await?;
     let (_, indexer) = olobase_server::search_engine(&pool, &config);
@@ -145,6 +156,28 @@ async fn search(config: Config, cmd: &str) -> Res {
                 "{} is ready; a running server's search worker fills it",
                 indexer.describe()
             );
+        }
+        "reindex" if !ids.is_empty() => {
+            let r =
+                search_sync::index_entities(&pool, indexer, &config.type_property, &ids).await?;
+            let list = |v: &[olobase_core::EntityId]| {
+                v.iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            };
+            if !r.upserted.is_empty() {
+                eprintln!("indexed: {}", list(&r.upserted));
+            }
+            if !r.removed.is_empty() {
+                eprintln!(
+                    "deleted entities, removed from the index: {}",
+                    list(&r.removed)
+                );
+            }
+            if !r.unknown.is_empty() {
+                return Err(format!("no such entity: {}", list(&r.unknown)).into());
+            }
         }
         "reindex" => {
             eprintln!("reindexing {} from PostgreSQL …", indexer.describe());

@@ -506,6 +506,35 @@ async fn index_commands(app: App) {
         "applied {applied}"
     );
     assert_eq!(ids(&search(&app, "q=izmir").await).len(), 1);
+
+    // Single entities, whatever the worker's position: indexed again,
+    // deleted ones removed, unknown IDs reported.
+    indexer.reset().await.unwrap(); // empty; the worker's position stays
+    let r = app
+        .http
+        .delete(format!("{}/entities/E4?base_rev=1", app.url)) // Ankara
+        .bearer_auth(TOKEN)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    settle(&app).await;
+    let id = |s: &str| s.parse::<olobase_core::EntityId>().unwrap();
+    let r = search_sync::index_entities(
+        &pool,
+        indexer,
+        "instance_of",
+        &[id("E3"), id("E4"), id("E99")],
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        (r.upserted, r.removed, r.unknown),
+        (vec![id("E3")], vec![id("E4")], vec![id("E99")])
+    );
+    let s = search_sync::status(&pool, indexer).await.unwrap();
+    assert_eq!(s.documents, Some(1));
+    assert_eq!(ids(&search(&app, "q=izmir").await), ["E3"]);
     pool.close().await;
 }
 

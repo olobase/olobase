@@ -166,6 +166,53 @@ async fn type_property(
     Ok(row.and_then(|(id,)| id.parse().ok()))
 }
 
+/// What [`index_entities`] did.
+#[derive(Debug, Default)]
+pub struct Indexed {
+    /// Sent to the index again.
+    pub upserted: Vec<EntityId>,
+    /// Deleted entities, removed from the index.
+    pub removed: Vec<EntityId>,
+    /// IDs no entity ever had.
+    pub unknown: Vec<EntityId>,
+}
+
+/// Sends these entities to the index again (deleted ones are removed),
+/// whatever the worker's position: `olobase search reindex E12`. Creates
+/// the index if needed; does not touch `sync_state`.
+pub async fn index_entities(
+    pool: &PgPool,
+    indexer: &dyn SearchIndexer,
+    type_key: &str,
+    ids: &[EntityId],
+) -> Result<Indexed, SearchSyncError> {
+    indexer.prepare().await?;
+    let mut conn = pool.acquire().await?;
+    let names: Vec<String> = ids.iter().map(ToString::to_string).collect();
+    let known: Vec<(String,)> = sqlx::query_as("SELECT id FROM entity WHERE id = ANY($1)")
+        .bind(&names)
+        .fetch_all(&mut *conn)
+        .await?;
+    let type_property = type_property(&mut conn, type_key).await?;
+    let entities = load_entities(&mut conn, &names).await?;
+    let mut out = Indexed::default();
+    let mut docs = Vec::new();
+    for id in ids {
+        let name = id.to_string();
+        if let Some(e) = entities.get(&name) {
+            docs.push(search_doc(e, type_property));
+            out.upserted.push(*id);
+        } else if known.iter().any(|(k,)| *k == name) {
+            out.removed.push(*id);
+        } else {
+            out.unknown.push(*id);
+        }
+    }
+    indexer.upsert(&docs).await?;
+    indexer.delete(&out.removed).await?;
+    Ok(out)
+}
+
 /// What `olobase search status` shows.
 #[derive(Debug)]
 pub struct Status {
