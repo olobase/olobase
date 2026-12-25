@@ -85,6 +85,7 @@ pub async fn connect(config: &Config) -> Result<PgPool, Box<dyn std::error::Erro
         .connect(&config.database_url)
         .await?;
     sqlx::migrate!("../../migrations").run(&pool).await?;
+    store::run_pending_jobs(&pool).await?;
     Ok(pool)
 }
 

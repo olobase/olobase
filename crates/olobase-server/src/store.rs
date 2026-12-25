@@ -771,6 +771,7 @@ pub async fn delete_entity(
     for (table, column) in [
         ("term", "entity_id"),
         ("external_id", "entity_id"),
+        ("search_value", "entity_id"),
         ("entity_link", "from_id"),
     ] {
         sqlx::query(&format!("DELETE FROM {table} WHERE {column} = $1"))
@@ -1379,7 +1380,7 @@ async fn write_derived(
     }
 
     if replace {
-        for table in ["term", "external_id"] {
+        for table in ["term", "external_id", "search_value"] {
             sqlx::query(&format!("DELETE FROM {table} WHERE entity_id = $1"))
                 .bind(&id_str)
                 .execute(&mut **tx)
@@ -1456,6 +1457,69 @@ async fn write_derived(
     .execute(&mut **tx)
     .await?;
 
+    insert_search_values(&mut **tx, &id_str, doc).await?;
+    Ok(())
+}
+
+/// `search_value` rows of an entity (none deleted first).
+async fn insert_search_values<'e>(
+    db: impl sqlx::PgExecutor<'e>,
+    id: &str,
+    doc: &EntityDoc,
+) -> Result<(), sqlx::Error> {
+    let values = olobase_core::search_values(doc);
+    if values.is_empty() {
+        return Ok(());
+    }
+    let props: Vec<String> = values.iter().map(|v| v.property.to_string()).collect();
+    let langs: Vec<Option<String>> = values
+        .iter()
+        .map(|v| v.lang.as_ref().map(ToString::to_string))
+        .collect();
+    let texts: Vec<&str> = values.iter().map(|v| v.text.as_str()).collect();
+    let norms: Vec<&str> = values.iter().map(|v| v.norm.as_str()).collect();
+    sqlx::query(
+        "INSERT INTO search_value (entity_id, property, lang, value, norm)
+         SELECT $1, * FROM UNNEST($2::text[], $3::text[], $4::text[], $5::text[])",
+    )
+    .bind(id)
+    .bind(&props)
+    .bind(&langs)
+    .bind(&texts)
+    .bind(&norms)
+    .execute(db)
+    .await?;
+    Ok(())
+}
+
+/// Runs the one-off jobs migrations left in `pending_job`: fills
+/// `search_value` for entities written before it existed. Safe with several
+/// servers starting at once (the job row is locked until done).
+pub async fn run_pending_jobs(pool: &PgPool) -> Result<(), sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    let job: Option<(String,)> = sqlx::query_as(
+        "SELECT name FROM pending_job WHERE name = 'search_value' FOR UPDATE SKIP LOCKED",
+    )
+    .fetch_optional(&mut *tx)
+    .await?;
+    if job.is_none() {
+        return Ok(());
+    }
+    sqlx::query("DELETE FROM search_value")
+        .execute(&mut *tx)
+        .await?;
+    let rows: Vec<(String, sqlx::types::Json<EntityDoc>)> =
+        sqlx::query_as("SELECT id, doc FROM entity WHERE NOT deleted")
+            .fetch_all(&mut *tx)
+            .await?;
+    for (id, doc) in &rows {
+        insert_search_values(&mut *tx, id, doc).await?;
+    }
+    sqlx::query("DELETE FROM pending_job WHERE name = 'search_value'")
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    tracing::info!(entities = rows.len(), "search values filled");
     Ok(())
 }
 
@@ -1655,6 +1719,7 @@ pub async fn delete_all(
     for (table, column) in [
         ("term", "entity_id"),
         ("external_id", "entity_id"),
+        ("search_value", "entity_id"),
         ("entity_link", "from_id"),
     ] {
         sqlx::query(&format!("DELETE FROM {table} WHERE {column} = ANY($1)"))

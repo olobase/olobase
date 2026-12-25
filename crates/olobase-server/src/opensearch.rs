@@ -18,8 +18,8 @@ use serde_json::{Value, json};
 
 use crate::error::ApiError;
 use crate::search::{
-    BoxFuture, FACET_SIZE, Facet, FacetCounts, SearchIndex, SearchIndexer, SearchQuery,
-    SearchResults, Total, top,
+    BoxFuture, DOC_VERSION, FACET_SIZE, Facet, FacetCounts, SearchIndex, SearchIndexer,
+    SearchQuery, SearchResults, Total, top,
 };
 
 /// Candidates ordered per search; pages beyond it are empty.
@@ -52,7 +52,7 @@ impl OpenSearch {
             url: url.trim_end_matches('/').to_owned(),
             auth: key.and_then(|k| k.split_once(':').map(|(u, p)| (u.to_owned(), p.to_owned()))),
             index: index.to_owned(),
-            consumer: format!("search:opensearch:{index}"),
+            consumer: format!("search:opensearch:{index}:v{}", crate::search::DOC_VERSION),
         }
     }
 
@@ -89,10 +89,20 @@ impl OpenSearch {
         Ok(res.status().is_success())
     }
 
-    /// Creates the index with its mapping if it does not exist.
+    /// Creates the index with its mapping if it does not exist; recreates
+    /// it (empty) if its mapping is for an older document shape.
     async fn ensure_index(&self) -> Result<(), ApiError> {
         if self.exists().await? {
-            return Ok(());
+            let m = self
+                .send(self.request(reqwest::Method::GET, &format!("/{}/_mapping", self.index)))
+                .await?;
+            let version = m[&self.index]["mappings"]["_meta"]["olobase_doc"].as_u64();
+            if version == Some(u64::from(DOC_VERSION)) {
+                return Ok(());
+            }
+            tracing::info!(index = %self.index, "search index has an older mapping; recreating it");
+            self.send(self.request(reqwest::Method::DELETE, &format!("/{}", self.index)))
+                .await?;
         }
         let term = json!({
             "properties": {
@@ -108,13 +118,21 @@ impl OpenSearch {
             .request(reqwest::Method::PUT, &format!("/{}", self.index))
             .json(&json!({
                 "mappings": {
+                    "_meta": { "olobase_doc": DOC_VERSION },
                     "dynamic": false,
                     "properties": {
                         "id": { "type": "keyword" },
                         "kind": { "type": "keyword" },
                         "key": { "type": "keyword" },
                         "types": { "type": "keyword" },
-                        "values": { "type": "keyword" },
+                        "values": {
+                            "properties": {
+                                "property": { "type": "keyword" },
+                                "lang": { "type": "keyword" },
+                                "text": { "type": "keyword", "index": false },
+                                "norm": { "type": "keyword" }
+                            }
+                        },
                         "labels": term,
                         "aliases": term,
                     }
@@ -218,13 +236,13 @@ fn query(q: &SearchQuery, queries: &[String], searchable: bool, size: i64) -> Va
         filter.push(json!({ "terms": { "types": types } }));
     }
     let mut should = Vec::new();
-    for field in ["labels.norm", "aliases.norm"] {
+    for field in ["labels.norm", "aliases.norm", "values.norm"] {
         for t in queries {
             should.push(json!({ "term": { field: { "value": t, "boost": 100 } } }));
             should.push(json!({ "prefix": { field: { "value": t, "boost": 10 } } }));
             should.push(json!({ "wildcard": { field: {
                 "value": format!("*{}*", wildcard_escape(t)), "boost": 1 } } }));
-            if searchable {
+            if searchable && field != "values.norm" {
                 should.push(json!({ "match": { format!("{field}.words"): {
                     "query": t, "fuzziness": "AUTO", "operator": "and", "boost": 0.5 } } }));
             }
@@ -245,7 +263,7 @@ fn query(q: &SearchQuery, queries: &[String], searchable: bool, size: i64) -> Va
     json!({
         "aggs": aggs,
         "size": size,
-        "_source": ["id", "labels", "aliases"],
+        "_source": ["id", "labels", "aliases", "values"],
         "track_total_hits": true,
         "query": { "bool": {
             "filter": filter,
@@ -412,9 +430,10 @@ mod tests {
         let b = &body["query"]["bool"];
         assert_eq!(b["filter"].as_array().unwrap().len(), 3);
         assert_eq!(b["must_not"][0]["ids"]["values"], json!(["E2"]));
-        // term, prefix, wildcard, fuzzy match, for labels and aliases.
-        assert_eq!(b["should"].as_array().unwrap().len(), 8);
+        // term, prefix, wildcard and fuzzy match for labels and aliases;
+        // values without the fuzzy match.
+        assert_eq!(b["should"].as_array().unwrap().len(), 11);
         let body = query(&q, &["%".into()], false, 100);
-        assert_eq!(body["query"]["bool"]["should"].as_array().unwrap().len(), 6);
+        assert_eq!(body["query"]["bool"]["should"].as_array().unwrap().len(), 9);
     }
 }

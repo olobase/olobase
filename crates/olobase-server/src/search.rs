@@ -23,6 +23,12 @@ use sqlx::PgPool;
 
 use crate::error::ApiError;
 
+/// The version of the indexed document's shape. Raising it makes every
+/// external index refill: the consumer name carries it (a new `sync_state`
+/// row starts from the beginning) and an index with an older mapping is
+/// recreated.
+pub const DOC_VERSION: u32 = 2;
+
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 pub struct SearchQuery {
@@ -91,7 +97,8 @@ fn add_counts(list: &mut Option<Vec<(String, u64)>>, more: impl IntoIterator<Ite
     *list = top(std::mem::take(list));
 }
 
-/// What matched: `label`, `alias`, `id` or `key`.
+/// What matched: `label`, `alias`, `value` (a statement value), `id` or
+/// `key`.
 #[derive(Debug, Clone, Serialize)]
 pub struct Match {
     #[serde(rename = "type")]
@@ -99,6 +106,20 @@ pub struct Match {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub lang: Option<String>,
     pub text: String,
+    /// The statement's property, for `value`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub property: Option<String>,
+}
+
+impl Match {
+    pub fn new(field: impl Into<String>, lang: Option<String>, text: impl Into<String>) -> Self {
+        Match {
+            field: field.into(),
+            lang,
+            text: text.into(),
+            property: None,
+        }
+    }
 }
 
 pub struct SearchHit {
@@ -124,7 +145,8 @@ pub trait SearchIndex: Send + Sync {
 /// worker with its own `sync_state` row; the index can always be rebuilt
 /// from PostgreSQL with [`reset`](SearchIndexer::reset) and a replay.
 pub trait SearchIndexer: Send + Sync {
-    /// The `sync_state` consumer name, e.g. `search:meilisearch`.
+    /// The `sync_state` consumer name, e.g. `search:meilisearch:olobase:v2`
+    /// (engine, index, [`DOC_VERSION`]).
     fn consumer(&self) -> &str;
     /// Creates the index and its settings if needed. Idempotent; the
     /// worker calls it before its first pass.
@@ -264,11 +286,7 @@ async fn exact_matches(pool: &PgPool, q: &SearchQuery) -> Result<Vec<Exact>, Api
             Some(Exact {
                 hit: SearchHit {
                     id: id.parse().ok()?,
-                    matched: Match {
-                        field,
-                        lang: None,
-                        text,
-                    },
+                    matched: Match::new(field, None, text),
                 },
                 kind,
                 types,
@@ -303,7 +321,8 @@ impl SearchIndex for PgSearch {
 }
 
 /// Ranking, best first: an exact label or alias (1), a label or alias that
-/// starts with the text (2), one that contains it (3).
+/// starts with the text (2), one that contains it (3), then the same for
+/// statement values (4, 5, 6).
 /// Labels come before aliases, then shorter texts, then the entity ID. Each
 /// entity appears once, with its best match.
 async fn pg_search(pool: &PgPool, q: &SearchQuery) -> Result<SearchResults, ApiError> {
@@ -339,14 +358,23 @@ async fn pg_search(pool: &PgPool, q: &SearchQuery) -> Result<SearchResults, ApiE
                                WHEN t.norm LIKE ANY(SELECT p || '%' FROM unnest($6::text[]) p) THEN 2
                                ELSE 3 END AS rank,
                           CASE t.kind WHEN 'label' THEN 0 ELSE 1 END AS field_rank,
-                          t.kind AS field, t.lang, t.value AS text
+                          t.kind AS field, t.lang, t.value AS text, NULL AS property
                      FROM term t
                     WHERE t.kind IN ('label', 'alias')
                       AND t.norm LIKE ANY(SELECT '%' || p || '%' FROM unnest($6::text[]) p)
                       AND t.entity_id <> ALL($1)
+                   UNION ALL
+                   SELECT v.entity_id,
+                          CASE WHEN v.norm = ANY($5) THEN 4
+                               WHEN v.norm LIKE ANY(SELECT p || '%' FROM unnest($6::text[]) p) THEN 5
+                               ELSE 6 END,
+                          2, 'value', v.lang, v.value, v.property
+                     FROM search_value v
+                    WHERE v.norm LIKE ANY(SELECT '%' || p || '%' FROM unnest($6::text[]) p)
+                      AND v.entity_id <> ALL($1)
                  ),
                  best AS (
-                   SELECT DISTINCT ON (h.id) h.id, h.rank, h.field_rank, h.field, h.lang, h.text
+                   SELECT DISTINCT ON (h.id) h.id, h.rank, h.field_rank, h.field, h.lang, h.text, h.property
                      FROM hits h
                      JOIN entity e ON e.id = h.id
                     WHERE NOT e.deleted AND ($2 = '' OR e.kind = $2) AND ",
@@ -357,10 +385,10 @@ async fn pg_search(pool: &PgPool, q: &SearchQuery) -> Result<SearchResults, ApiE
             )
         };
     }
-    type Row = (String, String, Option<String>, String);
+    type Row = (String, String, Option<String>, String, Option<String>);
     let rows: Vec<Row> = sqlx::query_as(concat!(
         best!(),
-        "SELECT id, field, lang, text FROM best
+        "SELECT id, field, lang, text, property FROM best
          ORDER BY rank, field_rank, length(text), id
          LIMIT $7 OFFSET $8"
     ))
@@ -376,10 +404,13 @@ async fn pg_search(pool: &PgPool, q: &SearchQuery) -> Result<SearchResults, ApiE
     .await?;
     let hits = rows
         .into_iter()
-        .filter_map(|(id, field, lang, text)| {
+        .filter_map(|(id, field, lang, text, property)| {
             Some(SearchHit {
                 id: id.parse().ok()?,
-                matched: Match { field, lang, text },
+                matched: Match {
+                    property,
+                    ..Match::new(field, lang, text)
+                },
             })
         })
         .collect();

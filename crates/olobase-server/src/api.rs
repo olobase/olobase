@@ -1973,8 +1973,9 @@ async fn search(
         .map(|(t, _)| t.clone())
         .collect();
     ids.extend(type_ids.iter().cloned());
-    let labels = store::terms(&state.pool, &ids, "label").await?;
     let descriptions = store::terms(&state.pool, &ids, "description").await?;
+    ids.extend(hits.iter().filter_map(|h| h.matched.property.clone()));
+    let labels = store::terms(&state.pool, &ids, "label").await?;
     let term = |map: Option<&BTreeMap<LangTag, String>>| {
         map.and_then(|m| pick(m, &chain))
             .map(|(l, v)| json!({ "lang": l, "value": v }))
@@ -1984,6 +1985,11 @@ async fn search(
         .map(|h| {
             let id = h.id.to_string();
             let mut r = json!({ "id": id, "kind": h.id.kind(), "match": h.matched });
+            if let Some(p) = &h.matched.property
+                && let Some(l) = term(labels.get(p))
+            {
+                r["match"]["property_label"] = l;
+            }
             if let Some(l) = term(labels.get(&id)) {
                 r["label"] = l;
             }

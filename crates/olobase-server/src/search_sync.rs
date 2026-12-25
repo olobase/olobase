@@ -68,6 +68,18 @@ pub async fn run(pool: PgPool, indexer: Arc<dyn SearchIndexer>, type_key: String
 }
 
 pub async fn ensure_consumer(pool: &PgPool, consumer: &str) -> Result<(), sqlx::Error> {
+    // Rows of the same engine and index for older document versions.
+    if let Some((base, _)) = consumer.rsplit_once(":v") {
+        sqlx::query(
+            "DELETE FROM sync_state
+              WHERE consumer <> $1
+                AND (consumer = $2 OR left(consumer, length($2) + 2) = $2 || ':v')",
+        )
+        .bind(consumer)
+        .bind(base)
+        .execute(pool)
+        .await?;
+    }
     sqlx::query(
         "INSERT INTO sync_state (consumer, last_seq) VALUES ($1, 0) ON CONFLICT DO NOTHING",
     )

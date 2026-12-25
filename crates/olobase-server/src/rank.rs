@@ -2,12 +2,14 @@
 //!
 //! Engines find candidates; this module ranks them into the groups the API
 //! promises whatever the engine: a label or alias equal to the text (1), one
-//! that starts with it (2), one that contains it (3), then candidates only
-//! the engine found (4: typos). Within a group labels come before aliases,
-//! shorter texts first, then the engine's own order. Pure; no I/O.
+//! that starts with it (2), one that contains it (3), the same for statement
+//! values (4, 5, 6), then candidates only the engine found (7: typos in a
+//! label or alias). Within a group labels come before aliases, shorter texts
+//! first, then the engine's own order. Pure; no I/O.
 //!
 //! A candidate is the engine's copy of the search document: `labels` and
-//! `aliases` arrays of `{lang, text, norm}`.
+//! `aliases` arrays of `{lang, text, norm}`, `values` of
+//! `{property, lang?, text, norm}`.
 
 use olobase_core::lang::normalize;
 use olobase_core::{EntityId, LangTag};
@@ -30,7 +32,7 @@ pub fn queries(text: &str, langs: &[LangTag]) -> (String, Vec<String>) {
 }
 
 /// Whether the text has a letter or digit: without one an engine may
-/// match everything, so only real matches (groups 1–3) are kept.
+/// match everything, so only real matches (groups 1–6) are kept.
 pub fn searchable(text: &str) -> bool {
     text.chars().any(char::is_alphanumeric)
 }
@@ -58,19 +60,32 @@ pub fn rank_of(norm: &str, queries: &[String]) -> Option<u8> {
 /// index in that array.
 pub type Hint = (u8, usize);
 
-const FIELDS: [(&str, &str, u8); 2] = [("label", "labels", 0), ("alias", "aliases", 1)];
+/// The group of an engine-only (typo) match.
+pub const TYPO: u8 = 7;
+
+/// (match type, array, field rank, group offset): values rank after labels
+/// and aliases.
+const FIELDS: [(&str, &str, u8, u8); 3] = [
+    ("label", "labels", 0, 0),
+    ("alias", "aliases", 1, 0),
+    ("value", "values", 2, 3),
+];
 
 fn term_match(doc: &Value, list: &str, field: &str, i: usize) -> Option<Match> {
     let t = &doc[list][i];
     Some(Match {
-        field: field.into(),
-        lang: t["lang"].as_str().map(str::to_owned),
-        text: t["text"].as_str()?.to_owned(),
+        property: t["property"].as_str().map(str::to_owned),
+        ..Match::new(
+            field,
+            t["lang"].as_str().map(str::to_owned),
+            t["text"].as_str()?,
+        )
     })
 }
 
-/// The best label or alias of a candidate: `(group, field rank, length, match)`.
-/// For a typo match: the engine's hint, else the term closest to a query.
+/// The best label, alias or value of a candidate: `(group, field rank,
+/// length, match)`. For a typo match (labels and aliases only): the
+/// engine's hint, else the term closest to a query.
 pub fn best_match(
     doc: &Value,
     queries: &[String],
@@ -79,17 +94,17 @@ pub fn best_match(
     let mut best: Option<(u8, u8, usize, Match)> = None;
     // (distance, field rank, field, list, index)
     let mut closest: Option<(usize, u8, &str, &str, usize)> = None;
-    for (field, list, field_rank) in FIELDS {
+    for (field, list, field_rank, offset) in FIELDS {
         for (i, t) in doc[list].as_array().into_iter().flatten().enumerate() {
             let (Some(text), Some(norm)) = (t["text"].as_str(), t["norm"].as_str()) else {
                 continue;
             };
             if let Some(rank) = rank_of(norm, queries) {
-                let key = (rank, field_rank, text.chars().count());
+                let key = (rank + offset, field_rank, text.chars().count());
                 if best.as_ref().is_none_or(|b| key < (b.0, b.1, b.2)) {
                     best = term_match(doc, list, field, i).map(|m| (key.0, key.1, key.2, m));
                 }
-            } else {
+            } else if offset == 0 {
                 let d = distance(norm, queries);
                 if closest.is_none_or(|c| (d, field_rank) < (c.0, c.1)) {
                     closest = Some((d, field_rank, field, list, i));
@@ -99,16 +114,16 @@ pub fn best_match(
     }
     best.or_else(|| {
         let (field_rank, m) = match hint {
-            Some((fr, i)) => {
-                let (field, list, _) = FIELDS[fr as usize % 2];
+            Some((fr, i)) if fr < 2 => {
+                let (field, list, _, _) = FIELDS[fr as usize];
                 (fr, term_match(doc, list, field, i)?)
             }
-            None => {
+            _ => {
                 let (_, fr, field, list, i) = closest?;
                 (fr, term_match(doc, list, field, i)?)
             }
         };
-        Some((4, field_rank, m.text.chars().count(), m))
+        Some((TYPO, field_rank, m.text.chars().count(), m))
     })
 }
 
@@ -178,7 +193,7 @@ pub fn order<'a>(
         let Some((rank, field_rank, len, matched)) = best_match(doc, queries, hint) else {
             continue;
         };
-        if rank == 4 && !searchable {
+        if rank == TYPO && !searchable {
             continue;
         }
         ranked.push((rank, field_rank, len, order, SearchHit { id, matched }));
@@ -223,7 +238,7 @@ mod tests {
         assert_eq!((rank, fr, m.text.as_str()), (2, 1, "Constantinople"));
         // A typo: the closest term without a hint, the hinted one with it.
         let (rank, _, _, m) = best_match(&doc, &q("constantinopel"), None).unwrap();
-        assert_eq!((rank, m.text.as_str()), (4, "Constantinople"));
+        assert_eq!((rank, m.text.as_str()), (TYPO, "Constantinople"));
         let (_, _, _, m) = best_match(&doc, &q("constantinopel"), Some((1, 0))).unwrap();
         assert_eq!(m.text, "Old Town");
     }

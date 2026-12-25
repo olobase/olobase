@@ -54,7 +54,7 @@ impl Meili {
             url: url.trim_end_matches('/').to_owned(),
             key,
             index: index.to_owned(),
-            consumer: format!("search:meilisearch:{index}"),
+            consumer: format!("search:meilisearch:{index}:v{}", crate::search::DOC_VERSION),
         }
     }
 
@@ -134,7 +134,8 @@ impl Meili {
             .send(
                 self.request(reqwest::Method::PATCH, &format!("/indexes/{}/settings", self.index))
                     .json(&json!({
-                        "searchableAttributes": ["labels.norm", "aliases.norm"],
+                        "searchableAttributes": ["labels.norm", "aliases.norm", "values.norm"],
+                        "typoTolerance": { "disableOnAttributes": ["values.norm"] },
                         "filterableAttributes": ["id", "kind", "types"],
                         "rankingRules": ["words", "exactness", "typo", "attribute", "proximity", "sort"],
                         "pagination": { "maxTotalHits": WINDOW },
@@ -244,7 +245,7 @@ impl SearchIndex for Meili {
                         "limit": window,
                         "offset": 0,
                         "filter": filter(q),
-                        "attributesToRetrieve": ["id", "kind", "types", "labels", "aliases"],
+                        "attributesToRetrieve": ["id", "kind", "types", "labels", "aliases", "values"],
                         "showMatchesPosition": true,
                         "facets": facet_fields(q),
                     })),
@@ -268,7 +269,10 @@ impl SearchIndex for Meili {
                 // among the candidates instead.
                 let real: Vec<&Value> = found
                     .iter()
-                    .filter(|h| crate::rank::best_match(h, &queries, None).is_some_and(|m| m.0 < 4))
+                    .filter(|h| {
+                        crate::rank::best_match(h, &queries, None)
+                            .is_some_and(|m| m.0 < crate::rank::TYPO)
+                    })
                     .collect();
                 let total = Total {
                     value: real.len() as u64,

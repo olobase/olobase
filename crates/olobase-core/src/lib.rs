@@ -19,7 +19,7 @@ pub use error::ParseError;
 pub use lang::LangTag;
 pub use merge::{Conflict, Conflicts, merge};
 pub use model::*;
-pub use search::{SearchDoc, SearchTerm, search_doc};
+pub use search::{SearchDoc, SearchTerm, SearchValue, search_doc, search_values};
 pub use validate::{
     RefSet, Resolved, ValidationConfig, ValidationError, check_references, check_structure,
     referenced_ids, validate,

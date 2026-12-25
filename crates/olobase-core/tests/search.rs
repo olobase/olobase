@@ -24,8 +24,10 @@ fn search_doc_holds_terms_types_and_values() {
             "P5": [
                 { "value": { "type": "string", "value": "ABC-1" } },
                 { "value": { "type": "string", "value": "old" }, "rank": "deprecated" },
+                { "value": { "type": "string", "value": "ABC-1" } },
                 { "value": { "type": "somevalue" } }
             ],
+            "P7": [{ "value": { "type": "text", "text": "IRMAK Suyu", "lang": "tr" } }],
             "P6": [{ "value": { "type": "item", "value": "E9" } }]
         }
     }));
@@ -52,7 +54,22 @@ fn search_doc_holds_terms_types_and_values() {
         d.types.iter().map(|t| t.to_string()).collect::<Vec<_>>(),
         ["E2"]
     );
-    assert_eq!(d.values, ["Q45472", "ABC-1"]);
+    // Text values once per property; texts normalized for their language,
+    // strings and external IDs without language-specific case folding.
+    let values: Vec<_> = d
+        .values
+        .iter()
+        .map(|v| (v.property.to_string(), v.text.as_str(), v.norm.as_str()))
+        .collect();
+    assert_eq!(
+        values,
+        [
+            ("P4".into(), "Q45472", "q45472"),
+            ("P5".into(), "ABC-1", "abc-1"),
+            ("P7".into(), "IRMAK Suyu", "ırmak suyu"),
+        ]
+    );
+    assert_eq!(d.values[2].lang.as_ref().unwrap().to_string(), "tr");
 }
 
 #[test]

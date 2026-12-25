@@ -35,8 +35,51 @@ pub struct SearchDoc {
     pub descriptions: Vec<SearchTerm>,
     /// Values of the type property in statements that are not deprecated.
     pub types: Vec<ItemId>,
-    /// String and external-id values of statements that are not deprecated.
-    pub values: Vec<String>,
+    /// Text values of statements that are not deprecated.
+    pub values: Vec<SearchValue>,
+}
+
+/// A searchable statement value: a string, an external ID or a text.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct SearchValue {
+    pub property: PropertyId,
+    /// Texts only; strings and external IDs have no language.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lang: Option<LangTag>,
+    pub text: String,
+    /// `text` normalized for `lang` (strings and external IDs: for `und`,
+    /// no language-specific case folding).
+    pub norm: String,
+}
+
+/// The searchable values of an entity's statements that are not deprecated
+/// (main values only, each once per property).
+pub fn search_values(doc: &crate::model::EntityDoc) -> Vec<SearchValue> {
+    let und: LangTag = "und".parse().expect("valid language tag");
+    let mut out: Vec<SearchValue> = Vec::new();
+    for (property, statements) in &doc.statements {
+        for s in statements.iter().filter(|s| s.rank != Rank::Deprecated) {
+            let (lang, text) = match s.value.value() {
+                Some(Value::String { value } | Value::ExternalId { value }) => (None, value),
+                Some(Value::Text { text, lang }) => (Some(lang), text),
+                _ => continue,
+            };
+            if text.trim().is_empty()
+                || out
+                    .iter()
+                    .any(|v| v.property == *property && v.text == *text && v.lang.as_ref() == lang)
+            {
+                continue;
+            }
+            out.push(SearchValue {
+                property: *property,
+                lang: lang.cloned(),
+                text: text.clone(),
+                norm: normalize(text, lang.unwrap_or(&und)),
+            });
+        }
+    }
+    out
 }
 
 fn term(lang: &LangTag, text: &str) -> SearchTerm {
@@ -60,7 +103,6 @@ pub fn search_doc(entity: &Entity, type_property: Option<PropertyId>) -> SearchD
         .collect();
 
     let mut types = Vec::new();
-    let mut values = Vec::new();
     for (property, statements) in &doc.statements {
         for s in statements.iter().filter(|s| s.rank != Rank::Deprecated) {
             match s.value.value() {
@@ -68,11 +110,6 @@ pub fn search_doc(entity: &Entity, type_property: Option<PropertyId>) -> SearchD
                     if Some(*property) == type_property && !types.contains(value) =>
                 {
                     types.push(*value);
-                }
-                Some(Value::String { value } | Value::ExternalId { value })
-                    if !values.contains(value) =>
-                {
-                    values.push(value.clone());
                 }
                 _ => {}
             }
@@ -88,6 +125,6 @@ pub fn search_doc(entity: &Entity, type_property: Option<PropertyId>) -> SearchD
         aliases,
         descriptions,
         types,
-        values,
+        values: search_values(doc),
     }
 }

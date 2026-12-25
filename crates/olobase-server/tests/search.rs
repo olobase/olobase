@@ -62,6 +62,7 @@ conformance!(
     type_filter,
     edits_and_deletes_are_followed,
     totals_and_facets,
+    statement_values,
     bad_requests,
 );
 
@@ -150,6 +151,65 @@ async fn ranking_and_language_aware_case(app: App) {
     let b = search(&app, "q=istanbul&limit=2&offset=2").await;
     assert_eq!(ids(&b), ["E4"]);
     assert_eq!(b["next_offset"], Value::Null);
+}
+
+/// String, external-id and text values are found after labels and aliases,
+/// with the property; deprecated values are not.
+async fn statement_values(app: App) {
+    app.seed().await; // P1, E1
+    for doc in [
+        json!({"kind":"property","datatype":"external_id","labels":{"en":"Wikidata ID"}}), // P2
+        json!({"kind":"property","datatype":"string","labels":{"en":"inventory code"}}),   // P3
+        json!({"kind":"property","datatype":"text","labels":{"en":"motto"}}),              // P4
+    ] {
+        create(&app, doc).await;
+    }
+    let museum = create(&app, json!({"kind":"item","labels":{"en":"Q1234 museum"}})).await;
+    let ada = create(
+        &app,
+        json!({"kind":"item","labels":{"en":"Ada"},"statements":{
+            "P2":[{"value":{"type":"external_id","value":"Q1234"}}],
+            "P3":[{"value":{"type":"string","value":"ABC-123"}},
+                  {"value":{"type":"string","value":"ZZOLD-9"},"rank":"deprecated"}],
+            "P4":[{"value":{"type":"text","text":"IRMAK Suyu","lang":"tr"}}]
+        }}),
+    )
+    .await;
+    settle(&app).await;
+
+    // A label that starts with the text comes before an equal value.
+    let b = search(&app, "q=Q1234").await;
+    assert_eq!(ids(&b), [museum.as_str(), ada.as_str()], "{b}");
+    assert_eq!(
+        b["results"][1]["match"],
+        json!({"type":"value","text":"Q1234","property":"P2",
+               "property_label":{"lang":"en","value":"Wikidata ID"}})
+    );
+    assert_eq!(b["results"][1]["label"]["value"], "Ada");
+    assert_eq!(b["total"]["value"], 2, "{b}");
+
+    // Word prefix of a value; texts folded for their language.
+    let b = search(&app, "q=abc").await;
+    assert_eq!(ids(&b), [ada.as_str()], "{b}");
+    assert_eq!(b["results"][0]["match"]["property"], "P3");
+    let b = search(&app, "q=ırmak&lang=tr").await;
+    assert_eq!(ids(&b), [ada.as_str()], "{b}");
+    assert_eq!(b["results"][0]["match"]["lang"], "tr");
+
+    // Deprecated values are not searched.
+    assert!(ids(&search(&app, "q=zzold").await).is_empty());
+
+    // A removed value is no longer found.
+    let (s, b) = app
+        .put(
+            &format!("/entities/{ada}"),
+            json!({"base_rev":1,"kind":"item","labels":{"en":"Ada"}}),
+        )
+        .await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    settle(&app).await;
+    assert!(ids(&search(&app, "q=abc").await).is_empty());
+    assert_eq!(ids(&search(&app, "q=Q1234").await), [museum.as_str()]);
 }
 
 async fn ids_and_keys_come_first_and_once(app: App) {
