@@ -1132,15 +1132,24 @@ async fn new_property_errors(
         .iter()
         .map(|p| normalize(&key_label(&p.key), new.lang))
         .collect();
-    let rows: Vec<(String, String)> = sqlx::query_as(
-        "SELECT norm, entity_id FROM term
-         WHERE kind = 'label' AND entity_kind = 'property' AND lang = $1 AND norm = ANY($2)",
+    let rows: Vec<(String, String, Option<String>)> = sqlx::query_as(
+        "SELECT t.norm, t.entity_id, e.doc->>'key' FROM term t
+         JOIN entity e ON e.id = t.entity_id
+         WHERE t.kind = 'label' AND t.entity_kind = 'property' AND t.lang = $1 AND t.norm = ANY($2)",
     )
     .bind(new.lang.to_string())
     .bind(&norms)
     .fetch_all(&mut **tx)
     .await?;
-    let owners: HashMap<String, String> = rows.into_iter().collect();
+    // A concurrent write created one of these keys after this one planned:
+    // start over, so the key resolves to the property that now exists.
+    if let Some((_, _, Some(key))) = rows.iter().find(|(_, _, k)| {
+        k.as_deref()
+            .is_some_and(|k| new.list.iter().any(|p| p.key == k))
+    }) {
+        return Err(ApiError::KeyConflict(key.clone()));
+    }
+    let owners: HashMap<String, String> = rows.into_iter().map(|(n, id, _)| (n, id)).collect();
     let own_label = (doc.kind == EntityKind::Property)
         .then(|| doc.labels.get(new.lang).map(|l| normalize(l, new.lang)))
         .flatten();

@@ -2423,3 +2423,24 @@ async fn api_tokens_managed_by_the_admin() {
         .unwrap();
     assert_eq!(r.status(), StatusCode::NOT_FOUND);
 }
+
+#[tokio::test]
+async fn labels_and_prefixes() {
+    let Some(app) = app().await else { return };
+    app.seed().await; // P1 instance_of ("instance of" / "örneği"), E1 human / insan
+    let (s, b) = app.get("/labels?ids=E1,P1,E999,E1&lang=tr").await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert_eq!(b["labels"]["E1"]["value"], "insan");
+    assert_eq!(b["labels"]["P1"]["value"], "örneği");
+    assert!(b["labels"].get("E999").is_none());
+    let (s, _) = app.get("/labels?ids=nope").await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    let (_, b) = app.get("/labels").await;
+    assert_eq!(b["labels"], json!({}));
+
+    let (s, b) = app.get("/sparql/prefixes").await;
+    assert_eq!(s, StatusCode::OK);
+    let p = b["prefixes"].as_array().unwrap();
+    assert!(p.iter().any(|x| x["prefix"] == "obd"));
+    assert!(p.iter().any(|x| x["prefix"] == "rdfs"));
+}

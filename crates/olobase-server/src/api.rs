@@ -66,6 +66,8 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/search", get(search))
         .route("/validate", post(validate))
         .route("/sparql", get(sparql_get).post(sparql_post))
+        .route("/sparql/prefixes", get(sparql_prefixes))
+        .route("/labels", get(labels))
         .with_state(state)
 }
 
@@ -1422,6 +1424,54 @@ async fn read(
     }
     add_warnings(&mut body, warnings, &state, params.keys);
     Ok(Json(body).into_response())
+}
+
+#[derive(Deserialize)]
+struct LabelsParams {
+    ids: Option<String>,
+    lang: Option<String>,
+}
+
+const LABELS_MAX: usize = 500;
+
+/// `GET /labels?ids=E1,P2&lang=de`: one label per entity, for tools that show
+/// many IDs at once (query results). Unknown IDs are left out.
+async fn labels(
+    State(state): State<Arc<AppState>>,
+    Query(p): Query<LabelsParams>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let list = p.ids.unwrap_or_default();
+    let mut ids = Vec::new();
+    for raw in list.split(',').map(str::trim).filter(|t| !t.is_empty()) {
+        let id: EntityId = raw
+            .parse()
+            .map_err(|e| ApiError::BadRequest(format!("`ids`: {e}")))?;
+        ids.push(id.to_string());
+    }
+    ids.sort();
+    ids.dedup();
+    if ids.len() > LABELS_MAX {
+        return Err(ApiError::BadRequest(format!(
+            "at most {LABELS_MAX} IDs per request"
+        )));
+    }
+    let chain = lang_chain(&state, &p.lang)?;
+    Ok(Json(
+        json!({ "labels": labels_in(&state, &ids, &chain).await? }),
+    ))
+}
+
+/// `GET /sparql/prefixes`: the prefixes every query may use without
+/// declaring them.
+async fn sparql_prefixes(State(state): State<Arc<AppState>>) -> Json<serde_json::Value> {
+    let ns = olobase_core::rdf::Namespaces::new(&state.base_iri);
+    let mut p: Vec<_> = ns
+        .prefixes()
+        .into_iter()
+        .map(|(prefix, iri)| json!({ "prefix": prefix, "iri": iri }))
+        .collect();
+    p.sort_by(|a, b| a["prefix"].as_str().cmp(&b["prefix"].as_str()));
+    Json(json!({ "prefixes": p }))
 }
 
 /// One label per entity, chosen along `chain`: `{ "E5": { "lang", "value" } }`.
