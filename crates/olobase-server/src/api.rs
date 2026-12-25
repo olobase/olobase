@@ -29,9 +29,24 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/auth/login", post(login))
         .route("/auth/whoami", get(whoami))
         .route("/auth/config", get(auth_config))
+        .route("/auth/oidc/{id}/start", get(oidc_start))
+        .route("/auth/oidc/callback", get(oidc_callback))
         .route(
             "/admin/oidc-providers",
             get(list_providers).post(create_provider),
+        )
+        .route("/admin/members", get(list_members))
+        .route(
+            "/admin/members/{id}",
+            axum::routing::put(update_member).delete(delete_member),
+        )
+        .route(
+            "/admin/api-tokens",
+            get(list_api_tokens).post(create_api_token),
+        )
+        .route(
+            "/admin/api-tokens/{id}",
+            axum::routing::delete(delete_api_token),
         )
         .route("/admin/oidc-providers/test", post(test_provider))
         .route(
@@ -163,6 +178,8 @@ fn require_actor(state: &AppState, headers: &HeaderMap) -> Result<Actor, ApiErro
         Ok(Some(actor)) => Ok(actor),
         Ok(None) => Err(ApiError::Unauthorized),
         Err(AuthError::Invalid) => Err(ApiError::InvalidCredentials),
+        Err(AuthError::Pending) => Err(ApiError::MembershipPending),
+        Err(AuthError::Suspended) => Err(ApiError::MemberSuspended),
     }
 }
 
@@ -237,7 +254,7 @@ async fn whoami(
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
     let actor = require_actor(&state, &headers)?;
-    let admin = actor.id == crate::auth::ADMIN_USER;
+    let admin = is_admin(&state, &actor);
     Ok(Json(json!({ "id": actor.id, "name": actor.name, "admin": admin })).into_response())
 }
 
@@ -245,11 +262,16 @@ async fn whoami(
 /// alone, since whoever adds a provider decides who can write.
 fn require_admin(state: &AppState, headers: &HeaderMap) -> Result<Actor, ApiError> {
     let actor = require_actor(state, headers)?;
-    if actor.id == crate::auth::ADMIN_USER {
+    if is_admin(state, &actor) {
         Ok(actor)
     } else {
         Err(ApiError::AdminOnly)
     }
+}
+
+/// The built-in admin, or a member with the admin role.
+fn is_admin(state: &AppState, actor: &Actor) -> bool {
+    actor.id == crate::auth::ADMIN_USER || state.oidc.members.is_admin(&actor.id)
 }
 
 /// `GET /auth/config`: how to sign in here, for clients such as the panel.
@@ -262,8 +284,8 @@ async fn auth_config(State(state): State<Arc<AppState>>) -> Result<Response, Api
     let oidc: Vec<_> = rows
         .iter()
         .map(|p| {
-            json!({ "id": p.id, "name": p.name, "issuer": p.issuer,
-                    "client_id": p.client_id, "scopes": p.scopes })
+            json!({ "id": p.id, "name": p.name, "kind": p.kind, "flow": p.flow,
+                    "issuer": p.issuer, "client_id": p.client_id, "scopes": p.scopes })
         })
         .collect();
     Ok(Json(json!({ "password_login": state.admin.is_some(), "oidc": oidc })).into_response())
@@ -285,24 +307,43 @@ async fn list_providers(
         .into_iter()
         .map(|p| {
             let keys = p.enabled.then(|| status.get(&p.issuer).cloned()).flatten();
+            let has_secret = p.client_secret.is_some();
             let mut v = json!(p);
             v["keys"] = json!(keys);
+            v["has_secret"] = json!(has_secret);
             v
         })
         .collect();
-    Ok(Json(json!({ "providers": list })).into_response())
+    Ok(Json(json!({
+        "providers": list,
+        // To register at providers that sign in through the server.
+        "callback_url": callback_url(&state, &headers),
+        "server_sign_in": state.sessions.is_some(),
+        "secrets": state.secret_box.is_some(),
+    }))
+    .into_response())
+}
+
+/// What a save does with the stored client secret.
+enum SecretChange {
+    Keep,
+    Set(Vec<u8>),
+    Clear,
 }
 
 /// Checks a provider before it is saved: its settings, and that its
-/// discovery document and keys can be fetched (enabled providers only).
+/// discovery document and keys can be fetched (enabled OpenID Connect
+/// providers only).
 async fn checked_provider(
     state: &AppState,
     id: uuid::Uuid,
     body: &Bytes,
-) -> Result<crate::oidc::Provider, ApiError> {
-    let input: crate::oidc::ProviderInput = serde_json::from_slice(body)
+    insert: bool,
+) -> Result<(crate::oidc::Provider, SecretChange), ApiError> {
+    let mut input: crate::oidc::ProviderInput = serde_json::from_slice(body)
         .map_err(|e| ApiError::BadRequest(format!("invalid request body: {e}")))?;
-    let p = input.into_provider(id).map_err(|errors| {
+    let secret = input.client_secret.take().map(|s| s.trim().to_owned());
+    let invalid = |errors: Vec<(&'static str, String)>| {
         ApiError::Validation(
             errors
                 .into_iter()
@@ -315,31 +356,81 @@ async fn checked_provider(
                 })
                 .collect(),
         )
-    })?;
-    if p.enabled {
+    };
+    let p = input.into_provider(id).map_err(invalid)?;
+    let change = match secret.as_deref() {
+        None => SecretChange::Keep,
+        Some("") => SecretChange::Clear,
+        Some(plain) => match &state.secret_box {
+            Some(b) => SecretChange::Set(b.seal(plain, id.as_bytes())),
+            None => {
+                return Err(invalid(vec![(
+                    "client_secret",
+                    "the server cannot store client secrets: set OLOBASE_SECRET_KEY".into(),
+                )]));
+            }
+        },
+    };
+    if p.server_flow() && state.sessions.is_none() {
+        return Err(invalid(vec![(
+            "flow",
+            "signing in through the server needs OLOBASE_SESSION_SECRET".into(),
+        )]));
+    }
+    if p.is_github() {
+        let has = match &change {
+            SecretChange::Set(_) => true,
+            SecretChange::Clear => false,
+            SecretChange::Keep if insert => false,
+            SecretChange::Keep => sqlx::query_scalar::<_, bool>(
+                "SELECT client_secret IS NOT NULL FROM oidc_provider WHERE id = $1",
+            )
+            .bind(id)
+            .fetch_optional(&state.pool)
+            .await?
+            .unwrap_or(false),
+        };
+        if !has {
+            return Err(invalid(vec![(
+                "client_secret",
+                "GitHub needs the OAuth app's client secret".into(),
+            )]));
+        }
+    }
+    if p.enabled && !p.is_github() {
         state
             .oidc
             .fetch_keys(&p.issuer)
             .await
             .map_err(|e| ApiError::violation("issuer", "provider_unreachable", e))?;
     }
-    Ok(p)
+    Ok((p, change))
 }
 
 /// Stores a provider and tells every server copy.
 async fn save_provider(
     state: &AppState,
     p: &crate::oidc::Provider,
+    secret: &SecretChange,
     insert: bool,
 ) -> Result<bool, ApiError> {
+    // $12: keep the stored secret; $13: the new one (NULL removes it).
     let sql = if insert {
         "INSERT INTO oidc_provider
-           (id, name, issuer, audience, client_id, scopes, id_claim, name_claim, enabled)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)"
+           (id, name, issuer, audience, client_id, scopes, id_claim, name_claim, enabled,
+            kind, flow, client_secret, signup)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, CASE WHEN $12 THEN NULL ELSE $13 END, $14)"
     } else {
         "UPDATE oidc_provider SET name = $2, issuer = $3, audience = $4, client_id = $5,
-           scopes = $6, id_claim = $7, name_claim = $8, enabled = $9, updated_at = now()
+           scopes = $6, id_claim = $7, name_claim = $8, enabled = $9, kind = $10, flow = $11,
+           client_secret = CASE WHEN $12 THEN client_secret ELSE $13 END, signup = $14,
+           updated_at = now()
          WHERE id = $1"
+    };
+    let (keep, new_secret) = match secret {
+        SecretChange::Keep => (true, None),
+        SecretChange::Set(b) => (false, Some(b.clone())),
+        SecretChange::Clear => (false, None),
     };
     let mut tx = state.pool.begin().await?;
     let done = sqlx::query(sql)
@@ -352,6 +443,11 @@ async fn save_provider(
         .bind(&p.id_claim)
         .bind(&p.name_claim)
         .bind(p.enabled)
+        .bind(&p.kind)
+        .bind(&p.flow)
+        .bind(keep)
+        .bind(new_secret)
+        .bind(&p.signup)
         .execute(&mut *tx)
         .await;
     let done = match done {
@@ -386,9 +482,13 @@ async fn create_provider(
     body: Bytes,
 ) -> Result<Response, ApiError> {
     require_admin(&state, &headers)?;
-    let p = checked_provider(&state, uuid::Uuid::new_v4(), &body).await?;
-    save_provider(&state, &p, true).await?;
-    Ok((StatusCode::CREATED, Json(json!(p))).into_response())
+    let (p, secret) = checked_provider(&state, uuid::Uuid::new_v4(), &body, true).await?;
+    save_provider(&state, &p, &secret, true).await?;
+    Ok((
+        StatusCode::CREATED,
+        Json(provider_json(&state, p.id).await?),
+    )
+        .into_response())
 }
 
 /// `PUT /admin/oidc-providers/{id}`.
@@ -399,11 +499,11 @@ async fn update_provider(
     body: Bytes,
 ) -> Result<Response, ApiError> {
     require_admin(&state, &headers)?;
-    let p = checked_provider(&state, id, &body).await?;
-    if !save_provider(&state, &p, false).await? {
+    let (p, secret) = checked_provider(&state, id, &body, false).await?;
+    if !save_provider(&state, &p, &secret, false).await? {
         return Err(ApiError::NotFound(format!("provider {id}")));
     }
-    Ok(Json(json!(p)).into_response())
+    Ok(Json(provider_json(&state, id).await?).into_response())
 }
 
 /// `DELETE /admin/oidc-providers/{id}`: its tokens stop working at once.
@@ -425,6 +525,437 @@ async fn delete_provider(
     notify_oidc(&mut tx).await?;
     tx.commit().await?;
     state.oidc.reload(&state.pool).await?;
+    Ok(StatusCode::NO_CONTENT.into_response())
+}
+
+/// A stored provider as the admin sees it (no secret, only whether there is one).
+async fn provider_json(state: &AppState, id: uuid::Uuid) -> Result<serde_json::Value, ApiError> {
+    let p: crate::oidc::Provider = sqlx::query_as("SELECT * FROM oidc_provider WHERE id = $1")
+        .bind(id)
+        .fetch_one(&state.pool)
+        .await?;
+    let has_secret = p.client_secret.is_some();
+    let mut v = json!(p);
+    v["has_secret"] = json!(has_secret);
+    Ok(v)
+}
+
+/// This server as browsers reach it: `OLOBASE_PUBLIC_URL`, else the `Host`
+/// header (plain http; set the variable behind an https proxy).
+fn public_base(state: &AppState, headers: &HeaderMap) -> String {
+    if let Some(u) = &state.public_url {
+        return u.clone();
+    }
+    let host = headers
+        .get(header::HOST)
+        .and_then(|h| h.to_str().ok())
+        .unwrap_or("localhost");
+    format!("http://{host}")
+}
+
+fn callback_url(state: &AppState, headers: &HeaderMap) -> String {
+    format!("{}/auth/oidc/callback", public_base(state, headers))
+}
+
+const LOGIN_COOKIE: &str = "olobase_login";
+
+#[derive(Deserialize)]
+struct StartParams {
+    return_to: String,
+}
+
+/// `GET /auth/oidc/{id}/start?return_to=…`: sends the browser to the
+/// provider. `return_to` must be on an origin in `OLOBASE_CORS_ORIGINS`
+/// (the session token is handed to it).
+async fn oidc_start(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<uuid::Uuid>,
+    Query(params): Query<StartParams>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    let sessions = state
+        .sessions
+        .clone()
+        .ok_or_else(|| ApiError::NotFound("signing in through the server is not set up".into()))?;
+    let return_to = reqwest::Url::parse(&params.return_to)
+        .ok()
+        .filter(|u| {
+            let origin = u.origin().ascii_serialization();
+            state.cors_origins.contains(&origin)
+        })
+        .ok_or_else(|| {
+            ApiError::BadRequest(
+                "`return_to` must be a page on an origin listed in OLOBASE_CORS_ORIGINS".into(),
+            )
+        })?;
+    let redirect_uri = callback_url(&state, &headers);
+    let (url, cookie) = state
+        .oidc
+        .start(id, &redirect_uri, return_to.as_str(), &sessions)
+        .map_err(ApiError::NotFound)?;
+    let secure = if redirect_uri.starts_with("https://") {
+        "; Secure"
+    } else {
+        ""
+    };
+    let cookie = format!(
+        "{LOGIN_COOKIE}={cookie}; Path=/auth/oidc; HttpOnly; SameSite=Lax; Max-Age=600{secure}"
+    );
+    Ok((
+        StatusCode::FOUND,
+        [
+            (header::LOCATION, url),
+            (header::SET_COOKIE, cookie),
+            (header::CACHE_CONTROL, "no-store".into()),
+        ],
+    )
+        .into_response())
+}
+
+#[derive(Deserialize)]
+struct CallbackParams {
+    code: Option<String>,
+    state: Option<String>,
+    error: Option<String>,
+    error_description: Option<String>,
+}
+
+/// `GET /auth/oidc/callback`: where providers send the browser back. Ends
+/// at `return_to` with `#token=…&expires_at=…`, or `#error=…`; a fragment
+/// never reaches a server.
+async fn oidc_callback(
+    State(state): State<Arc<AppState>>,
+    Query(params): Query<CallbackParams>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    let sessions = state
+        .sessions
+        .clone()
+        .ok_or_else(|| ApiError::NotFound("signing in through the server is not set up".into()))?;
+    let login = headers
+        .get_all(header::COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(';'))
+        .filter_map(|c| c.trim().strip_prefix(LOGIN_COOKIE)?.strip_prefix('='))
+        .find_map(|c| state.oidc.pending(c, &sessions))
+        .ok_or_else(|| {
+            ApiError::BadRequest(
+                "this sign-in was not started here, took longer than 10 minutes, or was already \
+                 used; start it again"
+                    .into(),
+            )
+        })?;
+    let result = match (&params.error, &params.code, &params.state) {
+        (Some(e), _, _) => Err(params
+            .error_description
+            .clone()
+            .unwrap_or_else(|| format!("the provider refused the sign-in ({e})"))),
+        (None, Some(code), Some(st)) => {
+            let secret = sqlx::query_scalar::<_, Option<Vec<u8>>>(
+                "SELECT client_secret FROM oidc_provider WHERE id = $1",
+            )
+            .bind(login.provider())
+            .fetch_optional(&state.pool)
+            .await?
+            .flatten();
+            let secret = match (secret, &state.secret_box) {
+                (None, _) => Ok(None),
+                (Some(sealed), Some(b)) => b
+                    .open(&sealed, login.provider().as_bytes())
+                    .map(Some)
+                    .ok_or_else(|| "the client secret cannot be read: OLOBASE_SECRET_KEY changed? Enter it again".to_owned()),
+                (Some(_), None) => Err("OLOBASE_SECRET_KEY is not set".to_owned()),
+            };
+            match secret {
+                Ok(secret) => state.oidc.finish(&login, st, code, secret).await,
+                Err(e) => Err(e),
+            }
+        }
+        _ => Err("the provider sent neither a code nor an error".into()),
+    };
+    // Only active members get a session; others learn why.
+    let result = match result {
+        Ok(signed) => {
+            let status = state
+                .oidc
+                .members
+                .sign_in(crate::members::SignIn {
+                    identity: &signed.actor.id,
+                    name: &signed.actor.name,
+                    email: signed.email.as_deref(),
+                    provider: signed.provider,
+                    signup: &signed.signup,
+                })
+                .await?;
+            match status.as_str() {
+                "active" => Ok(signed),
+                "pending" => Err(format!(
+                    "Welcome, {}. Your membership is waiting for an admin's approval; \
+                     you can sign in to edit once it is approved.",
+                    signed.actor.name
+                )),
+                _ => Err("Your membership is suspended. Ask an admin.".into()),
+            }
+        }
+        Err(e) => Err(e),
+    };
+    let fragment = match result {
+        Ok(signed) => {
+            let (token, expires) = sessions.issue(&signed.subject);
+            tracing::info!(actor = %signed.actor.id, "signed in through a provider");
+            // `Z`, not `+00:00`: a `+` in a fragment may come back as a space.
+            let expires_at = chrono::DateTime::from_timestamp(expires as i64, 0)
+                .map(|t| t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
+                .unwrap_or_default();
+            format!("token={}&expires_at={}", pct(&token), pct(&expires_at))
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, "sign-in through a provider ended without a session");
+            format!("error={}", pct(&e))
+        }
+    };
+    let target = format!(
+        "{}#{fragment}",
+        login.r.split('#').next().unwrap_or(&login.r)
+    );
+    let clear = format!("{LOGIN_COOKIE}=; Path=/auth/oidc; HttpOnly; SameSite=Lax; Max-Age=0");
+    Ok((
+        StatusCode::FOUND,
+        [
+            (header::LOCATION, target),
+            (header::SET_COOKIE, clear),
+            (header::CACHE_CONTROL, "no-store".into()),
+        ],
+    )
+        .into_response())
+}
+
+/// Percent-encodes everything but unreserved characters (RFC 3986).
+fn pct(s: &str) -> String {
+    s.bytes()
+        .map(|b| match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {
+                (b as char).to_string()
+            }
+            _ => format!("%{b:02X}"),
+        })
+        .collect()
+}
+
+#[derive(Deserialize)]
+struct MemberParams {
+    status: Option<String>,
+}
+
+/// `GET /admin/members?status=pending`: the members, most recent first.
+async fn list_members(
+    State(state): State<Arc<AppState>>,
+    Query(params): Query<MemberParams>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    require_admin(&state, &headers)?;
+    let rows: Vec<crate::members::Member> = sqlx::query_as(
+        "SELECT * FROM member WHERE $1::text IS NULL OR status = $1 ORDER BY created_at DESC",
+    )
+    .bind(params.status)
+    .fetch_all(&state.pool)
+    .await?;
+    Ok(Json(json!({ "members": rows })).into_response())
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MemberChange {
+    status: Option<String>,
+    role: Option<String>,
+}
+
+/// `PUT /admin/members/{id}` `{ status?, role? }`: approve, suspend, make admin.
+async fn update_member(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<uuid::Uuid>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Response, ApiError> {
+    let me = require_admin(&state, &headers)?;
+    let change: MemberChange = serde_json::from_slice(&body)
+        .map_err(|e| ApiError::BadRequest(format!("invalid request body: {e}")))?;
+    if let Some(s) = &change.status
+        && !matches!(s.as_str(), "active" | "pending" | "disabled")
+    {
+        return Err(ApiError::violation(
+            "status",
+            "invalid_value",
+            "`status` must be `active`, `pending` or `disabled`",
+        ));
+    }
+    if let Some(r) = &change.role
+        && !matches!(r.as_str(), "editor" | "admin")
+    {
+        return Err(ApiError::violation(
+            "role",
+            "invalid_value",
+            "`role` must be `editor` or `admin`",
+        ));
+    }
+    let mut tx = state.pool.begin().await?;
+    let row: Option<crate::members::Member> = sqlx::query_as(
+        "UPDATE member SET status = COALESCE($2, status), role = COALESCE($3, role)
+         WHERE id = $1 RETURNING *",
+    )
+    .bind(id)
+    .bind(&change.status)
+    .bind(&change.role)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let row = row.ok_or_else(|| ApiError::NotFound(format!("member {id}")))?;
+    notify(&mut tx, crate::members::CHANNEL).await?;
+    tx.commit().await?;
+    state.oidc.members.reload().await?;
+    tracing::info!(by = %me.id, member = %row.identity, status = %row.status, role = %row.role, "member changed");
+    Ok(Json(json!(row)).into_response())
+}
+
+/// `DELETE /admin/members/{id}`: forgets a member. Their revisions stay;
+/// signing in again makes them a new member (pending under `approval`).
+async fn delete_member(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<uuid::Uuid>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    require_admin(&state, &headers)?;
+    let mut tx = state.pool.begin().await?;
+    let n = sqlx::query("DELETE FROM member WHERE id = $1")
+        .bind(id)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+    if n == 0 {
+        return Err(ApiError::NotFound(format!("member {id}")));
+    }
+    notify(&mut tx, crate::members::CHANNEL).await?;
+    tx.commit().await?;
+    state.oidc.members.reload().await?;
+    Ok(StatusCode::NO_CONTENT.into_response())
+}
+
+async fn notify(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    channel: &str,
+) -> Result<(), ApiError> {
+    sqlx::query("SELECT pg_notify($1, '')")
+        .bind(channel)
+        .execute(&mut **tx)
+        .await?;
+    Ok(())
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NewApiToken {
+    name: String,
+    /// RFC 3339; absent or null: never.
+    expires_at: Option<chrono::DateTime<chrono::Utc>>,
+}
+
+/// `GET /admin/api-tokens`: the keys, never the keys themselves.
+async fn list_api_tokens(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    require_admin(&state, &headers)?;
+    let rows: Vec<crate::api_tokens::ApiToken> = sqlx::query_as(
+        "SELECT id, name, prefix, expires_at, last_used_at, created_at FROM api_token ORDER BY name",
+    )
+    .fetch_all(&state.pool)
+    .await?;
+    Ok(Json(json!({ "tokens": rows })).into_response())
+}
+
+/// `POST /admin/api-tokens` `{ name, expires_at? }`: a new key, shown once.
+async fn create_api_token(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Response, ApiError> {
+    require_admin(&state, &headers)?;
+    let input: NewApiToken = serde_json::from_slice(&body)
+        .map_err(|e| ApiError::BadRequest(format!("invalid request body: {e}")))?;
+    let name = input.name.trim().to_owned();
+    if !crate::api_tokens::valid_name(&name) {
+        return Err(ApiError::violation(
+            "name",
+            "invalid_value",
+            "a name of letters, digits, `-`, `_` or `.`, at most 64 characters",
+        ));
+    }
+    if input.expires_at.is_some_and(|t| t <= chrono::Utc::now()) {
+        return Err(ApiError::violation(
+            "expires_at",
+            "invalid_value",
+            "the expiry must be in the future",
+        ));
+    }
+    let (token, _) = crate::auth::new_static_token();
+    let id = uuid::Uuid::new_v4();
+    let prefix: String = token.chars().take(12).collect();
+    let mut tx = state.pool.begin().await?;
+    let row = sqlx::query_as::<_, crate::api_tokens::ApiToken>(
+        "INSERT INTO api_token (id, name, digest, prefix, expires_at) VALUES ($1, $2, $3, $4, $5)
+         RETURNING id, name, prefix, expires_at, last_used_at, created_at",
+    )
+    .bind(id)
+    .bind(&name)
+    .bind(crate::api_tokens::digest(&token).as_slice())
+    .bind(&prefix)
+    .bind(input.expires_at)
+    .fetch_one(&mut *tx)
+    .await;
+    let row = match row {
+        Ok(r) => r,
+        Err(sqlx::Error::Database(e)) if e.is_unique_violation() => {
+            return Err(ApiError::violation(
+                "name",
+                "duplicate_name",
+                "another API key has this name",
+            ));
+        }
+        Err(e) => return Err(e.into()),
+    };
+    sqlx::query("SELECT pg_notify($1, '')")
+        .bind(crate::api_tokens::CHANNEL)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    state.api_tokens.reload().await?;
+    let mut v = json!(row);
+    v["token"] = json!(token);
+    Ok((StatusCode::CREATED, Json(v)).into_response())
+}
+
+/// `DELETE /admin/api-tokens/{id}`: the key stops working at once.
+async fn delete_api_token(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<uuid::Uuid>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    require_admin(&state, &headers)?;
+    let mut tx = state.pool.begin().await?;
+    let n = sqlx::query("DELETE FROM api_token WHERE id = $1")
+        .bind(id)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+    if n == 0 {
+        return Err(ApiError::NotFound(format!("API key {id}")));
+    }
+    sqlx::query("SELECT pg_notify($1, '')")
+        .bind(crate::api_tokens::CHANNEL)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    state.api_tokens.reload().await?;
     Ok(StatusCode::NO_CONTENT.into_response())
 }
 

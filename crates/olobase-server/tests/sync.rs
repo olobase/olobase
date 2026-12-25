@@ -111,6 +111,8 @@ async fn env() -> Option<Env> {
         cors_origins: vec!["http://localhost:4200".into()],
         trusted_proxies: vec![],
         admin: None,
+        public_url: None,
+        secret_key: None,
     };
     let pool = olobase_server::connect(&config).await.unwrap();
     sync::ensure_consumer(&pool).await.unwrap();

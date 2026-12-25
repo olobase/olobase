@@ -4,15 +4,19 @@
 //! tests build the same app with [`build`].
 
 pub mod api;
+pub mod api_tokens;
 pub mod auth;
 pub mod catalog;
 pub mod config;
 pub mod error;
 pub mod keys;
+pub mod members;
+pub mod notify;
 pub mod oidc;
 pub mod proxy;
 pub mod qlever;
 pub mod search;
+pub mod secret_box;
 pub mod sparql;
 pub mod store;
 pub mod sync;
@@ -55,6 +59,17 @@ pub struct AppState {
     pub search: Arc<dyn search::SearchIndex>,
     /// OpenID Connect sign-in providers, managed by the admin.
     pub oidc: Arc<oidc::Oidc>,
+    /// Signs session tokens (admin, and sign-ins through the server); `None`
+    /// without `OLOBASE_SESSION_SECRET`.
+    pub sessions: Option<Arc<auth::Sessions>>,
+    /// Encrypts client secrets (`OLOBASE_SECRET_KEY`).
+    pub secret_box: Option<secret_box::SecretBox>,
+    /// API keys managed by the admin.
+    pub api_tokens: Arc<api_tokens::ApiTokens>,
+    /// `OLOBASE_PUBLIC_URL`.
+    pub public_url: Option<String>,
+    /// `OLOBASE_CORS_ORIGINS`: also where sign-ins may return to.
+    pub cors_origins: Vec<String>,
 }
 
 /// Connects to PostgreSQL and applies migrations.
@@ -89,7 +104,6 @@ pub async fn build(config: &Config) -> Result<axum::Router, Box<dyn std::error::
 pub async fn build_with_pool(pool: PgPool, config: &Config) -> Result<axum::Router, sqlx::Error> {
     let catalog = Arc::new(Catalog::new(&config.type_property));
     catalog.reload(&pool).await?;
-    tokio::spawn(catalog::listen(pool.clone(), catalog.clone()));
 
     let admin = config.admin.as_ref().map(|a| {
         Arc::new(Admin::new(
@@ -99,22 +113,48 @@ pub async fn build_with_pool(pool: PgPool, config: &Config) -> Result<axum::Rout
             a.name.clone(),
         ))
     });
-    let oidc = oidc::Oidc::new();
+    let members = members::Members::new(pool.clone());
+    members.reload().await?;
+    let oidc = oidc::Oidc::new(members.clone());
     oidc.reload(&pool).await?;
-    tokio::spawn(oidc::listen(pool.clone(), oidc.clone()));
 
-    // Each tries only tokens of its own shape: session tokens, JWTs, then
-    // static tokens.
+    let sessions = admin.as_ref().map(|a| a.sessions());
+    let api_tokens = api_tokens::ApiTokens::new(pool.clone());
+    api_tokens.reload().await?;
+    tokio::spawn(notify::listen(
+        pool.clone(),
+        notify::Caches {
+            catalog: catalog.clone(),
+            oidc: oidc.clone(),
+            api_tokens: api_tokens.clone(),
+            members,
+        },
+    ));
+
+    // Each tries only tokens of its own shape: session tokens (admin, then
+    // external sign-ins), JWTs, then static tokens.
     let mut authenticators: Vec<Box<dyn Authenticator>> = Vec::new();
     if let Some(a) = &admin {
         authenticators.push(Box::new(a.clone()));
     }
+    if let Some(s) = &sessions {
+        authenticators.push(Box::new(oidc::ExternalSessions {
+            sessions: s.clone(),
+            oidc: oidc.clone(),
+        }));
+    }
     authenticators.push(Box::new(oidc.clone()));
+    authenticators.push(Box::new(api_tokens.clone()));
     authenticators.push(Box::new(StaticTokens::new(config.tokens.clone())));
 
     let state = Arc::new(AppState {
         search: Arc::new(search::PgSearch { pool: pool.clone() }),
         oidc,
+        sessions,
+        api_tokens,
+        secret_box: config.secret_key.as_deref().map(secret_box::SecretBox::new),
+        public_url: config.public_url.clone(),
+        cors_origins: config.cors_origins.clone(),
         pool,
         catalog,
         auth: Arc::new(Chain(authenticators)),

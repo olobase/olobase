@@ -29,5 +29,7 @@ sqlx = { version = "0.8", default-features = false, features = ["postgres", "run
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 # Verifies OIDC access tokens (JWT, RS256/ES256) with the provider's keys (JWKS).
 jsonwebtoken = { version = "12", default-features = false, features = ["aws_lc_rs"] }
+# Already used by jsonwebtoken; also encrypts OIDC client secrets (AES-256-GCM).
+aws-lc-rs = "1"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }

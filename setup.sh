@@ -196,6 +196,11 @@ ${QLEVER_HOST_PORT:+QLEVER_HOST_PORT=$QLEVER_HOST_PORT}
 # then replace the hash below and restart olobase.
 OLOBASE_ADMIN_PASSWORD_HASH='$HASH'
 OLOBASE_SESSION_SECRET=$(secret 32)
+# Encrypts the client secrets of sign-in providers in the database. Keep it:
+# without it, stored client secrets have to be entered again.
+OLOBASE_SECRET_KEY=$(secret 32)
+# This server as browsers reach it; sign-in providers send people back here.
+OLOBASE_PUBLIC_URL=${OLOBASE_API_URL:-}
 
 # Login protection: lockout after this many wrong passwords in a row,
 # for this many seconds; attempts per minute from one address.
@@ -203,7 +208,8 @@ OLOBASE_LOGIN_MAX_FAILURES=$LOGIN_MAX_FAILURES
 OLOBASE_LOGIN_LOCKOUT=$(( LOGIN_LOCKOUT_MINUTES * 60 ))
 OLOBASE_LOGIN_RATE=$OLOBASE_LOGIN_RATE
 
-# Static tokens for scripts and bots, comma-separated. Create one with:
+# Static tokens for scripts and bots, comma-separated (API keys can also be
+# created in the control panel: Settings → API keys). Create one with:
 #   docker compose -f deploy/docker-compose.yml run --rm --no-deps olobase new-token <name>
 # and add the printed name=sha256:... entry here.
 OLOBASE_TOKENS=

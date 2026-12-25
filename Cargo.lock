@@ -1168,6 +1168,7 @@ name = "olobase-server"
 version = "0.1.0"
 dependencies = [
  "argon2",
+ "aws-lc-rs",
  "axum",
  "chrono",
  "hmac",

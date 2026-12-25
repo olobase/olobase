@@ -1,10 +1,20 @@
-//! Sign-in with OpenID Connect providers (API reference: authentication).
+//! Sign-in with OpenID Connect providers and GitHub (API reference:
+//! authentication).
 //!
-//! The control panel signs people in at the provider (Authorization Code with
-//! PKCE) and sends the provider's access token, a JWT. This module checks it
-//! without asking the provider per request: the signature against the
-//! provider's public keys (JWKS, fetched once and cached), then `iss`, `aud`
-//! and `exp`. The server stays stateless.
+//! Two flows, chosen per provider:
+//!
+//! - **browser:** the client signs people in at the provider (Authorization
+//!   Code with PKCE) and sends the provider's access token, a JWT. This module
+//!   checks it without asking the provider per request: the signature against
+//!   the provider's public keys (JWKS, fetched once and cached), then `iss`,
+//!   `aud` and `exp`.
+//! - **server:** the server signs people in itself (with the client secret,
+//!   if there is one), reads who they are from the ID token (or, for GitHub,
+//!   from its user API) and hands out its own signed session token. This works
+//!   with providers whose access tokens are not JWTs (Google, ORCID) and with
+//!   GitHub, which does not speak OpenID Connect.
+//!
+//! Either way the server stays stateless.
 //!
 //! Providers live in the `oidc_provider` table and are managed by the
 //! built-in admin. A change is announced with `NOTIFY olobase_oidc`; every
@@ -22,15 +32,19 @@ use jsonwebtoken::jwk::JwkSet;
 use jsonwebtoken::{Algorithm, DecodingKey, Validation};
 use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
-use sqlx::postgres::PgListener;
 use uuid::Uuid;
 
-use crate::auth::{Actor, AuthError, Authenticator};
+use crate::auth::{Actor, AuthError, Authenticator, Sessions};
+
+/// The "issuer" stored for GitHub, which has none.
+pub const GITHUB_ISSUER: &str = "https://github.com";
+/// How long a sign-in at the provider may take.
+const LOGIN_TIMEOUT_SECS: u64 = 600;
+/// Subject prefix of session tokens from external sign-ins.
+const EXTERNAL_SUBJECT: &str = "ext-";
 
 /// Channel announcing provider changes.
 pub const CHANNEL: &str = "olobase_oidc";
-/// How often keys are refetched anyway.
-const KEY_REFRESH: Duration = Duration::from_secs(3600);
 /// At most one refetch per provider in this time when an unknown key turns up.
 const UNKNOWN_KEY_BACKOFF: Duration = Duration::from_secs(60);
 /// Clock skew allowed for `exp` and `nbf`.
@@ -61,6 +75,25 @@ pub struct Provider {
     pub id_claim: String,
     pub name_claim: String,
     pub enabled: bool,
+    /// `oidc` or `github`.
+    pub kind: String,
+    /// `browser` or `server`.
+    pub flow: String,
+    /// Encrypted; never sent out.
+    #[serde(skip)]
+    pub client_secret: Option<Vec<u8>>,
+    /// First sign-in: `open` (active member) or `approval` (pending).
+    pub signup: String,
+}
+
+impl Provider {
+    pub fn is_github(&self) -> bool {
+        self.kind == "github"
+    }
+
+    pub fn server_flow(&self) -> bool {
+        self.flow == "server"
+    }
 }
 
 /// A provider as written by the admin; absent optional fields take their
@@ -69,44 +102,85 @@ pub struct Provider {
 #[serde(deny_unknown_fields)]
 pub struct ProviderInput {
     pub name: String,
-    pub issuer: String,
-    pub audience: String,
+    /// Not for GitHub.
+    pub issuer: Option<String>,
+    /// Defaults to the client ID in the server flow.
+    pub audience: Option<String>,
     pub client_id: String,
     pub scopes: Option<String>,
     pub id_claim: Option<String>,
     pub name_claim: Option<String>,
     pub enabled: Option<bool>,
+    /// `oidc` (default) or `github`.
+    pub kind: Option<String>,
+    /// `browser` (default for `oidc`) or `server`.
+    pub flow: Option<String>,
+    /// Absent: unchanged; empty: removed.
+    pub client_secret: Option<String>,
+    /// `approval` (default) or `open`.
+    pub signup: Option<String>,
 }
 
 impl ProviderInput {
-    /// The provider with defaults filled in, or what is wrong with it.
+    /// The provider with defaults filled in, or what is wrong with it. The
+    /// client secret is left to the caller (it is encrypted there).
     pub fn into_provider(self, id: Uuid) -> Result<Provider, Vec<(&'static str, String)>> {
         let mut errors = Vec::new();
         let trim = |s: String| s.trim().to_owned();
+        let or = |v: Option<String>, d: &str| {
+            v.map(trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| d.into())
+        };
+        let kind = or(self.kind, "oidc");
+        let github = kind == "github";
+        let client_id = trim(self.client_id);
+        let flow = if github {
+            "server".to_owned()
+        } else {
+            or(self.flow, "browser")
+        };
+        let mut audience = trim(self.audience.unwrap_or_default());
+        if audience.is_empty() && flow == "server" {
+            // The server flow checks ID tokens, whose audience is the client.
+            audience = client_id.clone();
+        }
         let p = Provider {
             id,
             name: trim(self.name),
-            // Kept exactly (also a trailing slash): tokens must match it.
-            issuer: self.issuer.trim().to_owned(),
-            audience: trim(self.audience),
-            client_id: trim(self.client_id),
-            scopes: self
-                .scopes
-                .map(trim)
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| "openid profile email".into()),
-            id_claim: self
-                .id_claim
-                .map(trim)
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| "sub".into()),
-            name_claim: self
-                .name_claim
-                .map(trim)
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| "name".into()),
+            issuer: if github {
+                GITHUB_ISSUER.into()
+            } else {
+                // Kept exactly (also a trailing slash): tokens must match it.
+                self.issuer.unwrap_or_default().trim().to_owned()
+            },
+            audience,
+            client_id,
+            scopes: or(
+                self.scopes,
+                if github {
+                    "read:user"
+                } else {
+                    "openid profile email"
+                },
+            ),
+            id_claim: or(self.id_claim, if github { "id" } else { "sub" }),
+            name_claim: or(self.name_claim, "name"),
             enabled: self.enabled.unwrap_or(true),
+            kind,
+            flow,
+            client_secret: None,
+            signup: or(self.signup, "approval"),
         };
+        if !matches!(p.signup.as_str(), "open" | "approval") {
+            errors.push(("signup", "`signup` must be `open` or `approval`".into()));
+        }
+        if !matches!(p.kind.as_str(), "oidc" | "github") {
+            errors.push(("kind", "`kind` must be `oidc` or `github`".into()));
+        }
+        if !matches!(p.flow.as_str(), "browser" | "server") {
+            errors.push(("flow", "`flow` must be `browser` or `server`".into()));
+        }
         for (field, value) in [
             ("name", &p.name),
             ("audience", &p.audience),
@@ -121,7 +195,7 @@ impl ProviderInput {
         if let Err(e) = check_issuer(&p.issuer) {
             errors.push(("issuer", e));
         }
-        if !p.scopes.split_whitespace().any(|s| s == "openid") {
+        if !github && !p.scopes.split_whitespace().any(|s| s == "openid") {
             errors.push(("scopes", "`scopes` must include `openid`".into()));
         }
         if errors.is_empty() {
@@ -160,24 +234,35 @@ pub struct KeyStatus {
     pub error: Option<String>,
 }
 
+/// Where to send people to sign in, and where the server gets tokens.
+#[derive(Clone, Debug)]
+struct Endpoints {
+    authorization: String,
+    token: String,
+}
+
 #[derive(Clone)]
 struct Loaded {
     provider: Provider,
     keys: Option<JwkSet>,
+    endpoints: Option<Endpoints>,
     error: Option<String>,
 }
 
 /// Enabled providers by issuer, with their keys.
 pub struct Oidc {
     http: reqwest::Client,
+    /// Who may write among those who sign in.
+    pub members: Arc<crate::members::Members>,
     providers: RwLock<Arc<HashMap<String, Loaded>>>,
     /// Last refetch triggered by an unknown key, per issuer.
     refetched: Mutex<HashMap<String, Instant>>,
 }
 
 impl Oidc {
-    pub fn new() -> Arc<Self> {
+    pub fn new(members: Arc<crate::members::Members>) -> Arc<Self> {
         Arc::new(Self {
+            members,
             http: reqwest::Client::builder()
                 .timeout(Duration::from_secs(10))
                 .build()
@@ -197,11 +282,15 @@ impl Oidc {
                 .await?;
         let mut map = HashMap::new();
         for provider in rows {
-            let (keys, error) = match self.fetch_keys(&provider.issuer).await {
-                Ok(k) => (Some(k), None),
-                Err(e) => {
-                    tracing::warn!(issuer = %provider.issuer, error = %e, "OIDC keys not loaded");
-                    (None, Some(e))
+            let (keys, endpoints, error) = if provider.is_github() {
+                (None, Some(github_endpoints()), None)
+            } else {
+                match self.fetch(&provider.issuer).await {
+                    Ok((e, k)) => (Some(k), e, None),
+                    Err(e) => {
+                        tracing::warn!(issuer = %provider.issuer, error = %e, "OIDC keys not loaded");
+                        (None, None, Some(e))
+                    }
                 }
             };
             map.insert(
@@ -209,6 +298,7 @@ impl Oidc {
                 Loaded {
                     provider,
                     keys,
+                    endpoints,
                     error,
                 },
             );
@@ -222,6 +312,7 @@ impl Oidc {
     pub fn status(&self) -> HashMap<String, KeyStatus> {
         let map = self.providers.read().expect("oidc lock poisoned").clone();
         map.iter()
+            .filter(|(_, l)| !l.provider.is_github())
             .map(|(issuer, l)| {
                 let keys = l.keys.as_ref().map_or(0, |k| k.keys.len());
                 (
@@ -238,10 +329,17 @@ impl Oidc {
     /// The provider's discovery document, then its keys. Checks that the
     /// document names the same issuer, as OpenID Connect Discovery requires.
     pub async fn fetch_keys(&self, issuer: &str) -> Result<JwkSet, String> {
+        self.fetch(issuer).await.map(|(_, k)| k)
+    }
+
+    async fn fetch(&self, issuer: &str) -> Result<(Option<Endpoints>, JwkSet), String> {
         #[derive(Deserialize)]
         struct Discovery {
             issuer: String,
             jwks_uri: String,
+            // Needed only for signing in through the server.
+            authorization_endpoint: Option<String>,
+            token_endpoint: Option<String>,
         }
         let url = format!(
             "{}/.well-known/openid-configuration",
@@ -264,7 +362,14 @@ impl Oidc {
         if keys.keys.is_empty() {
             return Err(format!("{} has no keys", d.jwks_uri));
         }
-        Ok(keys)
+        let endpoints = match (d.authorization_endpoint, d.token_endpoint) {
+            (Some(authorization), Some(token)) => Some(Endpoints {
+                authorization,
+                token,
+            }),
+            _ => None,
+        };
+        Ok((endpoints, keys))
     }
 
     async fn get_json<T: serde::de::DeserializeOwned>(&self, url: &str) -> Result<T, String> {
@@ -294,13 +399,14 @@ impl Oidc {
         let me = self.clone();
         let issuer = issuer.to_owned();
         rt.spawn(async move {
-            let result = me.fetch_keys(&issuer).await;
+            let result = me.fetch(&issuer).await;
             let mut guard = me.providers.write().expect("oidc lock poisoned");
             let mut map: HashMap<String, Loaded> = (**guard).clone();
             if let Some(l) = map.get_mut(&issuer) {
                 match result {
-                    Ok(k) => {
+                    Ok((e, k)) => {
                         l.keys = Some(k);
+                        l.endpoints = e;
                         l.error = None;
                     }
                     Err(e) => l.error = Some(e),
@@ -310,13 +416,12 @@ impl Oidc {
         });
     }
 
-    /// Checks a JWT; `Ok(None)` if it is from no provider known here.
+    /// Checks a JWT access token (browser flow).
     fn verify(self: &Arc<Self>, token: &str) -> Result<Option<Actor>, AuthError> {
         #[derive(Deserialize)]
         struct Iss {
             iss: Option<String>,
         }
-        let header = jsonwebtoken::decode_header(token).map_err(|_| AuthError::Invalid)?;
         // Only to pick the provider; nothing is believed before the signature is checked.
         let iss = jsonwebtoken::dangerous::insecure_decode_claims::<Iss>(token)
             .ok()
@@ -326,9 +431,42 @@ impl Oidc {
         let Some(loaded) = map.get(&iss) else {
             return Err(AuthError::Invalid);
         };
-        if !ALGORITHMS.contains(&header.alg) {
-            return Err(AuthError::Invalid);
+        let claims = self
+            .decode(loaded, token, &loaded.provider.audience)
+            .map_err(|_| AuthError::Invalid)?;
+        let p = &loaded.provider;
+        let actor = actor_from_claims(p, &claims).ok_or(AuthError::Invalid)?;
+        if self.members.check(&actor.id)? {
+            return Ok(Some(actor));
         }
+        // A first sign-in: become a member (in the background; the cache
+        // has it a moment later).
+        self.members.sign_in_later(
+            actor.id.clone(),
+            actor.name.clone(),
+            verified_email(&claims),
+            p.id,
+            p.signup.clone(),
+        );
+        if p.signup == "open" {
+            Ok(Some(actor))
+        } else {
+            Err(AuthError::Pending)
+        }
+    }
+
+    /// A JWT's claims after checking its signature, `iss`, `aud`, `exp`, `nbf`.
+    fn decode(
+        self: &Arc<Self>,
+        loaded: &Loaded,
+        token: &str,
+        audience: &str,
+    ) -> Result<serde_json::Map<String, serde_json::Value>, String> {
+        let header = jsonwebtoken::decode_header(token).map_err(|e| e.to_string())?;
+        if !ALGORITHMS.contains(&header.alg) {
+            return Err(format!("algorithm {:?} is not accepted", header.alg));
+        }
+        let p = &loaded.provider;
         let jwk = loaded.keys.as_ref().and_then(|set| match &header.kid {
             Some(kid) => set.find(kid),
             None if set.keys.len() == 1 => set.keys.first(),
@@ -336,37 +474,359 @@ impl Oidc {
         });
         let Some(jwk) = jwk else {
             // Perhaps the provider rotated its keys.
-            self.refetch(&iss);
-            return Err(AuthError::Invalid);
+            self.refetch(&p.issuer);
+            return Err("signed with a key the server does not know (yet)".into());
         };
-        let key = DecodingKey::from_jwk(jwk).map_err(|_| AuthError::Invalid)?;
-        let p = &loaded.provider;
+        let key = DecodingKey::from_jwk(jwk).map_err(|e| e.to_string())?;
         let mut v = Validation::new(header.alg);
         v.set_issuer(&[&p.issuer]);
-        v.set_audience(&[&p.audience]);
+        v.set_audience(&[audience]);
         v.set_required_spec_claims(&["exp", "iss", "aud"]);
         v.leeway = LEEWAY_SECS;
         v.validate_nbf = true;
-        let claims =
-            jsonwebtoken::decode::<serde_json::Map<String, serde_json::Value>>(token, &key, &v)
-                .map_err(|_| AuthError::Invalid)?
-                .claims;
-
-        let text = |name: &str| match claims.get(name) {
-            Some(serde_json::Value::String(s)) if !s.trim().is_empty() => Some(s.trim().to_owned()),
-            Some(serde_json::Value::Number(n)) => Some(n.to_string()),
-            _ => None,
-        };
-        let id = text(&p.id_claim).ok_or(AuthError::Invalid)?;
-        let name = text(&p.name_claim)
-            .or_else(|| text("preferred_username"))
-            .or_else(|| text("email"))
-            .unwrap_or_else(|| id.clone());
-        Ok(Some(Actor {
-            id: format!("oidc:{}:{id}", issuer_host(&p.issuer)),
-            name,
-        }))
+        jsonwebtoken::decode::<serde_json::Map<String, serde_json::Value>>(token, &key, &v)
+            .map(|d| d.claims)
+            .map_err(|e| e.to_string())
     }
+
+    /// An enabled provider by ID.
+    fn by_id(&self, id: Uuid) -> Option<Loaded> {
+        let map = self.providers.read().expect("oidc lock poisoned").clone();
+        map.values().find(|l| l.provider.id == id).cloned()
+    }
+
+    /// Starts a sign-in through the server: the provider's sign-in URL, and
+    /// the signed cookie that carries the PKCE verifier and where to return.
+    pub fn start(
+        &self,
+        id: Uuid,
+        redirect_uri: &str,
+        return_to: &str,
+        sessions: &Sessions,
+    ) -> Result<(String, String), String> {
+        let loaded = self
+            .by_id(id)
+            .filter(|l| l.provider.server_flow())
+            .ok_or("no such enabled provider signs in through the server")?;
+        let endpoints = loaded.endpoints.as_ref().ok_or_else(|| {
+            loaded.error.clone().unwrap_or_else(|| {
+                "the discovery document names no authorization or token endpoint".into()
+            })
+        })?;
+        let p = &loaded.provider;
+        let login = PendingLogin {
+            p: id,
+            s: random_token(),
+            v: random_token(),
+            n: random_token(),
+            r: return_to.to_owned(),
+            u: redirect_uri.to_owned(),
+            e: now_secs() + LOGIN_TIMEOUT_SECS,
+        };
+        let mut params = vec![
+            ("response_type", "code".to_owned()),
+            ("client_id", p.client_id.clone()),
+            ("redirect_uri", redirect_uri.to_owned()),
+            ("scope", p.scopes.clone()),
+            ("state", login.s.clone()),
+            ("code_challenge", pkce_challenge(&login.v)),
+            ("code_challenge_method", "S256".to_owned()),
+        ];
+        if !p.is_github() {
+            params.push(("nonce", login.n.clone()));
+        }
+        let url = reqwest::Url::parse_with_params(&endpoints.authorization, &params)
+            .map_err(|e| format!("authorization endpoint: {e}"))?;
+        let json = serde_json::to_string(&login).expect("serializes");
+        let payload = crate::auth::hex(json.as_bytes());
+        let cookie = format!("{payload}.{}", sessions.sign(&payload));
+        Ok((url.into(), cookie))
+    }
+
+    /// Where to return after a sign-in, from its cookie, if the cookie is
+    /// genuine and not stale; errors can then be shown there.
+    pub fn pending(&self, cookie: &str, sessions: &Sessions) -> Option<PendingLogin> {
+        let (payload, signature) = cookie.rsplit_once('.')?;
+        if sessions.sign(payload) != signature {
+            return None;
+        }
+        let json = unhex(payload)?;
+        let login: PendingLogin = serde_json::from_slice(&json).ok()?;
+        (login.e > now_secs()).then_some(login)
+    }
+
+    /// Finishes a sign-in through the server: exchanges the code, finds out
+    /// who signed in, and returns a session token subject for them.
+    pub async fn finish(
+        self: &Arc<Self>,
+        login: &PendingLogin,
+        state: &str,
+        code: &str,
+        client_secret: Option<String>,
+    ) -> Result<SignedIn, String> {
+        if state != login.s {
+            return Err("the sign-in does not match the one started here; try again".into());
+        }
+        let loaded = self
+            .by_id(login.p)
+            .filter(|l| l.provider.server_flow())
+            .ok_or("the provider was disabled or removed meanwhile")?;
+        let endpoints = loaded
+            .endpoints
+            .clone()
+            .ok_or("the provider is not reachable")?;
+        let p = &loaded.provider;
+        let mut form = vec![
+            ("grant_type", "authorization_code".to_owned()),
+            ("code", code.to_owned()),
+            ("redirect_uri", login.u.clone()),
+            ("client_id", p.client_id.clone()),
+            ("code_verifier", login.v.clone()),
+        ];
+        if let Some(secret) = client_secret {
+            form.push(("client_secret", secret));
+        }
+        let r = self
+            .http
+            .post(&endpoints.token)
+            .header(reqwest::header::ACCEPT, "application/json")
+            .form(&form)
+            .send()
+            .await
+            .map_err(|e| format!("token endpoint: {e}"))?;
+        let status = r.status();
+        let body: serde_json::Value = r.json().await.map_err(|e| format!("token endpoint: {e}"))?;
+        if !status.is_success() || body.get("error").is_some() {
+            let why = body["error_description"]
+                .as_str()
+                .or(body["error"].as_str())
+                .unwrap_or("no reason given");
+            return Err(format!("the provider refused the code ({status}): {why}"));
+        }
+        let (actor, email) = if p.is_github() {
+            let token = body["access_token"]
+                .as_str()
+                .ok_or("GitHub sent no access token")?;
+            self.github_user(p, token).await?
+        } else {
+            let id_token = body["id_token"]
+                .as_str()
+                .ok_or("the provider sent no ID token (is `openid` among the scopes?)")?;
+            let claims = self.decode(&loaded, id_token, &p.client_id)?;
+            if claims.get("nonce").and_then(|n| n.as_str()) != Some(login.n.as_str()) {
+                return Err("the ID token is not for this sign-in (nonce)".into());
+            }
+            let actor =
+                actor_from_claims(p, &claims).ok_or("the ID token does not say who signed in")?;
+            (actor, verified_email(&claims))
+        };
+        Ok(SignedIn {
+            subject: external_subject(p.id, &actor),
+            actor,
+            email,
+            provider: p.id,
+            signup: p.signup.clone(),
+        })
+    }
+
+    async fn github_user(
+        &self,
+        p: &Provider,
+        token: &str,
+    ) -> Result<(Actor, Option<String>), String> {
+        let user: serde_json::Value = self
+            .http
+            .get("https://api.github.com/user")
+            .bearer_auth(token)
+            .header(reqwest::header::USER_AGENT, "olobase")
+            .header(reqwest::header::ACCEPT, "application/vnd.github+json")
+            .send()
+            .await
+            .and_then(|r| r.error_for_status())
+            .map_err(|e| format!("GitHub user API: {e}"))?
+            .json()
+            .await
+            .map_err(|e| format!("GitHub user API: {e}"))?;
+        let claims = user.as_object().cloned().unwrap_or_default();
+        // GitHub shows only an address the person made public (and verified).
+        let email = claims
+            .get("email")
+            .and_then(|e| e.as_str())
+            .map(str::to_owned);
+        actor_from_claims(p, &claims)
+            .map(|a| (a, email))
+            .ok_or_else(|| "GitHub did not say who signed in".into())
+    }
+}
+
+/// Who signed in through the server.
+pub struct SignedIn {
+    pub actor: Actor,
+    pub email: Option<String>,
+    pub provider: Uuid,
+    pub signup: String,
+    /// For the session token.
+    pub subject: String,
+}
+
+/// The `email` claim, unless the provider says it is not verified.
+fn verified_email(claims: &serde_json::Map<String, serde_json::Value>) -> Option<String> {
+    if claims.get("email_verified") == Some(&serde_json::Value::Bool(false)) {
+        return None;
+    }
+    claims
+        .get("email")
+        .and_then(|e| e.as_str())
+        .map(str::to_owned)
+}
+
+/// What a sign-in through the server carries from start to callback, in a
+/// signed cookie (short names: it is sent with the callback request).
+#[derive(Debug, Serialize, Deserialize)]
+pub struct PendingLogin {
+    /// Provider.
+    p: Uuid,
+    /// `state`.
+    s: String,
+    /// PKCE verifier.
+    v: String,
+    /// `nonce`.
+    n: String,
+    /// Where to send the browser afterwards.
+    pub r: String,
+    /// `redirect_uri`, the same in both requests.
+    u: String,
+    /// Expiry, Unix seconds.
+    e: u64,
+}
+
+impl PendingLogin {
+    pub fn provider(&self) -> Uuid {
+        self.p
+    }
+}
+
+/// Who a token or user record names, by the provider's claims.
+fn actor_from_claims(
+    p: &Provider,
+    claims: &serde_json::Map<String, serde_json::Value>,
+) -> Option<Actor> {
+    let text = |name: &str| match claims.get(name) {
+        Some(serde_json::Value::String(s)) if !s.trim().is_empty() => Some(s.trim().to_owned()),
+        Some(serde_json::Value::Number(n)) => Some(n.to_string()),
+        _ => None,
+    };
+    let id = text(&p.id_claim)?;
+    let full = match (text("given_name"), text("family_name")) {
+        (Some(g), Some(f)) => Some(format!("{g} {f}")),
+        (g, f) => g.or(f),
+    };
+    let name = text(&p.name_claim)
+        .or(full)
+        .or_else(|| text("preferred_username"))
+        .or_else(|| text("login"))
+        .or_else(|| text("email"))
+        .unwrap_or_else(|| id.clone());
+    Some(Actor {
+        id: format!("oidc:{}:{id}", issuer_host(&p.issuer)),
+        name,
+    })
+}
+
+/// The session subject of an external sign-in: provider, actor ID and name.
+fn external_subject(provider: Uuid, actor: &Actor) -> String {
+    let json = serde_json::json!({ "p": provider, "a": actor.id, "n": actor.name });
+    format!(
+        "{EXTERNAL_SUBJECT}{}",
+        crate::auth::hex(json.to_string().as_bytes())
+    )
+}
+
+/// Session tokens from sign-ins through the server. They stop working when
+/// their provider is disabled or removed.
+pub struct ExternalSessions {
+    pub sessions: Arc<Sessions>,
+    pub oidc: Arc<Oidc>,
+}
+
+impl Authenticator for ExternalSessions {
+    fn authenticate(&self, headers: &HeaderMap) -> Result<Option<Actor>, AuthError> {
+        let Some(token) = headers
+            .get(AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.strip_prefix("Bearer "))
+            .filter(|t| crate::auth::is_session_token(t))
+        else {
+            return Ok(None);
+        };
+        let subject = self.sessions.verify(token).ok_or(AuthError::Invalid)?;
+        let hex = subject
+            .strip_prefix(EXTERNAL_SUBJECT)
+            .ok_or(AuthError::Invalid)?;
+        #[derive(Deserialize)]
+        struct Subject {
+            p: Uuid,
+            a: String,
+            n: String,
+        }
+        let s: Subject = unhex(hex)
+            .and_then(|j| serde_json::from_slice(&j).ok())
+            .ok_or(AuthError::Invalid)?;
+        if self.oidc.by_id(s.p).is_none() || !self.oidc.members.check(&s.a)? {
+            // Provider removed or disabled, or no longer a member.
+            return Err(AuthError::Invalid);
+        }
+        Ok(Some(Actor { id: s.a, name: s.n }))
+    }
+}
+
+fn github_endpoints() -> Endpoints {
+    Endpoints {
+        authorization: "https://github.com/login/oauth/authorize".into(),
+        token: "https://github.com/login/oauth/access_token".into(),
+    }
+}
+
+/// 256 random bits from the OS (by way of two v4 UUIDs), URL-safe.
+fn random_token() -> String {
+    format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple())
+}
+
+/// `BASE64URL(SHA256(verifier))`, without padding (RFC 7636).
+fn pkce_challenge(verifier: &str) -> String {
+    use sha2::{Digest, Sha256};
+    base64url(&Sha256::digest(verifier.as_bytes()))
+}
+
+fn base64url(bytes: &[u8]) -> String {
+    const A: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let n = chunk
+            .iter()
+            .enumerate()
+            .fold(0u32, |n, (i, b)| n | (u32::from(*b) << (16 - 8 * i)));
+        for i in 0..=chunk.len() {
+            out.push(A[(n >> (18 - 6 * i) & 63) as usize] as char);
+        }
+    }
+    out
+}
+
+fn unhex(s: &str) -> Option<Vec<u8>> {
+    if !s.len().is_multiple_of(2) {
+        return None;
+    }
+    (0..s.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(s.get(i..i + 2)?, 16).ok())
+        .collect()
+}
+
+fn now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
 }
 
 /// `https://login.example.org/realms/main` → `login.example.org`.
@@ -393,48 +853,6 @@ impl Authenticator for Arc<Oidc> {
             return Ok(None);
         };
         self.verify(token)
-    }
-}
-
-/// Keeps the providers up to date: reloads on every notification, every
-/// hour (fresh keys), and after the listener reconnects.
-pub async fn listen(pool: PgPool, oidc: Arc<Oidc>) {
-    loop {
-        let mut listener = match PgListener::connect_with(&pool).await {
-            Ok(l) => l,
-            Err(e) => {
-                tracing::warn!(error = %e, "oidc listener: cannot connect, retrying");
-                tokio::time::sleep(Duration::from_secs(2)).await;
-                continue;
-            }
-        };
-        if let Err(e) = listener.listen(CHANNEL).await {
-            tracing::warn!(error = %e, "oidc listener: LISTEN failed, retrying");
-            tokio::time::sleep(Duration::from_secs(2)).await;
-            continue;
-        }
-        reload_logged(&pool, &oidc).await;
-        let mut tick = tokio::time::interval(KEY_REFRESH);
-        tick.tick().await; // the first tick is immediate
-        loop {
-            tokio::select! {
-                msg = listener.try_recv() => match msg {
-                    Ok(_) => reload_logged(&pool, &oidc).await,
-                    Err(e) => {
-                        tracing::warn!(error = %e, "oidc listener failed, reconnecting");
-                        break;
-                    }
-                },
-                _ = tick.tick() => reload_logged(&pool, &oidc).await,
-            }
-        }
-    }
-}
-
-async fn reload_logged(pool: &PgPool, oidc: &Oidc) {
-    match oidc.reload(pool).await {
-        Ok(n) => tracing::debug!(providers = n, "OIDC providers reloaded"),
-        Err(e) => tracing::warn!(error = %e, "OIDC providers reload failed"),
     }
 }
 
@@ -465,8 +883,12 @@ mod tests {
     fn defaults_and_errors() {
         let input = |issuer: &str, scopes: Option<&str>| ProviderInput {
             name: " TIB ".into(),
-            issuer: issuer.into(),
-            audience: "olobase".into(),
+            issuer: Some(issuer.into()),
+            audience: Some("olobase".into()),
+            kind: None,
+            flow: None,
+            client_secret: None,
+            signup: None,
             client_id: "olobase-panel".into(),
             scopes: scopes.map(Into::into),
             id_claim: None,
@@ -488,5 +910,54 @@ mod tests {
             e.iter().map(|(f, _)| *f).collect::<Vec<_>>(),
             ["issuer", "scopes"]
         );
+    }
+
+    #[test]
+    fn github_defaults() {
+        let p = ProviderInput {
+            name: "GitHub".into(),
+            issuer: None,
+            audience: None,
+            client_id: "Iv1.abc".into(),
+            scopes: None,
+            id_claim: None,
+            name_claim: None,
+            enabled: None,
+            kind: Some("github".into()),
+            flow: Some("browser".into()),
+            client_secret: None,
+            signup: None,
+        }
+        .into_provider(Uuid::nil())
+        .unwrap();
+        assert_eq!(
+            (p.issuer.as_str(), p.flow.as_str(), p.audience.as_str()),
+            (GITHUB_ISSUER, "server", "Iv1.abc")
+        );
+        assert_eq!(
+            (p.scopes.as_str(), p.id_claim.as_str()),
+            ("read:user", "id")
+        );
+        let gh: serde_json::Map<_, _> =
+            serde_json::json!({ "id": 583231, "login": "octocat", "name": null })
+                .as_object()
+                .unwrap()
+                .clone();
+        let a = actor_from_claims(&p, &gh).unwrap();
+        assert_eq!(
+            (a.id.as_str(), a.name.as_str()),
+            ("oidc:github.com:583231", "octocat")
+        );
+    }
+
+    #[test]
+    fn pkce() {
+        // RFC 7636, appendix B.
+        assert_eq!(
+            pkce_challenge("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"),
+            "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
+        );
+        assert_eq!(base64url(b"ab"), "YWI");
+        assert_eq!(unhex(&crate::auth::hex(b"xyz")).unwrap(), b"xyz");
     }
 }

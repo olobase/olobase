@@ -2,9 +2,9 @@
 //!
 //! Olobase stores no users. An [`Authenticator`] only answers "who made this
 //! request?"; the answer goes into `revision.author` / `author_name`.
-//! v0.1 has static tokens and the built-in admin account (a password hash in
-//! the configuration, signed session tokens); OIDC and the proxy header come
-//! in v0.2.
+//! There are static tokens, the built-in admin account (a password hash in
+//! the configuration, signed session tokens), and sign-in through OpenID
+//! Connect or GitHub (`oidc`), which ends in the same kind of session token.
 
 use std::collections::HashMap;
 use std::net::IpAddr;
@@ -32,6 +32,10 @@ pub struct Actor {
 pub enum AuthError {
     /// Credentials were sent but are not valid.
     Invalid,
+    /// A valid sign-in of someone whose membership awaits an admin's approval.
+    Pending,
+    /// A valid sign-in of a suspended member.
+    Suspended,
 }
 
 pub trait Authenticator: Send + Sync {
@@ -142,25 +146,84 @@ impl Authenticator for Chain {
 pub const ADMIN_USER: &str = "admin";
 const SESSION_PREFIX: &str = "olobase-session.";
 
-/// The built-in admin account: an argon2id password hash from the configuration, and session
-/// tokens signed with HMAC-SHA256. Nothing is stored; every server copy with
-/// the same secret accepts the same tokens.
-pub struct Admin {
-    hash: String,
+/// Signed, expiring session tokens: `olobase-session.<subject>.<expires>.<hmac>`.
+/// Nothing is stored; every server copy with the same secret accepts the
+/// same tokens, and changing the secret ends all sessions.
+pub struct Sessions {
     secret: Vec<u8>,
     ttl: Duration,
+}
+
+impl Sessions {
+    pub fn new(secret: &str, ttl: Duration) -> Self {
+        Self {
+            secret: secret.as_bytes().to_vec(),
+            ttl,
+        }
+    }
+
+    /// A new token for `subject` (no dots in it) and its expiry (Unix seconds).
+    pub fn issue(&self, subject: &str) -> (String, u64) {
+        debug_assert!(!subject.contains('.'));
+        let expires = now_secs() + self.ttl.as_secs();
+        let payload = format!("{subject}.{expires}");
+        (
+            format!("{SESSION_PREFIX}{payload}.{}", self.sign(&payload)),
+            expires,
+        )
+    }
+
+    /// The subject of a valid, unexpired token.
+    pub fn verify(&self, token: &str) -> Option<String> {
+        let rest = token.strip_prefix(SESSION_PREFIX)?;
+        let (payload, signature) = rest.rsplit_once('.')?;
+        if !constant_time_eq(self.sign(payload).as_bytes(), signature.as_bytes()) {
+            return None;
+        }
+        let (subject, expires) = payload.rsplit_once('.')?;
+        let expires: u64 = expires.parse().ok()?;
+        (expires > now_secs()).then(|| subject.to_owned())
+    }
+
+    /// HMAC-SHA256 of `payload` with the session secret, hex.
+    pub fn sign(&self, payload: &str) -> String {
+        let mut mac =
+            Hmac::<Sha256>::new_from_slice(&self.secret).expect("HMAC takes any key length");
+        mac.update(payload.as_bytes());
+        hex(&mac.finalize().into_bytes())
+    }
+}
+
+/// Whether a bearer token is a session token (admin or external sign-in).
+pub fn is_session_token(token: &str) -> bool {
+    token.starts_with(SESSION_PREFIX)
+}
+
+/// The built-in admin account: an argon2id password hash from the
+/// configuration; its sessions are [`Sessions`] tokens with the subject `admin`.
+pub struct Admin {
+    hash: String,
+    sessions: std::sync::Arc<Sessions>,
     /// Display name in revisions.
     name: String,
 }
 
 impl Admin {
     pub fn new(hash: String, secret: &str, ttl: Duration, name: String) -> Self {
+        Self::with_sessions(hash, std::sync::Arc::new(Sessions::new(secret, ttl)), name)
+    }
+
+    pub fn with_sessions(hash: String, sessions: std::sync::Arc<Sessions>, name: String) -> Self {
         Self {
             hash,
-            secret: secret.as_bytes().to_vec(),
-            ttl,
+            sessions,
             name,
         }
+    }
+
+    /// The signer of admin sessions, shared with external sign-ins.
+    pub fn sessions(&self) -> std::sync::Arc<Sessions> {
+        self.sessions.clone()
     }
 
     /// Checks a user name and password. Slow on purpose (argon2): call it off
@@ -177,40 +240,21 @@ impl Admin {
 
     /// A new session token and its expiry (Unix seconds).
     pub fn issue(&self) -> (String, u64) {
-        let expires = now_secs() + self.ttl.as_secs();
-        let payload = format!("{ADMIN_USER}.{expires}");
-        (
-            format!("{SESSION_PREFIX}{payload}.{}", self.sign(&payload)),
-            expires,
-        )
+        self.sessions.issue(ADMIN_USER)
     }
 
-    /// The actor of a valid, unexpired session token.
+    /// The actor of a valid, unexpired admin session token.
     fn verify(&self, token: &str) -> Option<Actor> {
-        let rest = token.strip_prefix(SESSION_PREFIX)?;
-        let (payload, signature) = rest.rsplit_once('.')?;
-        if !constant_time_eq(self.sign(payload).as_bytes(), signature.as_bytes()) {
-            return None;
-        }
-        let (user, expires) = payload.split_once('.')?;
-        let expires: u64 = expires.parse().ok()?;
-        (user == ADMIN_USER && expires > now_secs()).then(|| Actor {
+        (self.sessions.verify(token)? == ADMIN_USER).then(|| Actor {
             id: ADMIN_USER.into(),
             name: self.name.clone(),
         })
     }
-
-    fn sign(&self, payload: &str) -> String {
-        let mut mac =
-            Hmac::<Sha256>::new_from_slice(&self.secret).expect("HMAC takes any key length");
-        mac.update(payload.as_bytes());
-        hex(&mac.finalize().into_bytes())
-    }
 }
 
 impl Authenticator for Admin {
-    /// `Ok(None)` for tokens that are not session tokens, so that the static
-    /// tokens are tried next.
+    /// `Ok(None)` for tokens that are not admin session tokens, so that the
+    /// next authenticators are tried (external sessions, static tokens).
     fn authenticate(&self, headers: &HeaderMap) -> Result<Option<Actor>, AuthError> {
         let Some(token) = headers
             .get(AUTHORIZATION)
@@ -220,7 +264,12 @@ impl Authenticator for Admin {
         else {
             return Ok(None);
         };
-        self.verify(token).map(Some).ok_or(AuthError::Invalid)
+        match self.verify(token) {
+            Some(actor) => Ok(Some(actor)),
+            // Validly signed for someone else: an external sign-in.
+            None if self.sessions.verify(token).is_some() => Ok(None),
+            None => Err(AuthError::Invalid),
+        }
     }
 }
 
@@ -354,7 +403,7 @@ fn now_secs() -> u64 {
         .map_or(0, |d| d.as_secs())
 }
 
-fn hex(bytes: &[u8]) -> String {
+pub fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 

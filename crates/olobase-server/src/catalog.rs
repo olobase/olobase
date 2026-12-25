@@ -10,7 +10,6 @@ use std::sync::{Arc, RwLock};
 
 use olobase_core::{Datatype, Entity, EntityId, PropertyId};
 use sqlx::PgPool;
-use sqlx::postgres::PgListener;
 
 /// The notification channel for property changes.
 pub const CHANNEL: &str = "olobase_property";
@@ -132,45 +131,5 @@ impl Catalog {
         *self.keys.write().expect("catalog lock poisoned") = Arc::new(keys);
         *self.schemas.write().expect("catalog lock poisoned") = Arc::new(schemas);
         Ok(n)
-    }
-}
-
-/// Keeps the cache up to date: reloads on every notification and after the
-/// listener reconnects (notifications may have been missed meanwhile).
-pub async fn listen(pool: PgPool, catalog: Arc<Catalog>) {
-    loop {
-        let mut listener = match PgListener::connect_with(&pool).await {
-            Ok(l) => l,
-            Err(e) => {
-                tracing::warn!(error = %e, "property listener: cannot connect, retrying");
-                tokio::time::sleep(std::time::Duration::from_secs(2)).await;
-                continue;
-            }
-        };
-        if let Err(e) = listener.listen(CHANNEL).await {
-            tracing::warn!(error = %e, "property listener: LISTEN failed, retrying");
-            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
-            continue;
-        }
-        // Catch up on anything missed while not listening.
-        reload_logged(&pool, &catalog).await;
-        loop {
-            match listener.try_recv().await {
-                Ok(Some(_)) => reload_logged(&pool, &catalog).await,
-                // Connection lost; `PgListener` reconnects on the next call.
-                Ok(None) => reload_logged(&pool, &catalog).await,
-                Err(e) => {
-                    tracing::warn!(error = %e, "property listener failed, reconnecting");
-                    break;
-                }
-            }
-        }
-    }
-}
-
-async fn reload_logged(pool: &PgPool, catalog: &Catalog) {
-    match catalog.reload(pool).await {
-        Ok(n) => tracing::debug!(properties = n, "property cache reloaded"),
-        Err(e) => tracing::warn!(error = %e, "property cache reload failed"),
     }
 }

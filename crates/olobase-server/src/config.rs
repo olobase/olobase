@@ -15,6 +15,8 @@
 //! | `OLOBASE_TYPE_PROPERTY` | `instance_of`         | Key of the property schemas select items by     |
 //! | `OLOBASE_CORS_ORIGINS` | (empty = none)         | Browser origins allowed to call the API, comma-separated, or `*` |
 //! | `OLOBASE_TRUSTED_PROXIES` | (empty = none)      | Reverse proxies whose `X-Forwarded-For` is believed: addresses or CIDR networks, comma-separated |
+//! | `OLOBASE_PUBLIC_URL`  | (from the `Host` header) | Address of this server as browsers reach it; sign-in providers send people back to it |
+//! | `OLOBASE_SECRET_KEY`  | (unset)                 | Encrypts sign-in providers' client secrets in the database; at least 32 characters |
 
 use std::collections::BTreeSet;
 
@@ -43,6 +45,10 @@ pub struct Config {
     pub trusted_proxies: Vec<crate::proxy::Net>,
     /// The built-in admin account, if a password hash is configured.
     pub admin: Option<AdminConfig>,
+    /// `https://data.example.org`: this server as browsers reach it.
+    pub public_url: Option<String>,
+    /// Encrypts client secrets of sign-in providers.
+    pub secret_key: Option<String>,
 }
 
 /// The built-in admin account (API reference: authentication).
@@ -287,6 +293,30 @@ impl Config {
                     return Err(ConfigError::Invalid {
                         var: "OLOBASE_TYPE_PROPERTY",
                         message: "expected a property key, e.g. `instance_of`".into(),
+                    });
+                }
+            },
+            public_url: match var("OLOBASE_PUBLIC_URL")
+                .map(|u| u.trim().trim_end_matches('/').to_owned())
+            {
+                None => None,
+                Some(u) if u.starts_with("http://") || u.starts_with("https://") => Some(u),
+                Some(_) => {
+                    return Err(ConfigError::Invalid {
+                        var: "OLOBASE_PUBLIC_URL",
+                        message: "expected a URL like https://data.example.org".into(),
+                    });
+                }
+            },
+            secret_key: match var("OLOBASE_SECRET_KEY").map(|k| k.trim().to_owned()) {
+                None => None,
+                Some(k) if k.len() >= 32 => Some(k),
+                Some(_) => {
+                    return Err(ConfigError::Invalid {
+                        var: "OLOBASE_SECRET_KEY",
+                        message:
+                            "at least 32 characters are required (e.g. `openssl rand -hex 32`)"
+                                .into(),
                     });
                 }
             },

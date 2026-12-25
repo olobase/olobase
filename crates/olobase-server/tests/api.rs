@@ -122,6 +122,8 @@ async fn app_with(create_properties: bool) -> Option<App> {
             name: "Site admin".into(),
             login_limits: Default::default(),
         }),
+        public_url: None,
+        secret_key: Some("test-secret-key-0123456789abcdef0123".into()),
     };
     let db_url = config.database_url.clone();
     let router = olobase_server::build(&config).await.unwrap();
@@ -1753,12 +1755,48 @@ szC7X5ZGLtdQpVe8RYO5e6VYkk+hRANCAAQzXzNbLWJzVgCridDdVqIBTGP3Rfi9
 xxD4JZRJGlFyNk8QcETxk/I4J9Dr8JPQ5aNdXtewwxz7ZwigEFXTFQaK
 -----END PRIVATE KEY-----";
 
-/// Serves a discovery document and keys; returns the issuer.
-async fn fake_provider() -> String {
-    use axum::{Json, Router, routing::get};
+/// The nonce the fake provider puts into its next ID token.
+type Nonce = std::sync::Arc<std::sync::Mutex<String>>;
+
+/// Serves a discovery document, keys, and a token endpoint that trades the
+/// code `the-code` (with the client secret `s3cret`) for an ID token;
+/// returns the issuer.
+async fn fake_provider() -> (String, Nonce) {
+    use axum::{
+        Form, Json, Router,
+        http::StatusCode,
+        routing::{get, post},
+    };
+    use std::collections::HashMap;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let issuer = format!("http://{}", listener.local_addr().unwrap());
-    let doc = json!({ "issuer": issuer, "jwks_uri": format!("{issuer}/keys") });
+    let nonce = Nonce::default();
+    let doc = json!({ "issuer": issuer, "jwks_uri": format!("{issuer}/keys"),
+                      "authorization_endpoint": format!("{issuer}/authorize"),
+                      "token_endpoint": format!("{issuer}/token") });
+    let (iss, n) = (issuer.clone(), nonce.clone());
+    let token = move |Form(f): Form<HashMap<String, String>>| async move {
+        let ok = f.get("grant_type").map(String::as_str) == Some("authorization_code")
+            && f.get("code").map(String::as_str) == Some("the-code")
+            && f.get("client_secret").map(String::as_str) == Some("s3cret")
+            && f.get("code_verifier").is_some_and(|v| v.len() >= 43)
+            && f.get("redirect_uri")
+                .is_some_and(|u| u.ends_with("/auth/oidc/callback"));
+        if !ok {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": "invalid_grant" })),
+            );
+        }
+        let claims = json!({ "iss": iss, "aud": "olobase-panel", "sub": "u-42",
+                             "given_name": "Ayşe", "family_name": "Yılmaz",
+                             "nonce": *n.lock().unwrap(), "exp": now() + 300 });
+        let id_token = jwt(OIDC_KEY, "k1", claims);
+        (
+            StatusCode::OK,
+            Json(json!({ "access_token": "opaque", "id_token": id_token })),
+        )
+    };
     let keys = json!({ "keys": [{ "kty": "EC", "crv": "P-256", "kid": "k1", "use": "sig",
                                    "alg": "ES256", "x": OIDC_X, "y": OIDC_Y }] });
     let router = Router::new()
@@ -1766,9 +1804,10 @@ async fn fake_provider() -> String {
             "/.well-known/openid-configuration",
             get(move || async move { Json(doc) }),
         )
-        .route("/keys", get(move || async move { Json(keys) }));
+        .route("/keys", get(move || async move { Json(keys) }))
+        .route("/token", post(token));
     tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
-    issuer
+    (issuer, nonce)
 }
 
 fn jwt(key: &str, kid: &str, claims: Value) -> String {
@@ -1788,7 +1827,7 @@ fn now() -> u64 {
 #[tokio::test]
 async fn oidc_providers_and_tokens() {
     let Some(app) = app().await else { return };
-    let issuer = fake_provider().await;
+    let (issuer, _) = fake_provider().await;
     let r = app
         .http
         .post(format!("{}/auth/login", app.url))
@@ -1882,6 +1921,42 @@ async fn oidc_providers_and_tokens() {
                 "name": "Ayşe Yılmaz", "preferred_username": "ayse" })
     };
     let good = jwt(OIDC_KEY, "k1", claims("olobase", now() + 300));
+    // First sign-in under `approval` (the default): a pending member.
+    let (s, b) = send(reqwest::Method::GET, "/auth/whoami", &good, None).await;
+    assert_eq!(
+        (s, b["error"]["code"].clone()),
+        (StatusCode::FORBIDDEN, json!("membership_pending")),
+        "{b}"
+    );
+    let mut pending = Value::Null;
+    for _ in 0..50 {
+        let (_, b) = send(
+            reqwest::Method::GET,
+            "/admin/members?status=pending",
+            &admin,
+            None,
+        )
+        .await;
+        if let Some(m) = b["members"].as_array().and_then(|m| m.first()) {
+            pending = m.clone();
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert_eq!(pending["display_name"], "Ayşe Yılmaz", "{pending}");
+    let member = pending["id"].as_str().unwrap().to_owned();
+    let (s, b) = send(
+        reqwest::Method::PUT,
+        &format!("/admin/members/{member}"),
+        &admin,
+        Some(json!({ "status": "active" })),
+    )
+    .await;
+    assert_eq!(
+        (s, b["status"].clone()),
+        (StatusCode::OK, json!("active")),
+        "{b}"
+    );
     let (s, b) = send(reqwest::Method::GET, "/auth/whoami", &good, None).await;
     assert_eq!(s, StatusCode::OK, "{b}");
     let host = issuer.trim_start_matches("http://");
@@ -1901,9 +1976,49 @@ async fn oidc_providers_and_tokens() {
     assert_eq!(h["revisions"][0]["author"], format!("oidc:{host}:u42"));
     assert_eq!(h["revisions"][0]["author_name"], "Ayşe Yılmaz");
 
-    // An OIDC user is not the admin.
+    // An editor is not an admin; a member with the admin role is.
     let (s, _) = send(reqwest::Method::GET, "/admin/oidc-providers", &good, None).await;
     assert_eq!(s, StatusCode::FORBIDDEN);
+    let member_url = format!("/admin/members/{member}");
+    send(
+        reqwest::Method::PUT,
+        &member_url,
+        &admin,
+        Some(json!({ "role": "admin" })),
+    )
+    .await;
+    let (s, _) = send(reqwest::Method::GET, "/admin/oidc-providers", &good, None).await;
+    assert_eq!(s, StatusCode::OK);
+    let (_, b) = send(reqwest::Method::GET, "/auth/whoami", &good, None).await;
+    assert_eq!(b["admin"], true);
+    // Suspended: refused at once, with a reason.
+    send(
+        reqwest::Method::PUT,
+        &member_url,
+        &admin,
+        Some(json!({ "status": "disabled", "role": "editor" })),
+    )
+    .await;
+    let (s, b) = send(reqwest::Method::GET, "/auth/whoami", &good, None).await;
+    assert_eq!(
+        (s, b["error"]["code"].clone()),
+        (StatusCode::FORBIDDEN, json!("member_suspended"))
+    );
+    let (s, _) = send(
+        reqwest::Method::PUT,
+        &member_url,
+        &admin,
+        Some(json!({ "status": "nope" })),
+    )
+    .await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY);
+    send(
+        reqwest::Method::PUT,
+        &member_url,
+        &admin,
+        Some(json!({ "status": "active" })),
+    )
+    .await;
 
     // Refused: expired, wrong audience, wrong key, unknown key, unknown issuer.
     let refused = [
@@ -1955,4 +2070,356 @@ async fn oidc_providers_and_tokens() {
     )
     .await;
     assert_eq!(s, StatusCode::NOT_FOUND);
+}
+
+/// The value of `name` in a URL's fragment or query (`a=1&b=2`).
+fn param(part: &str, name: &str) -> Option<String> {
+    part.split('&').find_map(|kv| {
+        let (k, v) = kv.split_once('=')?;
+        (k == name).then(|| {
+            let bytes = v.as_bytes();
+            let mut out = Vec::new();
+            let mut i = 0;
+            while i < bytes.len() {
+                if bytes[i] == b'%' && i + 2 < bytes.len() + 1 {
+                    out.push(u8::from_str_radix(&v[i + 1..i + 3], 16).unwrap());
+                    i += 3;
+                } else {
+                    out.push(if bytes[i] == b'+' { b' ' } else { bytes[i] });
+                    i += 1;
+                }
+            }
+            String::from_utf8(out).unwrap()
+        })
+    })
+}
+
+#[tokio::test]
+async fn server_sign_in() {
+    let Some(app) = app().await else { return };
+    let (issuer, nonce) = fake_provider().await;
+    let (_, s) = app
+        .post(
+            "/auth/login",
+            json!({ "username": "admin", "password": ADMIN_PASSWORD }),
+        )
+        .await;
+    let admin = s["token"].as_str().unwrap().to_owned();
+    let as_admin = |r: reqwest::RequestBuilder| r.bearer_auth(&admin);
+
+    // A provider that signs in through the server, with a client secret.
+    let r = as_admin(app.http.post(format!("{}/admin/oidc-providers", app.url)))
+        .json(
+            &json!({ "name": "Uni", "issuer": issuer, "client_id": "olobase-panel",
+                       "flow": "server", "client_secret": "s3cret", "signup": "open" }),
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::CREATED);
+    let p: Value = r.json().await.unwrap();
+    assert_eq!(p["has_secret"], true);
+    assert_eq!(p["audience"], "olobase-panel");
+    assert!(p.get("client_secret").is_none(), "{p}");
+    let id = p["id"].as_str().unwrap().to_owned();
+    let list: Value = as_admin(app.http.get(format!("{}/admin/oidc-providers", app.url)))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        list["callback_url"]
+            .as_str()
+            .unwrap()
+            .ends_with("/auth/oidc/callback")
+    );
+    let (_, config) = app.get("/auth/config").await;
+    assert_eq!(config["oidc"][0]["flow"], "server");
+
+    // The stored secret is encrypted.
+    let mut db = PgConnection::connect(&app.db_url).await.unwrap();
+    let sealed: Vec<u8> =
+        sqlx::query_scalar("SELECT client_secret FROM oidc_provider WHERE id = $1::uuid")
+            .bind(&id)
+            .fetch_one(&mut db)
+            .await
+            .unwrap();
+    assert!(!sealed.windows(6).any(|w| w == b"s3cret"));
+
+    let browser = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+    let start = |return_to: &str| {
+        browser
+            .get(format!("{}/auth/oidc/{id}/start", app.url))
+            .query(&[("return_to", return_to)])
+            .send()
+    };
+    // Only back to the panel's origin: elsewhere the token would leak.
+    assert_eq!(
+        start("https://evil.example/x").await.unwrap().status(),
+        StatusCode::BAD_REQUEST
+    );
+
+    let back = "http://localhost:4200/auth/callback?back=%2Fitems";
+    let r = start(back).await.unwrap();
+    assert_eq!(r.status(), StatusCode::FOUND);
+    let location = r.headers()["location"].to_str().unwrap().to_owned();
+    assert!(
+        location.starts_with(&format!("{issuer}/authorize?")),
+        "{location}"
+    );
+    let query = location.split_once('?').unwrap().1;
+    let state = param(query, "state").unwrap();
+    assert_eq!(
+        param(query, "code_challenge_method").as_deref(),
+        Some("S256")
+    );
+    *nonce.lock().unwrap() = param(query, "nonce").unwrap();
+    let cookie = r.headers()["set-cookie"].to_str().unwrap();
+    assert!(cookie.contains("HttpOnly"), "{cookie}");
+    let cookie = cookie.split(';').next().unwrap().to_owned();
+
+    let callback = |query: String, cookie: Option<String>| {
+        let mut r = browser.get(format!("{}/auth/oidc/callback?{query}", app.url));
+        if let Some(c) = cookie {
+            r = r.header("cookie", c);
+        }
+        r.send()
+    };
+    // A wrong state ends at the panel with an error.
+    let r = callback("code=the-code&state=nope".to_string(), Some(cookie.clone()))
+        .await
+        .unwrap();
+    let to = r.headers()["location"].to_str().unwrap().to_owned();
+    assert!(
+        to.starts_with("http://localhost:4200/auth/callback?back=%2Fitems#error="),
+        "{to}"
+    );
+    // Without the cookie: not started here.
+    let r = callback(format!("code=the-code&state={state}"), None)
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+
+    let r = callback(format!("code=the-code&state={state}"), Some(cookie.clone()))
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::FOUND);
+    let to = r.headers()["location"].to_str().unwrap().to_owned();
+    let (page, fragment) = to.split_once('#').unwrap();
+    assert_eq!(page, back);
+    let token = param(fragment, "token").unwrap_or_else(|| panic!("{to}"));
+    assert!(param(fragment, "expires_at").is_some());
+
+    let me: Value = app
+        .http
+        .get(format!("{}/auth/whoami", app.url))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let host = issuer.trim_start_matches("http://");
+    assert_eq!(me["id"], format!("oidc:{host}:u-42"));
+    assert_eq!(me["name"], "Ayşe Yılmaz");
+    assert_eq!(me["admin"], false);
+
+    // Writes are recorded under that person.
+    let r = app
+        .http
+        .post(format!("{}/entities", app.url))
+        .bearer_auth(&token)
+        .json(&json!({ "kind": "item", "labels": { "en": "Signed in through the server" } }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::CREATED);
+    let e: Value = r.json().await.unwrap();
+    let (_, h) = app
+        .get(&format!("/entities/{}/history", e["id"].as_str().unwrap()))
+        .await;
+    assert_eq!(h["revisions"][0]["author_name"], "Ayşe Yılmaz");
+
+    // Disabling the provider ends its sessions at once; the secret is kept.
+    let r = as_admin(
+        app.http
+            .put(format!("{}/admin/oidc-providers/{id}", app.url)),
+    )
+    .json(
+        &json!({ "name": "Uni", "issuer": issuer, "client_id": "olobase-panel",
+                       "flow": "server", "signup": "open", "enabled": false }),
+    )
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    assert_eq!(r.json::<Value>().await.unwrap()["has_secret"], true);
+    let r = app
+        .http
+        .get(format!("{}/auth/whoami", app.url))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
+
+    // GitHub needs a client secret.
+    let r = as_admin(app.http.post(format!("{}/admin/oidc-providers", app.url)))
+        .json(&json!({ "name": "GitHub", "kind": "github", "client_id": "Iv1.x" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::UNPROCESSABLE_ENTITY);
+}
+
+#[tokio::test]
+async fn api_tokens_managed_by_the_admin() {
+    let Some(app) = app().await else { return };
+    let (_, s) = app
+        .post(
+            "/auth/login",
+            json!({ "username": "admin", "password": ADMIN_PASSWORD }),
+        )
+        .await;
+    let admin = s["token"].as_str().unwrap().to_owned();
+    let url = format!("{}/admin/api-tokens", app.url);
+
+    // Only the admin: not even a static token.
+    let r = app.http.get(&url).bearer_auth(TOKEN).send().await.unwrap();
+    assert_eq!(r.status(), StatusCode::FORBIDDEN);
+
+    let r = app
+        .http
+        .post(&url)
+        .bearer_auth(&admin)
+        .json(&json!({ "name": "import-bot" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::CREATED);
+    let created: Value = r.json().await.unwrap();
+    let key = created["token"].as_str().unwrap().to_owned();
+    assert!(key.starts_with(created["prefix"].as_str().unwrap()));
+    let id = created["id"].as_str().unwrap().to_owned();
+
+    // Shown once: the list has no keys, and the database only a digest.
+    let list: Value = app
+        .http
+        .get(&url)
+        .bearer_auth(&admin)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(list["tokens"][0]["name"], "import-bot");
+    assert!(list["tokens"][0].get("token").is_none());
+    assert!(!list.to_string().contains(&key));
+
+    // The key writes, as `token:import-bot`.
+    let r = app
+        .http
+        .post(format!("{}/entities", app.url))
+        .bearer_auth(&key)
+        .json(&json!({ "kind": "item", "labels": { "en": "Imported" } }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::CREATED);
+    let e: Value = r.json().await.unwrap();
+    let (_, h) = app
+        .get(&format!("/entities/{}/history", e["id"].as_str().unwrap()))
+        .await;
+    assert_eq!(h["revisions"][0]["author"], "token:import-bot");
+
+    // Names are unique and plain; expiries lie ahead.
+    for (body, field) in [
+        (json!({ "name": "import-bot" }), "name"),
+        (json!({ "name": "two words" }), "name"),
+        (
+            json!({ "name": "old", "expires_at": "2020-01-01T00:00:00Z" }),
+            "expires_at",
+        ),
+    ] {
+        let r = app
+            .http
+            .post(&url)
+            .bearer_auth(&admin)
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        let v: Value = r.json().await.unwrap();
+        assert_eq!(v["error"]["violations"][0]["path"], field, "{v}");
+    }
+
+    // An expired key is refused (expiry set in the past behind the API's back).
+    let r = app
+        .http
+        .post(&url)
+        .bearer_auth(&admin)
+        .json(&json!({ "name": "short-lived", "expires_at": "2099-01-01T00:00:00Z" }))
+        .send()
+        .await
+        .unwrap();
+    let short: Value = r.json().await.unwrap();
+    let mut db = PgConnection::connect(&app.db_url).await.unwrap();
+    sqlx::query(
+        "UPDATE api_token SET expires_at = now() - interval '1 minute' WHERE name = 'short-lived'",
+    )
+    .execute(&mut db)
+    .await
+    .unwrap();
+    sqlx::query("SELECT pg_notify('olobase_api_tokens', '')")
+        .execute(&mut db)
+        .await
+        .unwrap();
+    let whoami = |t: String| {
+        app.http
+            .get(format!("{}/auth/whoami", app.url))
+            .bearer_auth(t)
+            .send()
+    };
+    let mut status = StatusCode::OK;
+    for _ in 0..50 {
+        status = whoami(short["token"].as_str().unwrap().to_owned())
+            .await
+            .unwrap()
+            .status();
+        if status == StatusCode::UNAUTHORIZED {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    // Deleting a key ends it at once.
+    let r = app
+        .http
+        .delete(format!("{url}/{id}"))
+        .bearer_auth(&admin)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::NO_CONTENT);
+    assert_eq!(
+        whoami(key).await.unwrap().status(),
+        StatusCode::UNAUTHORIZED
+    );
+    let r = app
+        .http
+        .delete(format!("{url}/{id}"))
+        .bearer_auth(&admin)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::NOT_FOUND);
 }

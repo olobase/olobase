@@ -24,8 +24,14 @@ pub enum ApiError {
     #[error("too many failed attempts; try again in {0} seconds")]
     TooManyAttempts(u64),
     /// 403: signed in, but this needs the built-in admin.
-    #[error("only the built-in admin account may do this")]
+    #[error("only an admin may do this")]
     AdminOnly,
+    /// 403: signed in, but the membership awaits an admin's approval.
+    #[error("your membership is waiting for an admin's approval")]
+    MembershipPending,
+    /// 403: signed in, but the member is suspended.
+    #[error("your membership is suspended")]
+    MemberSuspended,
     /// 404: no admin password is configured.
     #[error("password login is not enabled on this server")]
     LoginDisabled,
@@ -134,6 +140,14 @@ impl IntoResponse for ApiError {
             ApiError::AdminOnly => (
                 StatusCode::FORBIDDEN,
                 json!({ "code": "admin_only", "message": message }),
+            ),
+            ApiError::MembershipPending => (
+                StatusCode::FORBIDDEN,
+                json!({ "code": "membership_pending", "message": message }),
+            ),
+            ApiError::MemberSuspended => (
+                StatusCode::FORBIDDEN,
+                json!({ "code": "member_suspended", "message": message }),
             ),
             ApiError::LoginDisabled => (
                 StatusCode::NOT_FOUND,
