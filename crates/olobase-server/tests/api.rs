@@ -2444,3 +2444,33 @@ async fn labels_and_prefixes() {
     assert!(p.iter().any(|x| x["prefix"] == "obd"));
     assert!(p.iter().any(|x| x["prefix"] == "rdfs"));
 }
+
+#[tokio::test]
+async fn sparql_model() {
+    let Some(app) = app().await else { return };
+    app.seed().await; // P1 instance_of ("instance of" / "örneği"), E1 human / insan
+    let (s, b) = app
+        .post(
+            "/entities",
+            json!({"kind":"schema","key":"person","labels":{"en":"Person"},
+                   "applies_to":{"instance_of":["E1"]},
+                   "fields":[{"property":"instance_of","type":"item","required":true}]}),
+        )
+        .await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+    let (s, b) = app.get("/sparql/model?lang=tr").await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    let p1 = b["properties"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["id"] == "P1")
+        .unwrap();
+    assert_eq!(p1["key"], "instance_of");
+    assert_eq!(p1["datatype"], "item");
+    assert_eq!(p1["label"]["value"], "örneği");
+    let schema = &b["schemas"][0];
+    assert_eq!(schema["label"]["value"], "Person");
+    assert_eq!(schema["applies_to"], json!({"P1": ["E1"]}));
+    assert_eq!(schema["fields"][0]["property"], "P1");
+}

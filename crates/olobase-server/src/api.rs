@@ -67,6 +67,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/validate", post(validate))
         .route("/sparql", get(sparql_get).post(sparql_post))
         .route("/sparql/prefixes", get(sparql_prefixes))
+        .route("/sparql/model", get(sparql_model))
         .route("/labels", get(labels))
         .with_state(state)
 }
@@ -1472,6 +1473,68 @@ async fn sparql_prefixes(State(state): State<Arc<AppState>>) -> Json<serde_json:
         .collect();
     p.sort_by(|a, b| a["prefix"].as_str().cmp(&b["prefix"].as_str()));
     Json(json!({ "prefixes": p }))
+}
+
+#[derive(Deserialize)]
+struct ModelParams {
+    lang: Option<String>,
+}
+
+/// `GET /sparql/model`: what a query editor needs to know about the data
+/// model: every property (key, datatype, label) and every schema (where it
+/// applies, its fields). IDs throughout, no keys in place of IDs.
+async fn sparql_model(
+    State(state): State<Arc<AppState>>,
+    Query(p): Query<ModelParams>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let chain = lang_chain(&state, &p.lang)?;
+    let props = state.catalog.snapshot();
+    let schemas = state.catalog.schemas();
+    let ids: Vec<String> = props
+        .keys()
+        .map(|p| p.to_string())
+        .chain(schemas.iter().map(|s| s.id.to_string()))
+        .collect();
+    let labels = labels_in(&state, &ids, &chain).await?;
+    let mut properties: Vec<_> = props
+        .iter()
+        .map(|(id, info)| {
+            let id = id.to_string();
+            let mut v = json!({ "id": id, "datatype": info.datatype });
+            if let Some(k) = &info.key {
+                v["key"] = json!(k);
+            }
+            if let Some(l) = labels.get(&id) {
+                v["label"] = l.clone();
+            }
+            v
+        })
+        .collect();
+    properties.sort_by_key(|v| {
+        let id = v["id"].as_str().unwrap_or_default();
+        id[1..].parse::<u64>().unwrap_or(u64::MAX)
+    });
+    let schemas: Vec<_> = schemas
+        .iter()
+        .map(|s| {
+            let id = s.id.to_string();
+            let mut v = json!({
+                "id": id,
+                "applies_to": s.doc.applies_to,
+                "fields": s.doc.fields,
+            });
+            if let Some(k) = &s.doc.key {
+                v["key"] = json!(k);
+            }
+            if let Some(l) = labels.get(&id) {
+                v["label"] = l.clone();
+            }
+            v
+        })
+        .collect();
+    Ok(Json(
+        json!({ "properties": properties, "schemas": schemas }),
+    ))
 }
 
 /// One label per entity, chosen along `chain`: `{ "E5": { "lang", "value" } }`.
