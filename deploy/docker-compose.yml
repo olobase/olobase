@@ -68,6 +68,10 @@ services:
     environment:
       # The API address as browsers reach it.
       OLOBASE_API_URL: ${OLOBASE_API_URL:-http://localhost:8080}
+      # Map tiles of the coordinate picker: a {z}/{x}/{y} URL template, or
+      # "off". Empty: OpenStreetMap (light use only; see its tile policy).
+      OLOBASE_MAP_TILES: ${OLOBASE_MAP_TILES:-}
+      OLOBASE_MAP_ATTRIBUTION: ${OLOBASE_MAP_ATTRIBUTION:-}
     ports:
       - "${PANEL_BIND:-127.0.0.1}:${PANEL_PORT:-8081}:8080"
 
