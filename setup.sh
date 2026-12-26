@@ -60,6 +60,12 @@ secret() {
   fi
 }
 
+# Run with sudo, the file would belong to root, and docker compose could no
+# longer read it for the user the folder belongs to.
+own_env() {
+  if (( EUID == 0 )); then chown --reference="$DEPLOY" "$ENV_FILE" 2> /dev/null || true; fi
+}
+
 # ./setup.sh sign-out-everywhere: a new session key; every admin session
 # ends at once (sign in again). Static tokens are not affected.
 if [[ "${1:-}" == "sign-out-everywhere" ]]; then
@@ -69,6 +75,7 @@ if [[ "${1:-}" == "sign-out-everywhere" ]]; then
   sed "s/^OLOBASE_SESSION_SECRET=.*/OLOBASE_SESSION_SECRET=$(secret 32)/" "$ENV_FILE" > "$tmp"
   chmod 600 "$tmp"
   mv "$tmp" "$ENV_FILE"
+  own_env
   bold "New session key written to $ENV_FILE; restarting olobase"
   "${COMPOSE[@]}" up -d olobase
   info "Every admin session has ended. Sign in again."
@@ -114,6 +121,7 @@ if [[ "${1:-}" == "admin-password" ]]; then
     info "New encryption key: client secrets of sign-in providers stored earlier have to be entered again."
   fi
   mv "$tmp" "$ENV_FILE"
+  own_env
   bold "Written to $ENV_FILE; restarting olobase"
   "${COMPOSE[@]}" up -d --no-deps olobase
   info "Sign in as admin with the new password."
@@ -278,6 +286,7 @@ POSTGRES_PASSWORD=$(secret 24)
 OLOBASE_QLEVER_TOKEN=$(secret 24)
 MEILI_MASTER_KEY=$MEILI_KEY
 EOF
+own_env
 # umask is not enough where the folder has a default ACL.
 chmod 600 "$ENV_FILE"
 info "Wrote $ENV_FILE (readable by you only)."
