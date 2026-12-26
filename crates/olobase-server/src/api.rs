@@ -26,6 +26,7 @@ use crate::store::{self, NewProperties, WriteInput};
 pub fn router(state: Arc<AppState>) -> Router {
     Router::new()
         .route("/health", get(health))
+        .route("/openapi.json", get(openapi))
         .route("/auth/login", post(login))
         .route("/auth/whoami", get(whoami))
         .route("/auth/config", get(auth_config))
@@ -980,6 +981,13 @@ async fn test_provider(
         Err(e) => json!({ "ok": false, "error": e }),
     })
     .into_response())
+}
+
+/// The OpenAPI document of this API (checked against the routes by a test).
+pub const OPENAPI: &str = include_str!("../openapi.json");
+
+async fn openapi() -> Response {
+    ([(header::CONTENT_TYPE, "application/json")], OPENAPI).into_response()
 }
 
 async fn health(State(state): State<Arc<AppState>>) -> Response {
@@ -2212,4 +2220,89 @@ async fn run_sparql(
         out.headers_mut().insert(header::CONTENT_TYPE, ct);
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod openapi_tests {
+    use std::collections::BTreeSet;
+
+    use serde_json::Value;
+
+    use super::OPENAPI;
+
+    /// `(METHOD, path)` of every route in [`router`](super::router), read
+    /// from this file's source.
+    fn routes() -> BTreeSet<(String, String)> {
+        let src = include_str!("api.rs");
+        let start = src.find("pub fn router(").expect("router");
+        let body = &src[start..start + src[start..].find("\n}\n").expect("router end")];
+        let mut out = BTreeSet::new();
+        for part in body.split(".route(").skip(1) {
+            let path = part.split('"').nth(1).expect("route path");
+            // The route's method handlers: up to the next `.route(` or the end.
+            for method in ["get", "post", "put", "delete"] {
+                let call = format!("{method}(");
+                let found = part.match_indices(&call).any(|(i, _)| {
+                    let before = part[..i].chars().last().unwrap_or(' ');
+                    !before.is_alphanumeric() && before != '_'
+                });
+                if found {
+                    out.insert((method.to_uppercase(), path.to_owned()));
+                }
+            }
+        }
+        out
+    }
+
+    fn spec() -> Value {
+        serde_json::from_str(OPENAPI).expect("openapi.json is JSON")
+    }
+
+    #[test]
+    fn documents_exactly_the_routes() {
+        let spec = spec();
+        let mut documented = BTreeSet::new();
+        for (path, item) in spec["paths"].as_object().unwrap() {
+            for method in ["get", "post", "put", "delete", "patch"] {
+                if item.get(method).is_some() {
+                    documented.insert((method.to_uppercase(), path.clone()));
+                }
+            }
+        }
+        let routes = routes();
+        assert!(routes.len() > 30, "router not parsed: {routes:?}");
+        let missing: Vec<_> = routes.difference(&documented).collect();
+        let extra: Vec<_> = documented.difference(&routes).collect();
+        assert!(
+            missing.is_empty() && extra.is_empty(),
+            "undocumented routes: {missing:?}; documented but not routed: {extra:?}"
+        );
+    }
+
+    #[test]
+    fn version_and_references() {
+        let spec = spec();
+        assert_eq!(spec["info"]["version"], env!("CARGO_PKG_VERSION"));
+        // Every `$ref` points to something; operation IDs are unique.
+        fn walk(v: &Value, spec: &Value, ids: &mut BTreeSet<String>) {
+            match v {
+                Value::Object(m) => {
+                    if let Some(Value::String(r)) = m.get("$ref") {
+                        let target = r
+                            .trim_start_matches("#/")
+                            .split('/')
+                            .fold(spec, |v, k| &v[k]);
+                        assert!(!target.is_null(), "dangling $ref {r}");
+                    }
+                    if let Some(Value::String(id)) = m.get("operationId") {
+                        assert!(ids.insert(id.clone()), "duplicate operationId {id}");
+                    }
+                    m.values().for_each(|v| walk(v, spec, ids));
+                }
+                Value::Array(a) => a.iter().for_each(|v| walk(v, spec, ids)),
+                _ => {}
+            }
+        }
+        walk(&spec, &spec, &mut BTreeSet::new());
+    }
 }

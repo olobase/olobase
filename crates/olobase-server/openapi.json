@@ -1,0 +1,4291 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "Olobase API",
+    "version": "0.2.0",
+    "description": "REST API of an Olobase knowledge graph server. Reading is public; writing needs a bearer token. JSON in and out; unknown fields are rejected. Errors: `{\"error\": {\"code\", \"message\"}}`.",
+    "license": {
+      "name": "Apache-2.0",
+      "identifier": "Apache-2.0"
+    }
+  },
+  "servers": [
+    {
+      "url": "/"
+    }
+  ],
+  "tags": [
+    {
+      "name": "Entities",
+      "description": "Items, properties and schemas: read, write, delete, validate."
+    },
+    {
+      "name": "History",
+      "description": "Revisions, diffs, reverts and recent changes."
+    },
+    {
+      "name": "Search",
+      "description": "Find entities and their labels."
+    },
+    {
+      "name": "SPARQL",
+      "description": "Read-only SPARQL endpoint and editor support."
+    },
+    {
+      "name": "Authentication",
+      "description": "Admin login and sign-in through providers."
+    },
+    {
+      "name": "Admin",
+      "description": "Members, API keys and sign-in providers; admins only."
+    },
+    {
+      "name": "Server",
+      "description": "Health and this document."
+    }
+  ],
+  "paths": {
+    "/health": {
+      "get": {
+        "tags": [
+          "Server"
+        ],
+        "summary": "Health and sync status",
+        "operationId": "health",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "status": {
+                      "type": "string",
+                      "enum": [
+                        "ok",
+                        "degraded"
+                      ]
+                    },
+                    "database": {
+                      "type": "boolean"
+                    },
+                    "qlever": {
+                      "oneOf": [
+                        {
+                          "type": "boolean"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "sync_lag": {
+                      "oneOf": [
+                        {
+                          "type": "integer"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "search": {
+                      "type": "object",
+                      "properties": {
+                        "engine": {
+                          "type": "string",
+                          "enum": [
+                            "postgres",
+                            "meilisearch",
+                            "opensearch"
+                          ]
+                        },
+                        "lag": {
+                          "oneOf": [
+                            {
+                              "type": "integer"
+                            },
+                            {
+                              "type": "null"
+                            }
+                          ]
+                        }
+                      },
+                      "additionalProperties": false
+                    },
+                    "login": {
+                      "type": "boolean"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "The database is unreachable; same body with `status: degraded`."
+          }
+        },
+        "security": []
+      }
+    },
+    "/openapi.json": {
+      "get": {
+        "tags": [
+          "Server"
+        ],
+        "summary": "This document",
+        "operationId": "openapi",
+        "responses": {
+          "200": {
+            "description": "OpenAPI 3.1 document.",
+            "content": {
+              "application/json": {}
+            }
+          }
+        },
+        "security": []
+      }
+    },
+    "/entities": {
+      "get": {
+        "tags": [
+          "Entities"
+        ],
+        "summary": "List entities, or find by external ID",
+        "operationId": "listEntities",
+        "description": "Items, then properties, then schemas, each by ID number. Deleted entities are not listed. With `external`, finds entities by an external ID instead and answers `{property, value, entities}`.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/kind"
+          },
+          {
+            "name": "type",
+            "in": "query",
+            "schema": {
+              "$ref": "#/components/schemas/EntityId"
+            },
+            "description": "Only items of this type."
+          },
+          {
+            "$ref": "#/components/parameters/lang"
+          },
+          {
+            "$ref": "#/components/parameters/limit500"
+          },
+          {
+            "name": "after",
+            "in": "query",
+            "schema": {
+              "$ref": "#/components/schemas/EntityId"
+            },
+            "description": "Next page: the `next` of the previous answer."
+          },
+          {
+            "name": "external",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            },
+            "description": "`{property}:{value}`, property by ID or key.",
+            "example": "P5:Q7259"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "oneOf": [
+                    {
+                      "type": "object",
+                      "properties": {
+                        "entities": {
+                          "type": "array",
+                          "items": {
+                            "$ref": "#/components/schemas/ListEntry"
+                          }
+                        },
+                        "next": {
+                          "oneOf": [
+                            {
+                              "type": "string",
+                              "pattern": "^[EPS][1-9][0-9]*$",
+                              "description": "Entity ID: `E…` item, `P…` property, `S…` schema.",
+                              "example": "E2"
+                            },
+                            {
+                              "type": "null"
+                            }
+                          ]
+                        }
+                      },
+                      "required": [
+                        "entities",
+                        "next"
+                      ],
+                      "additionalProperties": false
+                    },
+                    {
+                      "type": "object",
+                      "properties": {
+                        "property": {
+                          "type": "string"
+                        },
+                        "value": {
+                          "type": "string"
+                        },
+                        "entities": {
+                          "type": "array",
+                          "items": {
+                            "type": "string",
+                            "pattern": "^[EPS][1-9][0-9]*$",
+                            "description": "Entity ID: `E…` item, `P…` property, `S…` schema.",
+                            "example": "E2"
+                          }
+                        }
+                      },
+                      "required": [
+                        "property",
+                        "value",
+                        "entities"
+                      ],
+                      "additionalProperties": false
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Error. `code`: `bad_request`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "security": []
+      },
+      "post": {
+        "tags": [
+          "Entities"
+        ],
+        "summary": "Create an entity",
+        "operationId": "createEntity",
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "description": "The server assigns the ID and statement IDs. Property keys that do not exist yet may be created on the fly (`created_properties`).",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/keys"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/WriteRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Created. `Location: /entities/{id}`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Entity"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Error. `code`: `bad_request`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Error. `code`: `unauthorized`, `invalid_credentials`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Error. `code`: `membership_pending`, `member_suspended`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Error. `code`: `key_conflict`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation failed. `code`: `validation_failed`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/entities/delete-all": {
+      "post": {
+        "tags": [
+          "Entities"
+        ],
+        "summary": "Delete all entities of a kind",
+        "operationId": "deleteAll",
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "description": "One transaction; each entity gets its own deletion revision.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "$ref": "#/components/schemas/Kind"
+                  },
+                  "confirm": {
+                    "type": "string",
+                    "description": "Exactly `delete all items`, `delete all properties` or `delete all schemas`."
+                  },
+                  "comment": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "confirm"
+                ],
+                "additionalProperties": false
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "kind": {
+                      "$ref": "#/components/schemas/Kind"
+                    },
+                    "deleted": {
+                      "type": "integer"
+                    }
+                  },
+                  "required": [
+                    "kind",
+                    "deleted"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Error. `code`: `bad_request`, `confirmation_required`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Error. `code`: `unauthorized`, `invalid_credentials`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Error. `code`: `membership_pending`, `member_suspended`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Error. `code`: `entity_in_use`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/entities/{id}": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/id"
+        }
+      ],
+      "get": {
+        "tags": [
+          "Entities"
+        ],
+        "summary": "Read an entity",
+        "operationId": "readEntity",
+        "description": "JSON by default. RDF with `Accept: text/turtle`, `application/n-triples`, `application/rdf+xml` or `application/ld+json`, or with the extension `.ttl`, `.nt`, `.rdf`, `.jsonld` on the path (`/entities/E2.ttl`).",
+        "parameters": [
+          {
+            "name": "languages",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            },
+            "description": "Only the terms of these languages.",
+            "example": "tr,en"
+          },
+          {
+            "$ref": "#/components/parameters/lang"
+          },
+          {
+            "$ref": "#/components/parameters/keys"
+          },
+          {
+            "name": "check",
+            "in": "query",
+            "schema": {
+              "type": "boolean"
+            },
+            "description": "Add `warnings`: the item checked against the schemas that apply now."
+          },
+          {
+            "name": "resolve_labels",
+            "in": "query",
+            "schema": {
+              "type": "boolean"
+            },
+            "description": "Add `referenced_labels`."
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The entity.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Entity"
+                }
+              },
+              "text/turtle": {},
+              "application/n-triples": {},
+              "application/rdf+xml": {},
+              "application/ld+json": {}
+            }
+          },
+          "400": {
+            "description": "Error. `code`: `bad_request`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Error. `code`: `not_found`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "410": {
+            "description": "Error. `code`: `entity_deleted`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "security": []
+      },
+      "put": {
+        "tags": [
+          "Entities"
+        ],
+        "summary": "Update an entity",
+        "operationId": "updateEntity",
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "description": "Replaces the whole document. Needs `base_rev` (or the `rev` of the document read). Concurrent changes are merged; only conflicting parts give `409 edit_conflict`.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/keys"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/WriteRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Entity"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Error. `code`: `bad_request`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Error. `code`: `unauthorized`, `invalid_credentials`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Error. `code`: `membership_pending`, `member_suspended`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Error. `code`: `edit_conflict`, `key_conflict`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation failed. `code`: `validation_failed`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ValidationError"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Error. `code`: `not_found`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "410": {
+            "description": "Error. `code`: `entity_deleted`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "tags": [
+          "Entities"
+        ],
+        "summary": "Delete an entity",
+        "operationId": "deleteEntity",
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "description": "Adds a deletion revision; the entity can be restored. Refused while other entities link to it.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/base_rev_q"
+          },
+          {
+            "$ref": "#/components/parameters/comment_q"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "id": {
+                      "type": "string",
+                      "pattern": "^[EPS][1-9][0-9]*$",
+                      "description": "Entity ID: `E…` item, `P…` property, `S…` schema.",
+                      "example": "E2"
+                    },
+                    "rev": {
+                      "type": "integer"
+                    },
+                    "deleted": {
+                      "const": true
+                    }
+                  },
+                  "required": [
+                    "id",
+                    "rev",
+                    "deleted"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Error. `code`: `unauthorized`, `invalid_credentials`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Error. `code`: `membership_pending`, `member_suspended`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Error. `code`: `not_found`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Error. `code`: `edit_conflict`, `entity_in_use`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "410": {
+            "description": "Error. `code`: `entity_deleted`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation failed. `code`: `validation_failed`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/entities/{id}/restore": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/id"
+        }
+      ],
+      "post": {
+        "tags": [
+          "Entities"
+        ],
+        "summary": "Restore a deleted entity",
+        "operationId": "restoreEntity",
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "base_rev",
+            "in": "query",
+            "schema": {
+              "type": "integer"
+            },
+            "description": "The deletion revision.",
+            "required": true
+          },
+          {
+            "$ref": "#/components/parameters/comment_q"
+          },
+          {
+            "$ref": "#/components/parameters/keys"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Entity"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Error. `code`: `unauthorized`, `invalid_credentials`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Error. `code`: `membership_pending`, `member_suspended`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Error. `code`: `not_found`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Error. `code`: `edit_conflict`, `not_deleted`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation failed. `code`: `validation_failed`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/entities/{id}/revert": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/id"
+        }
+      ],
+      "post": {
+        "tags": [
+          "History"
+        ],
+        "summary": "Revert to a revision",
+        "operationId": "revertEntity",
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "description": "Writes a new revision with the content of `to_rev`.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/keys"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "to_rev": {
+                    "type": "integer"
+                  },
+                  "base_rev": {
+                    "type": "integer"
+                  },
+                  "comment": {
+                    "type": "string",
+                    "maxLength": 500
+                  }
+                },
+                "required": [
+                  "to_rev",
+                  "base_rev"
+                ],
+                "additionalProperties": false
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Entity"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Error. `code`: `bad_request`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Error. `code`: `unauthorized`, `invalid_credentials`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Error. `code`: `membership_pending`, `member_suspended`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Error. `code`: `not_found`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Error. `code`: `edit_conflict`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "410": {
+            "description": "Error. `code`: `entity_deleted`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation failed. `code`: `validation_failed`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/entities/{id}/history": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/id"
+        }
+      ],
+      "get": {
+        "tags": [
+          "History"
+        ],
+        "summary": "List revisions",
+        "operationId": "history",
+        "description": "Newest first.",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "id": {
+                      "type": "string",
+                      "pattern": "^[EPS][1-9][0-9]*$",
+                      "description": "Entity ID: `E…` item, `P…` property, `S…` schema.",
+                      "example": "E2"
+                    },
+                    "revisions": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/RevisionMeta"
+                      }
+                    }
+                  },
+                  "required": [
+                    "id",
+                    "revisions"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Error. `code`: `not_found`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "security": []
+      }
+    },
+    "/entities/{id}/revisions/{rev}": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/id"
+        },
+        {
+          "name": "rev",
+          "in": "path",
+          "schema": {
+            "type": "integer"
+          },
+          "required": true
+        }
+      ],
+      "get": {
+        "tags": [
+          "History"
+        ],
+        "summary": "Read a revision",
+        "operationId": "readRevision",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/keys"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/Entity"
+                    },
+                    {
+                      "type": "object",
+                      "properties": {
+                        "revision": {
+                          "$ref": "#/components/schemas/RevisionMeta"
+                        }
+                      },
+                      "required": [
+                        "revision"
+                      ]
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Error. `code`: `not_found`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "security": []
+      }
+    },
+    "/entities/{id}/diff": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/id"
+        }
+      ],
+      "get": {
+        "tags": [
+          "History"
+        ],
+        "summary": "Compare two revisions",
+        "operationId": "diff",
+        "parameters": [
+          {
+            "name": "to",
+            "in": "query",
+            "schema": {
+              "type": "integer"
+            },
+            "required": true
+          },
+          {
+            "name": "from",
+            "in": "query",
+            "schema": {
+              "type": "integer"
+            },
+            "description": "Default: the revision before `to`; `0` compares with nothing."
+          },
+          {
+            "$ref": "#/components/parameters/lang"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "id": {
+                      "type": "string",
+                      "pattern": "^[EPS][1-9][0-9]*$",
+                      "description": "Entity ID: `E…` item, `P…` property, `S…` schema.",
+                      "example": "E2"
+                    },
+                    "from": {
+                      "oneOf": [
+                        {
+                          "$ref": "#/components/schemas/RevisionMeta"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "to": {
+                      "$ref": "#/components/schemas/RevisionMeta"
+                    },
+                    "changes": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "op": {
+                            "type": "string",
+                            "enum": [
+                              "added",
+                              "removed",
+                              "changed"
+                            ]
+                          },
+                          "path": {
+                            "type": "string"
+                          },
+                          "property": {
+                            "type": "string"
+                          },
+                          "statement": {
+                            "type": "string"
+                          },
+                          "old": {},
+                          "new": {}
+                        },
+                        "required": [
+                          "op",
+                          "path"
+                        ],
+                        "additionalProperties": false
+                      }
+                    },
+                    "referenced_labels": {
+                      "type": "object",
+                      "additionalProperties": {
+                        "$ref": "#/components/schemas/Label"
+                      }
+                    }
+                  },
+                  "required": [
+                    "id",
+                    "to",
+                    "changes"
+                  ]
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Error. `code`: `bad_request`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Error. `code`: `not_found`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "security": []
+      }
+    },
+    "/entities/{id}/links": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/id"
+        }
+      ],
+      "get": {
+        "tags": [
+          "Entities"
+        ],
+        "summary": "Entities that link here",
+        "operationId": "links",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "id": {
+                      "type": "string",
+                      "pattern": "^[EPS][1-9][0-9]*$",
+                      "description": "Entity ID: `E…` item, `P…` property, `S…` schema.",
+                      "example": "E2"
+                    },
+                    "linked_from": {
+                      "type": "array",
+                      "items": {
+                        "type": "string",
+                        "pattern": "^[EPS][1-9][0-9]*$",
+                        "description": "Entity ID: `E…` item, `P…` property, `S…` schema.",
+                        "example": "E2"
+                      }
+                    }
+                  },
+                  "required": [
+                    "id",
+                    "linked_from"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Error. `code`: `not_found`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "security": []
+      }
+    },
+    "/recent-changes": {
+      "get": {
+        "tags": [
+          "History"
+        ],
+        "summary": "Recent changes",
+        "operationId": "recentChanges",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/kind"
+          },
+          {
+            "$ref": "#/components/parameters/lang"
+          },
+          {
+            "$ref": "#/components/parameters/limit500"
+          },
+          {
+            "name": "before",
+            "in": "query",
+            "schema": {
+              "type": "integer"
+            },
+            "description": "Next (older) page: the `next` of the previous answer."
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "changes": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "seq": {
+                            "type": "integer"
+                          },
+                          "id": {
+                            "type": "string",
+                            "pattern": "^[EPS][1-9][0-9]*$",
+                            "description": "Entity ID: `E…` item, `P…` property, `S…` schema.",
+                            "example": "E2"
+                          },
+                          "kind": {
+                            "$ref": "#/components/schemas/Kind"
+                          },
+                          "rev": {
+                            "type": "integer"
+                          },
+                          "action": {
+                            "type": "string",
+                            "enum": [
+                              "create",
+                              "edit",
+                              "delete",
+                              "restore"
+                            ]
+                          },
+                          "author": {
+                            "type": "string"
+                          },
+                          "author_name": {
+                            "type": "string"
+                          },
+                          "comment": {
+                            "type": "string"
+                          },
+                          "created_at": {
+                            "type": "string",
+                            "format": "date-time"
+                          },
+                          "label": {
+                            "$ref": "#/components/schemas/Label"
+                          }
+                        },
+                        "required": [
+                          "seq",
+                          "id",
+                          "kind",
+                          "rev",
+                          "action"
+                        ]
+                      }
+                    },
+                    "next": {
+                      "oneOf": [
+                        {
+                          "type": "integer"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    }
+                  },
+                  "required": [
+                    "changes",
+                    "next"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Error. `code`: `bad_request`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "security": []
+      }
+    },
+    "/search": {
+      "get": {
+        "tags": [
+          "Search"
+        ],
+        "summary": "Search by label, alias, value, ID or key",
+        "operationId": "search",
+        "description": "Best matches first: ID or key; labels and aliases equal to, starting with, containing the text; the same for statement values; typo matches (Meilisearch, OpenSearch) last.",
+        "parameters": [
+          {
+            "name": "q",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "maxLength": 250
+            },
+            "required": true
+          },
+          {
+            "$ref": "#/components/parameters/kind"
+          },
+          {
+            "name": "type",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            },
+            "description": "Comma-separated item types.",
+            "example": "E4,E5"
+          },
+          {
+            "$ref": "#/components/parameters/lang"
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 100,
+              "default": 20
+            }
+          },
+          {
+            "name": "offset",
+            "in": "query",
+            "schema": {
+              "type": "integer",
+              "minimum": 0,
+              "default": 0
+            }
+          },
+          {
+            "name": "facets",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            },
+            "description": "Comma-separated: `kind`, `type`.",
+            "example": "kind,type"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "results": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "id": {
+                            "type": "string",
+                            "pattern": "^[EPS][1-9][0-9]*$",
+                            "description": "Entity ID: `E…` item, `P…` property, `S…` schema.",
+                            "example": "E2"
+                          },
+                          "kind": {
+                            "$ref": "#/components/schemas/Kind"
+                          },
+                          "match": {
+                            "$ref": "#/components/schemas/SearchMatch"
+                          },
+                          "label": {
+                            "$ref": "#/components/schemas/Label"
+                          },
+                          "description": {
+                            "$ref": "#/components/schemas/Label"
+                          }
+                        },
+                        "required": [
+                          "id",
+                          "kind",
+                          "match"
+                        ],
+                        "additionalProperties": false
+                      }
+                    },
+                    "next_offset": {
+                      "oneOf": [
+                        {
+                          "type": "integer"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "total": {
+                      "type": "object",
+                      "properties": {
+                        "value": {
+                          "type": "integer"
+                        },
+                        "exact": {
+                          "type": "boolean"
+                        }
+                      },
+                      "required": [
+                        "value",
+                        "exact"
+                      ],
+                      "additionalProperties": false
+                    },
+                    "facets": {
+                      "type": "object",
+                      "properties": {
+                        "kind": {
+                          "type": "array",
+                          "items": {
+                            "$ref": "#/components/schemas/Count"
+                          }
+                        },
+                        "type": {
+                          "type": "array",
+                          "items": {
+                            "$ref": "#/components/schemas/TypeCount"
+                          }
+                        }
+                      },
+                      "additionalProperties": false
+                    }
+                  },
+                  "required": [
+                    "results",
+                    "next_offset"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Error. `code`: `bad_request`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Error. `code`: `unavailable`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "security": []
+      }
+    },
+    "/validate": {
+      "post": {
+        "tags": [
+          "Entities"
+        ],
+        "summary": "Validate without saving",
+        "operationId": "validate",
+        "parameters": [
+          {
+            "name": "for",
+            "in": "query",
+            "schema": {
+              "$ref": "#/components/schemas/EntityId"
+            },
+            "description": "Validate as an update of this entity."
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/WriteRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "valid": {
+                      "const": true
+                    },
+                    "new_properties": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "key": {
+                            "type": "string"
+                          },
+                          "datatype": {
+                            "$ref": "#/components/schemas/Datatype"
+                          }
+                        },
+                        "additionalProperties": false
+                      }
+                    },
+                    "warnings": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/Warning"
+                      }
+                    }
+                  },
+                  "required": [
+                    "valid"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Error. `code`: `bad_request`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation failed. `code`: `validation_failed`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": []
+      }
+    },
+    "/labels": {
+      "get": {
+        "tags": [
+          "Search"
+        ],
+        "summary": "One label for each of many entities",
+        "operationId": "labels",
+        "parameters": [
+          {
+            "name": "ids",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            },
+            "description": "Comma-separated, at most 500.",
+            "required": true,
+            "example": "E1,P2,S3"
+          },
+          {
+            "$ref": "#/components/parameters/lang"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "labels": {
+                      "type": "object",
+                      "additionalProperties": {
+                        "$ref": "#/components/schemas/Label"
+                      }
+                    }
+                  },
+                  "required": [
+                    "labels"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Error. `code`: `bad_request`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "security": []
+      }
+    },
+    "/sparql": {
+      "get": {
+        "tags": [
+          "SPARQL"
+        ],
+        "summary": "SPARQL query",
+        "operationId": "sparqlGet",
+        "description": "Read-only SPARQL 1.1 Protocol. The installation's prefixes are added. Result format by `Accept`.",
+        "parameters": [
+          {
+            "name": "query",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            },
+            "required": true
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Query results.",
+            "content": {
+              "application/sparql-results+json": {},
+              "application/sparql-results+xml": {},
+              "text/csv": {},
+              "text/tab-separated-values": {},
+              "text/turtle": {}
+            }
+          },
+          "400": {
+            "description": "Error. `code`: `bad_request`, `update_not_allowed`, `service_not_allowed`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Error. `code`: `unavailable`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "security": []
+      },
+      "post": {
+        "tags": [
+          "SPARQL"
+        ],
+        "summary": "SPARQL query (POST)",
+        "operationId": "sparqlPost",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/x-www-form-urlencoded": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "query": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "query"
+                ],
+                "additionalProperties": false
+              }
+            },
+            "application/sparql-query": {
+              "schema": {
+                "type": "string"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Query results.",
+            "content": {
+              "application/sparql-results+json": {},
+              "application/sparql-results+xml": {},
+              "text/csv": {},
+              "text/tab-separated-values": {},
+              "text/turtle": {}
+            }
+          },
+          "400": {
+            "description": "Error. `code`: `bad_request`, `update_not_allowed`, `service_not_allowed`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Error. `code`: `unavailable`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "security": []
+      }
+    },
+    "/sparql/prefixes": {
+      "get": {
+        "tags": [
+          "SPARQL"
+        ],
+        "summary": "Predefined prefixes",
+        "operationId": "sparqlPrefixes",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "prefixes": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "prefix": {
+                            "type": "string"
+                          },
+                          "iri": {
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "prefix",
+                          "iri"
+                        ],
+                        "additionalProperties": false
+                      }
+                    }
+                  },
+                  "required": [
+                    "prefixes"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            }
+          }
+        },
+        "security": []
+      }
+    },
+    "/sparql/model": {
+      "get": {
+        "tags": [
+          "SPARQL"
+        ],
+        "summary": "Properties and schemas, for query editors",
+        "operationId": "sparqlModel",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/lang"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "properties": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "id": {
+                            "type": "string",
+                            "pattern": "^[EPS][1-9][0-9]*$",
+                            "description": "Entity ID: `E…` item, `P…` property, `S…` schema.",
+                            "example": "E2"
+                          },
+                          "key": {
+                            "type": "string"
+                          },
+                          "datatype": {
+                            "$ref": "#/components/schemas/Datatype"
+                          },
+                          "label": {
+                            "$ref": "#/components/schemas/Label"
+                          }
+                        },
+                        "required": [
+                          "id",
+                          "datatype"
+                        ]
+                      }
+                    },
+                    "schemas": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "id": {
+                            "type": "string",
+                            "pattern": "^[EPS][1-9][0-9]*$",
+                            "description": "Entity ID: `E…` item, `P…` property, `S…` schema.",
+                            "example": "E2"
+                          },
+                          "key": {
+                            "type": "string"
+                          },
+                          "label": {
+                            "$ref": "#/components/schemas/Label"
+                          },
+                          "applies_to": {
+                            "$ref": "#/components/schemas/TypeFilter"
+                          },
+                          "fields": {
+                            "type": "array",
+                            "items": {
+                              "$ref": "#/components/schemas/SchemaField"
+                            }
+                          }
+                        },
+                        "required": [
+                          "id"
+                        ]
+                      }
+                    }
+                  },
+                  "required": [
+                    "properties",
+                    "schemas"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            }
+          }
+        },
+        "security": []
+      }
+    },
+    "/auth/login": {
+      "post": {
+        "tags": [
+          "Authentication"
+        ],
+        "summary": "Admin login",
+        "operationId": "login",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "username": {
+                    "type": "string"
+                  },
+                  "password": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "username",
+                  "password"
+                ],
+                "additionalProperties": false
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "token": {
+                      "type": "string"
+                    },
+                    "expires_at": {
+                      "type": "string",
+                      "format": "date-time"
+                    },
+                    "username": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "token",
+                    "expires_at",
+                    "username"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Error. `code`: `invalid_credentials`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Error. `code`: `login_disabled`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Error. `code`: `too_many_attempts`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "security": []
+      }
+    },
+    "/auth/whoami": {
+      "get": {
+        "tags": [
+          "Authentication"
+        ],
+        "summary": "The identity of the token sent",
+        "operationId": "whoami",
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "id": {
+                      "type": "string"
+                    },
+                    "name": {
+                      "type": "string"
+                    },
+                    "admin": {
+                      "type": "boolean"
+                    }
+                  },
+                  "required": [
+                    "id",
+                    "name",
+                    "admin"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Error. `code`: `unauthorized`, `invalid_credentials`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Error. `code`: `membership_pending`, `member_suspended`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/auth/config": {
+      "get": {
+        "tags": [
+          "Authentication"
+        ],
+        "summary": "Sign-in options",
+        "operationId": "authConfig",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "password_login": {
+                      "type": "boolean"
+                    },
+                    "oidc": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "id": {
+                            "type": "string"
+                          },
+                          "name": {
+                            "type": "string"
+                          },
+                          "kind": {
+                            "type": "string"
+                          },
+                          "flow": {
+                            "type": "string"
+                          },
+                          "issuer": {
+                            "type": "string"
+                          },
+                          "client_id": {
+                            "type": "string"
+                          },
+                          "scopes": {
+                            "type": "string"
+                          }
+                        }
+                      }
+                    }
+                  },
+                  "required": [
+                    "password_login",
+                    "oidc"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            }
+          }
+        },
+        "security": []
+      }
+    },
+    "/auth/oidc/{id}/start": {
+      "parameters": [
+        {
+          "name": "id",
+          "in": "path",
+          "schema": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "required": true
+        }
+      ],
+      "get": {
+        "tags": [
+          "Authentication"
+        ],
+        "summary": "Start a sign-in through the server",
+        "operationId": "oidcStart",
+        "description": "Open in the browser (a navigation, not a fetch). Redirects to the provider.",
+        "parameters": [
+          {
+            "name": "return_to",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            },
+            "description": "A page on an origin in `OLOBASE_CORS_ORIGINS`; gets the result in its fragment.",
+            "required": true
+          }
+        ],
+        "responses": {
+          "302": {
+            "description": "Redirect to the provider."
+          },
+          "400": {
+            "description": "Error. `code`: `bad_request`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Error. `code`: `not_found`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "security": []
+      }
+    },
+    "/auth/oidc/callback": {
+      "get": {
+        "tags": [
+          "Authentication"
+        ],
+        "summary": "Sign-in callback from the provider",
+        "operationId": "oidcCallback",
+        "description": "Called by the provider. Ends at `return_to` with `#token=…&expires_at=…` or `#error=…`.",
+        "responses": {
+          "302": {
+            "description": "Redirect to `return_to`."
+          },
+          "400": {
+            "description": "Error. `code`: `bad_request`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "security": []
+      }
+    },
+    "/admin/members": {
+      "get": {
+        "tags": [
+          "Admin"
+        ],
+        "summary": "List members",
+        "operationId": "listMembers",
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "status",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "active",
+                "pending",
+                "disabled"
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "members": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/Member"
+                      }
+                    }
+                  },
+                  "required": [
+                    "members"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Error. `code`: `unauthorized`, `invalid_credentials`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Error. `code`: `admin_only`, `membership_pending`, `member_suspended`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/admin/members/{id}": {
+      "parameters": [
+        {
+          "name": "id",
+          "in": "path",
+          "schema": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "required": true
+        }
+      ],
+      "put": {
+        "tags": [
+          "Admin"
+        ],
+        "summary": "Change a member's status or role",
+        "operationId": "updateMember",
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "status": {
+                    "type": "string",
+                    "enum": [
+                      "active",
+                      "pending",
+                      "disabled"
+                    ]
+                  },
+                  "role": {
+                    "type": "string",
+                    "enum": [
+                      "editor",
+                      "admin"
+                    ]
+                  }
+                },
+                "additionalProperties": false
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Member"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Error. `code`: `bad_request`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Error. `code`: `unauthorized`, `invalid_credentials`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Error. `code`: `admin_only`, `membership_pending`, `member_suspended`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Error. `code`: `not_found`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "tags": [
+          "Admin"
+        ],
+        "summary": "Forget a member",
+        "operationId": "deleteMember",
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Done; no body."
+          },
+          "401": {
+            "description": "Error. `code`: `unauthorized`, `invalid_credentials`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Error. `code`: `admin_only`, `membership_pending`, `member_suspended`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Error. `code`: `not_found`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/admin/api-tokens": {
+      "get": {
+        "tags": [
+          "Admin"
+        ],
+        "summary": "List API keys",
+        "operationId": "listApiTokens",
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "tokens": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/ApiToken"
+                      }
+                    }
+                  },
+                  "required": [
+                    "tokens"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Error. `code`: `unauthorized`, `invalid_credentials`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Error. `code`: `admin_only`, `membership_pending`, `member_suspended`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "Admin"
+        ],
+        "summary": "Create an API key",
+        "operationId": "createApiToken",
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "description": "The key (`token`) is shown only in this response.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "name": {
+                    "type": "string",
+                    "pattern": "^[A-Za-z0-9._-]{1,64}$"
+                  },
+                  "expires_at": {
+                    "type": "string",
+                    "format": "date-time"
+                  }
+                },
+                "required": [
+                  "name"
+                ],
+                "additionalProperties": false
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Created.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiToken"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Error. `code`: `unauthorized`, `invalid_credentials`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Error. `code`: `admin_only`, `membership_pending`, `member_suspended`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation failed. `code`: `validation_failed`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/admin/api-tokens/{id}": {
+      "parameters": [
+        {
+          "name": "id",
+          "in": "path",
+          "schema": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "required": true
+        }
+      ],
+      "delete": {
+        "tags": [
+          "Admin"
+        ],
+        "summary": "Revoke an API key",
+        "operationId": "deleteApiToken",
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Done; no body."
+          },
+          "401": {
+            "description": "Error. `code`: `unauthorized`, `invalid_credentials`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Error. `code`: `admin_only`, `membership_pending`, `member_suspended`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Error. `code`: `not_found`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/admin/oidc-providers": {
+      "get": {
+        "tags": [
+          "Admin"
+        ],
+        "summary": "List sign-in providers",
+        "operationId": "listProviders",
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "providers": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/Provider"
+                      }
+                    },
+                    "callback_url": {
+                      "type": "string"
+                    },
+                    "server_sign_in": {
+                      "type": "boolean"
+                    },
+                    "secrets": {
+                      "type": "boolean"
+                    }
+                  },
+                  "required": [
+                    "providers"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Error. `code`: `unauthorized`, `invalid_credentials`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Error. `code`: `admin_only`, `membership_pending`, `member_suspended`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "Admin"
+        ],
+        "summary": "Add a sign-in provider",
+        "operationId": "createProvider",
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ProviderInput"
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Created.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Provider"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Error. `code`: `bad_request`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Error. `code`: `unauthorized`, `invalid_credentials`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Error. `code`: `admin_only`, `membership_pending`, `member_suspended`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation failed. `code`: `validation_failed`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/admin/oidc-providers/test": {
+      "post": {
+        "tags": [
+          "Admin"
+        ],
+        "summary": "Check an issuer without saving",
+        "operationId": "testProvider",
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "issuer": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "issuer"
+                ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "ok": {
+                      "type": "boolean"
+                    },
+                    "keys": {
+                      "type": "integer"
+                    },
+                    "error": {
+                      "type": "string"
+                    }
+                  },
+                  "additionalProperties": false
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Error. `code`: `bad_request`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Error. `code`: `unauthorized`, `invalid_credentials`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Error. `code`: `admin_only`, `membership_pending`, `member_suspended`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/admin/oidc-providers/{id}": {
+      "parameters": [
+        {
+          "name": "id",
+          "in": "path",
+          "schema": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "required": true
+        }
+      ],
+      "put": {
+        "tags": [
+          "Admin"
+        ],
+        "summary": "Replace a sign-in provider",
+        "operationId": "updateProvider",
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ProviderInput"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Provider"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Error. `code`: `bad_request`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Error. `code`: `unauthorized`, `invalid_credentials`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Error. `code`: `admin_only`, `membership_pending`, `member_suspended`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Error. `code`: `not_found`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation failed. `code`: `validation_failed`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ValidationError"
+                }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "tags": [
+          "Admin"
+        ],
+        "summary": "Remove a sign-in provider",
+        "operationId": "deleteProvider",
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Done; no body."
+          },
+          "401": {
+            "description": "Error. `code`: `unauthorized`, `invalid_credentials`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Error. `code`: `admin_only`, `membership_pending`, `member_suspended`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Error. `code`: `not_found`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "components": {
+    "schemas": {
+      "EntityId": {
+        "type": "string",
+        "pattern": "^[EPS][1-9][0-9]*$",
+        "description": "Entity ID: `E…` item, `P…` property, `S…` schema.",
+        "example": "E2"
+      },
+      "Kind": {
+        "type": "string",
+        "enum": [
+          "item",
+          "property",
+          "schema"
+        ]
+      },
+      "Datatype": {
+        "type": "string",
+        "enum": [
+          "item",
+          "property",
+          "string",
+          "text",
+          "external_id",
+          "url",
+          "quantity",
+          "time",
+          "globe_coordinate"
+        ]
+      },
+      "LangTag": {
+        "type": "string",
+        "description": "BCP 47 language tag.",
+        "example": "en"
+      },
+      "Decimal": {
+        "type": "string",
+        "pattern": "^[+-]?[0-9]+(\\.[0-9]+)?$",
+        "description": "A decimal number as a string, so no precision is lost.",
+        "example": "1.50"
+      },
+      "PropertyRef": {
+        "type": "string",
+        "description": "A property ID (`P1`) or key (`instance_of`). Responses use keys unless `keys=false`.",
+        "example": "instance_of"
+      },
+      "Terms": {
+        "type": "object",
+        "additionalProperties": {
+          "type": "string"
+        },
+        "description": "Language → text.",
+        "example": {
+          "en": "Ada Lovelace"
+        }
+      },
+      "Label": {
+        "type": "object",
+        "properties": {
+          "lang": {
+            "type": "string"
+          },
+          "value": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "lang",
+          "value"
+        ],
+        "additionalProperties": false,
+        "description": "One text and the language it was found in."
+      },
+      "Value": {
+        "description": "A value. `somevalue`: there is a value but it is unknown; `novalue`: there is none.",
+        "oneOf": [
+          {
+            "type": "object",
+            "properties": {
+              "type": {
+                "const": "item"
+              },
+              "value": {
+                "type": "string",
+                "pattern": "^[EPS][1-9][0-9]*$",
+                "description": "Entity ID: `E…` item, `P…` property, `S…` schema.",
+                "example": "E2"
+              }
+            },
+            "required": [
+              "type",
+              "value"
+            ],
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "properties": {
+              "type": {
+                "const": "property"
+              },
+              "value": {
+                "type": "string",
+                "pattern": "^[EPS][1-9][0-9]*$",
+                "description": "Entity ID: `E…` item, `P…` property, `S…` schema.",
+                "example": "E2"
+              }
+            },
+            "required": [
+              "type",
+              "value"
+            ],
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "properties": {
+              "type": {
+                "const": "string"
+              },
+              "value": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "type",
+              "value"
+            ],
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "properties": {
+              "type": {
+                "const": "text"
+              },
+              "text": {
+                "type": "string"
+              },
+              "lang": {
+                "$ref": "#/components/schemas/LangTag"
+              }
+            },
+            "required": [
+              "type",
+              "text",
+              "lang"
+            ],
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "properties": {
+              "type": {
+                "const": "external_id"
+              },
+              "value": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "type",
+              "value"
+            ],
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "properties": {
+              "type": {
+                "const": "url"
+              },
+              "value": {
+                "type": "string",
+                "format": "uri"
+              }
+            },
+            "required": [
+              "type",
+              "value"
+            ],
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "properties": {
+              "type": {
+                "const": "quantity"
+              },
+              "amount": {
+                "$ref": "#/components/schemas/Decimal"
+              },
+              "unit": {
+                "type": "string",
+                "pattern": "^[EPS][1-9][0-9]*$",
+                "description": "Entity ID: `E…` item, `P…` property, `S…` schema.",
+                "example": "E2"
+              },
+              "bounds": {
+                "type": "object",
+                "properties": {
+                  "lower": {
+                    "$ref": "#/components/schemas/Decimal"
+                  },
+                  "upper": {
+                    "$ref": "#/components/schemas/Decimal"
+                  }
+                },
+                "required": [
+                  "lower",
+                  "upper"
+                ],
+                "additionalProperties": false
+              }
+            },
+            "required": [
+              "type",
+              "amount"
+            ],
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "properties": {
+              "type": {
+                "const": "time"
+              },
+              "value": {
+                "type": "string",
+                "example": "1843-12-10"
+              },
+              "precision": {
+                "type": "string",
+                "enum": [
+                  "billion_years",
+                  "hundred_million_years",
+                  "ten_million_years",
+                  "million_years",
+                  "hundred_thousand_years",
+                  "ten_thousand_years",
+                  "millennium",
+                  "century",
+                  "decade",
+                  "year",
+                  "month",
+                  "day",
+                  "hour",
+                  "minute",
+                  "second"
+                ]
+              },
+              "calendar": {
+                "type": "string",
+                "enum": [
+                  "gregorian",
+                  "julian"
+                ]
+              }
+            },
+            "required": [
+              "type",
+              "value",
+              "precision",
+              "calendar"
+            ],
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "properties": {
+              "type": {
+                "const": "globe_coordinate"
+              },
+              "lat": {
+                "type": "number"
+              },
+              "lon": {
+                "type": "number"
+              },
+              "precision": {
+                "type": "number"
+              },
+              "globe": {
+                "type": "string",
+                "pattern": "^[EPS][1-9][0-9]*$",
+                "description": "Entity ID: `E…` item, `P…` property, `S…` schema.",
+                "example": "E2"
+              }
+            },
+            "required": [
+              "type",
+              "lat",
+              "lon",
+              "precision"
+            ],
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "properties": {
+              "type": {
+                "const": "somevalue"
+              }
+            },
+            "required": [
+              "type"
+            ],
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "properties": {
+              "type": {
+                "const": "novalue"
+              }
+            },
+            "required": [
+              "type"
+            ],
+            "additionalProperties": false
+          }
+        ],
+        "discriminator": {
+          "propertyName": "type"
+        }
+      },
+      "SnakMap": {
+        "type": "object",
+        "additionalProperties": {
+          "type": "array",
+          "items": {
+            "$ref": "#/components/schemas/Value"
+          }
+        },
+        "description": "Property (ID or key) → values."
+      },
+      "Statement": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "Assigned by the server; leave out for new statements."
+          },
+          "rank": {
+            "type": "string",
+            "enum": [
+              "preferred",
+              "normal",
+              "deprecated"
+            ],
+            "default": "normal"
+          },
+          "value": {
+            "$ref": "#/components/schemas/Value"
+          },
+          "qualifiers": {
+            "$ref": "#/components/schemas/SnakMap"
+          },
+          "references": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SnakMap"
+            }
+          }
+        },
+        "required": [
+          "value"
+        ],
+        "additionalProperties": false
+      },
+      "TypeFilter": {
+        "type": "object",
+        "additionalProperties": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^[EPS][1-9][0-9]*$",
+            "description": "Entity ID: `E…` item, `P…` property, `S…` schema.",
+            "example": "E2"
+          }
+        },
+        "description": "Type property → item types.",
+        "example": {
+          "instance_of": [
+            "E3"
+          ]
+        }
+      },
+      "SchemaField": {
+        "type": "object",
+        "properties": {
+          "property": {
+            "$ref": "#/components/schemas/PropertyRef"
+          },
+          "type": {
+            "$ref": "#/components/schemas/Datatype"
+          },
+          "required": {
+            "type": "boolean",
+            "default": false
+          },
+          "multiple": {
+            "type": "boolean",
+            "default": true
+          },
+          "target": {
+            "$ref": "#/components/schemas/TypeFilter"
+          },
+          "qualifiers": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SchemaField"
+            }
+          }
+        },
+        "required": [
+          "property",
+          "type"
+        ],
+        "additionalProperties": false
+      },
+      "EntityDoc": {
+        "type": "object",
+        "properties": {
+          "kind": {
+            "$ref": "#/components/schemas/Kind"
+          },
+          "datatype": {
+            "$ref": "#/components/schemas/Datatype"
+          },
+          "key": {
+            "type": "string",
+            "description": "Properties and schemas: the name used in documents.",
+            "example": "instance_of"
+          },
+          "formatter_url": {
+            "type": "string",
+            "description": "`external_id` properties: URL template with `$1`."
+          },
+          "equivalent_iri": {
+            "type": "string",
+            "description": "`external_id` properties: IRI template with `$1`."
+          },
+          "applies_to": {
+            "$ref": "#/components/schemas/TypeFilter"
+          },
+          "fields": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SchemaField"
+            }
+          },
+          "labels": {
+            "$ref": "#/components/schemas/Terms"
+          },
+          "descriptions": {
+            "$ref": "#/components/schemas/Terms"
+          },
+          "aliases": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "description": "Language → texts."
+          },
+          "statements": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "array",
+              "items": {
+                "$ref": "#/components/schemas/Statement"
+              }
+            },
+            "description": "Property (ID or key) → statements."
+          }
+        },
+        "required": [
+          "kind"
+        ],
+        "description": "An entity document. Unknown fields are rejected in requests."
+      },
+      "WriteRequest": {
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/EntityDoc"
+          },
+          {
+            "type": "object",
+            "properties": {
+              "base_rev": {
+                "type": "integer",
+                "minimum": 1,
+                "description": "Update: the revision the edit is based on. `rev` from a read counts too."
+              },
+              "rev": {
+                "type": "integer",
+                "description": "Accepted on update as `base_rev`."
+              },
+              "id": {
+                "type": "string",
+                "pattern": "^[EPS][1-9][0-9]*$",
+                "description": "Entity ID: `E…` item, `P…` property, `S…` schema.",
+                "example": "E2"
+              },
+              "comment": {
+                "type": "string",
+                "maxLength": 500,
+                "description": "Edit summary."
+              }
+            }
+          }
+        ],
+        "description": "An entity document plus envelope fields. Fields only found in responses (`referenced_labels`, `created_properties`, `warnings`) are ignored."
+      },
+      "Warning": {
+        "type": "object",
+        "properties": {
+          "path": {
+            "type": "string"
+          },
+          "code": {
+            "type": "string"
+          },
+          "message": {
+            "type": "string"
+          },
+          "statement_id": {
+            "type": "string"
+          },
+          "params": {
+            "type": "object"
+          }
+        },
+        "required": [
+          "path",
+          "code",
+          "message"
+        ]
+      },
+      "Entity": {
+        "allOf": [
+          {
+            "type": "object",
+            "properties": {
+              "id": {
+                "type": "string",
+                "pattern": "^[EPS][1-9][0-9]*$",
+                "description": "Entity ID: `E…` item, `P…` property, `S…` schema.",
+                "example": "E2"
+              },
+              "rev": {
+                "type": "integer",
+                "minimum": 1
+              }
+            },
+            "required": [
+              "id",
+              "rev"
+            ]
+          },
+          {
+            "$ref": "#/components/schemas/EntityDoc"
+          },
+          {
+            "type": "object",
+            "properties": {
+              "created_properties": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "id": {
+                      "type": "string",
+                      "pattern": "^[EPS][1-9][0-9]*$",
+                      "description": "Entity ID: `E…` item, `P…` property, `S…` schema.",
+                      "example": "E2"
+                    },
+                    "key": {
+                      "type": "string"
+                    },
+                    "datatype": {
+                      "$ref": "#/components/schemas/Datatype"
+                    }
+                  },
+                  "required": [
+                    "id",
+                    "key",
+                    "datatype"
+                  ],
+                  "additionalProperties": false
+                }
+              },
+              "warnings": {
+                "type": "array",
+                "items": {
+                  "$ref": "#/components/schemas/Warning"
+                }
+              },
+              "referenced_labels": {
+                "type": "object",
+                "additionalProperties": {
+                  "$ref": "#/components/schemas/Label"
+                }
+              }
+            }
+          }
+        ]
+      },
+      "RevisionMeta": {
+        "type": "object",
+        "properties": {
+          "rev": {
+            "type": "integer"
+          },
+          "author": {
+            "type": "string"
+          },
+          "author_name": {
+            "type": "string"
+          },
+          "comment": {
+            "type": "string"
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "deleted": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "rev",
+          "author",
+          "created_at"
+        ],
+        "additionalProperties": false
+      },
+      "Error": {
+        "type": "object",
+        "properties": {
+          "error": {
+            "type": "object",
+            "properties": {
+              "code": {
+                "type": "string"
+              },
+              "message": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "code",
+              "message"
+            ],
+            "description": "Some codes add fields: `edit_conflict` `current_rev`, `conflicts`, `merged`; `entity_in_use` `linked_from`; `entity_deleted` `id`, `rev`, `deleted_by`, `deleted_at`; `too_many_attempts` `retry_after`."
+          }
+        },
+        "required": [
+          "error"
+        ],
+        "additionalProperties": false
+      },
+      "Violation": {
+        "type": "object",
+        "properties": {
+          "path": {
+            "type": "string"
+          },
+          "statement_id": {
+            "type": "string"
+          },
+          "code": {
+            "type": "string"
+          },
+          "message": {
+            "type": "string"
+          },
+          "params": {
+            "type": "object"
+          }
+        },
+        "required": [
+          "path",
+          "code",
+          "message"
+        ],
+        "additionalProperties": false
+      },
+      "ValidationError": {
+        "type": "object",
+        "properties": {
+          "error": {
+            "type": "object",
+            "properties": {
+              "code": {
+                "const": "validation_failed"
+              },
+              "message": {
+                "type": "string"
+              },
+              "violations": {
+                "type": "array",
+                "items": {
+                  "$ref": "#/components/schemas/Violation"
+                }
+              }
+            },
+            "required": [
+              "code",
+              "message",
+              "violations"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "required": [
+          "error"
+        ],
+        "additionalProperties": false
+      },
+      "ListEntry": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^[EPS][1-9][0-9]*$",
+            "description": "Entity ID: `E…` item, `P…` property, `S…` schema.",
+            "example": "E2"
+          },
+          "kind": {
+            "$ref": "#/components/schemas/Kind"
+          },
+          "rev": {
+            "type": "integer"
+          },
+          "key": {
+            "type": "string"
+          },
+          "datatype": {
+            "$ref": "#/components/schemas/Datatype"
+          },
+          "label": {
+            "$ref": "#/components/schemas/Label"
+          },
+          "description": {
+            "$ref": "#/components/schemas/Label"
+          }
+        },
+        "required": [
+          "id",
+          "kind",
+          "rev"
+        ],
+        "additionalProperties": false
+      },
+      "SearchMatch": {
+        "type": "object",
+        "properties": {
+          "type": {
+            "type": "string",
+            "enum": [
+              "label",
+              "alias",
+              "value",
+              "id",
+              "key"
+            ]
+          },
+          "lang": {
+            "type": "string"
+          },
+          "text": {
+            "type": "string"
+          },
+          "property": {
+            "type": "string",
+            "description": "`value` matches: the statement's property."
+          },
+          "property_label": {
+            "$ref": "#/components/schemas/Label"
+          }
+        },
+        "required": [
+          "type",
+          "text"
+        ],
+        "additionalProperties": false
+      },
+      "Count": {
+        "type": "object",
+        "properties": {
+          "value": {
+            "type": "string"
+          },
+          "count": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "value",
+          "count"
+        ],
+        "additionalProperties": false
+      },
+      "TypeCount": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^[EPS][1-9][0-9]*$",
+            "description": "Entity ID: `E…` item, `P…` property, `S…` schema.",
+            "example": "E2"
+          },
+          "count": {
+            "type": "integer"
+          },
+          "label": {
+            "$ref": "#/components/schemas/Label"
+          }
+        },
+        "required": [
+          "id",
+          "count"
+        ],
+        "additionalProperties": false
+      },
+      "Member": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "identity": {
+            "type": "string"
+          },
+          "display_name": {
+            "type": "string"
+          },
+          "email": {
+            "oneOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "provider_id": {
+            "oneOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "role": {
+            "type": "string",
+            "enum": [
+              "editor",
+              "admin"
+            ]
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "active",
+              "pending",
+              "disabled"
+            ]
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "last_seen_at": {
+            "oneOf": [
+              {
+                "type": "string",
+                "format": "date-time"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        }
+      },
+      "ApiToken": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "name": {
+            "type": "string"
+          },
+          "prefix": {
+            "type": "string"
+          },
+          "expires_at": {
+            "oneOf": [
+              {
+                "type": "string",
+                "format": "date-time"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "last_used_at": {
+            "oneOf": [
+              {
+                "type": "string",
+                "format": "date-time"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "token": {
+            "type": "string",
+            "description": "Only in the response that creates it."
+          }
+        }
+      },
+      "Provider": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "name": {
+            "type": "string"
+          },
+          "issuer": {
+            "type": "string"
+          },
+          "audience": {
+            "type": "string"
+          },
+          "client_id": {
+            "type": "string"
+          },
+          "scopes": {
+            "type": "string"
+          },
+          "id_claim": {
+            "type": "string"
+          },
+          "name_claim": {
+            "type": "string"
+          },
+          "signup": {
+            "type": "string",
+            "enum": [
+              "open",
+              "approval"
+            ]
+          },
+          "enabled": {
+            "type": "boolean"
+          },
+          "kind": {
+            "type": "string",
+            "enum": [
+              "oidc",
+              "github"
+            ]
+          },
+          "flow": {
+            "type": "string",
+            "enum": [
+              "server",
+              "browser"
+            ]
+          },
+          "has_secret": {
+            "type": "boolean"
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "updated_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "keys": {
+            "oneOf": [
+              {
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        }
+      },
+      "ProviderInput": {
+        "type": "object",
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "kind": {
+            "type": "string",
+            "enum": [
+              "oidc",
+              "github"
+            ],
+            "default": "oidc"
+          },
+          "flow": {
+            "type": "string",
+            "enum": [
+              "server",
+              "browser"
+            ],
+            "default": "browser"
+          },
+          "issuer": {
+            "type": "string"
+          },
+          "client_id": {
+            "type": "string"
+          },
+          "client_secret": {
+            "type": "string",
+            "description": "Stored encrypted; leave out to keep the stored one, `\"\"` removes it."
+          },
+          "audience": {
+            "type": "string"
+          },
+          "scopes": {
+            "type": "string"
+          },
+          "id_claim": {
+            "type": "string"
+          },
+          "name_claim": {
+            "type": "string"
+          },
+          "signup": {
+            "type": "string",
+            "enum": [
+              "open",
+              "approval"
+            ],
+            "default": "approval"
+          },
+          "enabled": {
+            "type": "boolean",
+            "default": true
+          }
+        },
+        "required": [
+          "name",
+          "client_id"
+        ],
+        "additionalProperties": false
+      }
+    },
+    "parameters": {
+      "id": {
+        "name": "id",
+        "in": "path",
+        "schema": {
+          "$ref": "#/components/schemas/EntityId"
+        },
+        "required": true
+      },
+      "lang": {
+        "name": "lang",
+        "in": "query",
+        "schema": {
+          "$ref": "#/components/schemas/LangTag"
+        },
+        "description": "Language of labels, along the fallback chain."
+      },
+      "keys": {
+        "name": "keys",
+        "in": "query",
+        "schema": {
+          "type": "boolean",
+          "default": true
+        },
+        "description": "`false` names properties by ID instead of key."
+      },
+      "kind": {
+        "name": "kind",
+        "in": "query",
+        "schema": {
+          "$ref": "#/components/schemas/Kind"
+        },
+        "description": "Only this kind."
+      },
+      "limit500": {
+        "name": "limit",
+        "in": "query",
+        "schema": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 500,
+          "default": 50
+        }
+      },
+      "base_rev_q": {
+        "name": "base_rev",
+        "in": "query",
+        "schema": {
+          "type": "integer"
+        },
+        "description": "The current revision.",
+        "required": true
+      },
+      "comment_q": {
+        "name": "comment",
+        "in": "query",
+        "schema": {
+          "type": "string",
+          "maxLength": 500
+        },
+        "description": "Edit summary."
+      }
+    },
+    "securitySchemes": {
+      "bearer": {
+        "type": "http",
+        "scheme": "bearer",
+        "description": "A session token (admin login or a sign-in provider), a provider access token, an API key or a static token."
+      }
+    }
+  }
+}
