@@ -32,6 +32,8 @@ use crate::error::ApiError;
 
 /// How long a model may take for one answer.
 const MODEL_TIMEOUT: Duration = Duration::from_secs(120);
+/// How long a provider may take to list its models.
+const LIST_TIMEOUT: Duration = Duration::from_secs(20);
 /// Room for the answer, including what a model thinks before it.
 const MAX_TOKENS: u32 = 16_000;
 /// The Anthropic API version this code is written for.
@@ -163,9 +165,54 @@ impl AiClient {
             }
             r
         };
+        let v = self.send(request, key).await?;
+        if m.api == "anthropic" {
+            read_anthropic(&v)
+        } else {
+            read_openai(&v)
+        }
+    }
+
+    /// The names of the models the provider offers for this key.
+    async fn available(&self, m: &AiModel, key: Option<&str>) -> Result<Vec<String>, ModelError> {
+        let request = if m.api == "anthropic" {
+            let r = self
+                .http
+                .get(format!("{}/v1/models?limit=1000", m.base_url))
+                .header("anthropic-version", ANTHROPIC_VERSION);
+            match key {
+                Some(k) => r.header("x-api-key", k),
+                None => r,
+            }
+        } else {
+            let r = self.http.get(format!("{}/models", m.base_url));
+            match key {
+                Some(k) => r.bearer_auth(k),
+                None => r,
+            }
+        };
+        let v = self.send(request.timeout(LIST_TIMEOUT), key).await?;
+        let mut names: Vec<String> = v["data"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|x| x["id"].as_str())
+            // Gemini lists `models/gemini-…` but is asked for `gemini-…`.
+            .map(|id| id.strip_prefix("models/").unwrap_or(id).to_owned())
+            .collect();
+        names.sort();
+        names.dedup();
+        Ok(names)
+    }
+
+    async fn send(
+        &self,
+        request: reqwest::RequestBuilder,
+        key: Option<&str>,
+    ) -> Result<Value, ModelError> {
         let unreachable = |e: reqwest::Error| {
             ModelError::Unreachable(if e.is_timeout() {
-                format!("no answer within {} seconds", MODEL_TIMEOUT.as_secs())
+                "no answer in time".to_owned()
             } else {
                 source_message(&e)
             })
@@ -186,11 +233,7 @@ impl AiClient {
                 message,
             });
         }
-        if m.api == "anthropic" {
-            read_anthropic(&v)
-        } else {
-            read_openai(&v)
-        }
+        Ok(v)
     }
 }
 
@@ -204,6 +247,8 @@ fn source_message(e: &reqwest::Error) -> String {
 }
 
 fn provider_message(v: &Value) -> Option<String> {
+    // Gemini puts the error into a list.
+    let v = v.get(0).unwrap_or(v);
     let e = &v["error"];
     e["message"]
         .as_str()
@@ -601,26 +646,7 @@ pub async fn test_model(
     body: Bytes,
 ) -> Result<Response, ApiError> {
     require_admin(&state, &headers)?;
-    let mut v: Value = parse_json(&body)?;
-    let id: Option<Uuid> = match v.as_object_mut().and_then(|o| o.remove("id")) {
-        None => None,
-        Some(id) => Some(
-            serde_json::from_value(id)
-                .map_err(|_| ApiError::BadRequest("`id` is not a model ID".into()))?,
-        ),
-    };
-    let input: ModelInput = serde_json::from_value(v)
-        .map_err(|e| ApiError::BadRequest(format!("invalid request body: {e}")))?;
-    let stored = match id {
-        Some(id) => Some(stored_model(&state, id).await?),
-        None => None,
-    };
-    let (m, key) = checked(
-        &state,
-        id.unwrap_or_else(Uuid::new_v4),
-        input,
-        stored.as_ref(),
-    )?;
+    let (m, key) = unsaved(&state, parse_json(&body)?).await?;
     let turns = [Turn {
         role: "user",
         text: "Answer with the word: ready".into(),
@@ -635,6 +661,52 @@ pub async fn test_model(
         Err(e) => json!({ "ok": false, "error": e.to_string() }),
     })
     .into_response())
+}
+
+/// `POST /admin/ai-models/available`: the names of the models a provider
+/// offers. Takes what `test` takes; `name` and `model` may be missing.
+pub async fn available_models(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Response, ApiError> {
+    require_admin(&state, &headers)?;
+    let mut v: Value = parse_json(&body)?;
+    if let Some(o) = v.as_object_mut() {
+        // Not needed to ask for the list, so not an error here.
+        o.insert("name".into(), json!("-"));
+        o.insert("model".into(), json!("-"));
+    }
+    let (m, key) = unsaved(&state, v).await?;
+    Ok(Json(match state.ai.available(&m, key.as_deref()).await {
+        Ok(models) => json!({ "ok": true, "models": models }),
+        Err(e) => json!({ "ok": false, "error": e.to_string() }),
+    })
+    .into_response())
+}
+
+/// Settings that are only tried out, with the key of the stored model `id`
+/// if they name one.
+async fn unsaved(state: &AppState, mut v: Value) -> Result<(AiModel, Option<String>), ApiError> {
+    let id: Option<Uuid> = match v.as_object_mut().and_then(|o| o.remove("id")) {
+        None => None,
+        Some(id) => Some(
+            serde_json::from_value(id)
+                .map_err(|_| ApiError::BadRequest("`id` is not a model ID".into()))?,
+        ),
+    };
+    let input: ModelInput = serde_json::from_value(v)
+        .map_err(|e| ApiError::BadRequest(format!("invalid request body: {e}")))?;
+    let stored = match id {
+        Some(id) => Some(stored_model(state, id).await?),
+        None => None,
+    };
+    checked(
+        state,
+        id.unwrap_or_else(Uuid::new_v4),
+        input,
+        stored.as_ref(),
+    )
 }
 
 // ---------------------------------------------------------------------------

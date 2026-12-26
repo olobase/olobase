@@ -33,7 +33,8 @@ impl Provider {
             let key = format!("{}{}", header("x-api-key"), header("authorization"));
             let path = parts.uri.path().to_owned();
             let body = axum::body::to_bytes(body, 1 << 20).await.unwrap();
-            let body = serde_json::from_slice(&body).unwrap();
+            // A GET has none.
+            let body = serde_json::from_slice(&body).unwrap_or_default();
             p.asked.lock().unwrap().push((path, key, body));
             let next = p.answers.lock().unwrap().pop_front();
             let (status, v) = next.expect("a scripted answer");
@@ -192,6 +193,29 @@ async fn admins_set_models_up() {
         message.contains("invalid key") && !message.contains(KEY),
         "{message}"
     );
+
+    // What the provider offers, asked for before a model is chosen. Gemini
+    // has its own forms of names and errors.
+    let list = json!({ "data": [{ "id": "models/b" }, { "id": "a" }] });
+    provider.answers.lock().unwrap().push_back((200, list));
+    let ask = json!({ "id": id, "api": "anthropic", "base_url": provider.url });
+    let available = "/admin/ai-models/available";
+    let (s, b) = call(&app, "POST", available, &token, ask.clone()).await;
+    assert_eq!(
+        (s, &b["models"]),
+        (StatusCode::OK, &json!(["a", "b"])),
+        "{b}"
+    );
+    let asked = provider.requests();
+    let (asked_path, key, _) = asked.last().unwrap();
+    assert_eq!((asked_path.as_str(), key.as_str()), ("/v1/models", KEY));
+    let refused = json!([{ "error": { "code": 400, "message": "Please pass a valid API key" } }]);
+    provider.answers.lock().unwrap().push_back((400, refused));
+    let (_, b) = call(&app, "POST", available, &token, ask.clone()).await;
+    let expected = "the model provider answered 400: Please pass a valid API key";
+    assert_eq!(b, json!({ "ok": false, "error": expected }));
+    let (s, _) = call(&app, "POST", available, TOKEN, ask).await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
 
     // One default at a time; the public list shows only names, default first.
     let second = json!({ "name": "Local", "api": "openai", "base_url": "http://localhost:11434/v1/",

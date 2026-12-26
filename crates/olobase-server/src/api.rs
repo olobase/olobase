@@ -56,6 +56,7 @@ pub fn router(state: Arc<AppState>) -> Router {
             "/admin/ai-models",
             get(ai::list_models).post(ai::create_model),
         )
+        .route("/admin/ai-models/available", post(ai::available_models))
         .route("/admin/ai-models/test", post(ai::test_model))
         .route(
             "/admin/ai-models/{id}",
