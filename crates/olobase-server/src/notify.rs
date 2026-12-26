@@ -1,5 +1,5 @@
 //! One PostgreSQL `LISTEN` connection for every in-memory cache: properties,
-//! sign-in providers, API keys and members. Each change is announced with
+//! sign-in providers, API keys, members and the admin password. Each change is announced with
 //! `NOTIFY` on its own channel in the transaction that makes it; every server
 //! copy reloads the matching cache. After a lost connection everything is
 //! reloaded, since notifications may have been missed.
@@ -11,6 +11,7 @@ use sqlx::PgPool;
 use sqlx::postgres::PgListener;
 
 use crate::api_tokens::ApiTokens;
+use crate::auth::Admin;
 use crate::catalog::Catalog;
 use crate::members::Members;
 use crate::oidc::Oidc;
@@ -23,6 +24,7 @@ pub struct Caches {
     pub oidc: Arc<Oidc>,
     pub api_tokens: Arc<ApiTokens>,
     pub members: Arc<Members>,
+    pub admin: Option<Arc<Admin>>,
 }
 
 impl Caches {
@@ -41,6 +43,11 @@ impl Caches {
         if is(crate::members::CHANNEL) {
             log("members", self.members.reload().await);
         }
+        if is(crate::auth::ADMIN_CHANNEL)
+            && let Some(admin) = &self.admin
+        {
+            log("admin password", admin.reload(pool).await);
+        }
     }
 }
 
@@ -57,6 +64,7 @@ pub async fn listen(pool: PgPool, caches: Caches) {
         crate::oidc::CHANNEL,
         crate::api_tokens::CHANNEL,
         crate::members::CHANNEL,
+        crate::auth::ADMIN_CHANNEL,
     ];
     loop {
         let mut listener = match PgListener::connect_with(&pool).await {

@@ -26,7 +26,6 @@ use olobase_server::config::Config;
 use tracing_subscriber::EnvFilter;
 
 const USAGE: &str = "usage: olobase [sync | sync-reset <seq> | search status|create|reindex [<id>…]|drop | dump | admin-password | new-token <name>]";
-const MIN_PASSWORD: usize = 12;
 
 #[tokio::main]
 async fn main() -> ExitCode {
@@ -259,8 +258,11 @@ fn admin_password() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    if password.chars().count() < MIN_PASSWORD {
-        eprintln!("the password must be at least {MIN_PASSWORD} characters");
+    if password.chars().count() < olobase_server::auth::MIN_PASSWORD {
+        eprintln!(
+            "the password must be at least {} characters",
+            olobase_server::auth::MIN_PASSWORD
+        );
         return ExitCode::FAILURE;
     }
     if terminal && read("Again: ").ok().as_deref() != Some(password.as_str()) {

@@ -189,6 +189,9 @@ pub async fn build_with_pool(pool: PgPool, config: &Config) -> Result<axum::Rout
             a.name.clone(),
         ))
     });
+    if let Some(a) = &admin {
+        a.reload(&pool).await?;
+    }
     let members = members::Members::new(pool.clone());
     members.reload().await?;
     let oidc = oidc::Oidc::new(members.clone());
@@ -204,6 +207,7 @@ pub async fn build_with_pool(pool: PgPool, config: &Config) -> Result<axum::Rout
             oidc: oidc.clone(),
             api_tokens: api_tokens.clone(),
             members,
+            admin: admin.clone(),
         },
     ));
 

@@ -73,6 +73,98 @@ async fn admin_login_issues_a_session_token() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_admin_changes_the_password() {
+    let Some(app) = app().await else { return };
+    const NEW: &str = "a much better password";
+    let send = |method: reqwest::Method, path: &str, token: &str, body: Value| {
+        let r = app
+            .http
+            .request(method, format!("{}{path}", app.url))
+            .bearer_auth(token)
+            .json(&body);
+        async move {
+            let r = r.send().await.unwrap();
+            (r.status(), r.json::<Value>().await.unwrap_or(Value::Null))
+        }
+    };
+    let login = |password: &str| {
+        let body = json!({ "username": "admin", "password": password });
+        send(reqwest::Method::POST, "/auth/login", "", body)
+    };
+    let change = |token: &str, current: &str, new: &str| {
+        let body = json!({ "current_password": current, "new_password": new });
+        send(reqwest::Method::PUT, "/auth/password", token, body)
+    };
+    let whoami = |token: &str| send(reqwest::Method::GET, "/auth/whoami", token, json!({}));
+    let (_, b) = login(ADMIN_PASSWORD).await;
+    let old = b["token"].as_str().unwrap().to_owned();
+
+    // Only the built-in admin, only with the current password.
+    let (s, b) = change(TOKEN, ADMIN_PASSWORD, NEW).await;
+    assert_eq!(
+        (s, &b["error"]["code"]),
+        (StatusCode::FORBIDDEN, &json!("admin_only"))
+    );
+    let (s, b) = change(&old, "not the password", NEW).await;
+    assert_eq!(
+        (s, &b["error"]["code"]),
+        (StatusCode::FORBIDDEN, &json!("wrong_password"))
+    );
+    let (s, b) = change(&old, ADMIN_PASSWORD, "too short").await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(b["error"]["violations"][0]["path"], "new_password");
+    assert_eq!(whoami(&old).await.0, StatusCode::OK);
+
+    // A second copy of the server learns of the change by NOTIFY.
+    let mut config = app.config.clone();
+    let copy = |config: olobase_server::config::Config| async move {
+        let router = olobase_server::build(&config).await.unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        format!("http://{addr}")
+    };
+    let status = |url: String, password: &'static str| {
+        let r = app
+            .http
+            .post(format!("{url}/auth/login"))
+            .json(&json!({ "username": "admin", "password": password }));
+        async move { r.send().await.unwrap().status() }
+    };
+    let second = copy(config.clone()).await;
+    assert_eq!(status(second.clone(), ADMIN_PASSWORD).await, StatusCode::OK);
+
+    let (s, b) = change(&old, ADMIN_PASSWORD, NEW).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    let new = b["token"].as_str().unwrap().to_owned();
+    assert_eq!(whoami(&new).await.0, StatusCode::OK);
+    assert_eq!(whoami(&old).await.0, StatusCode::UNAUTHORIZED);
+    assert_eq!(login(ADMIN_PASSWORD).await.0, StatusCode::UNAUTHORIZED);
+    assert_eq!(login(NEW).await.0, StatusCode::OK);
+    let mut learned = false;
+    for _ in 0..4 {
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        learned = status(second.clone(), NEW).await == StatusCode::OK;
+        if learned {
+            break;
+        }
+    }
+    assert!(learned, "the other copy still has the old password");
+
+    // It survives a restart; a new hash in the configuration wins over it.
+    let restarted = copy(config.clone()).await;
+    assert_eq!(status(restarted, NEW).await, StatusCode::OK);
+    config.admin.as_mut().unwrap().password_hash =
+        olobase_server::auth::hash_password("set again by setup.sh").unwrap();
+    let recovered = copy(config).await;
+    assert_eq!(
+        status(recovered.clone(), "set again by setup.sh").await,
+        StatusCode::OK
+    );
+    assert_eq!(status(recovered, NEW).await, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn create_get_and_update_with_revisions() {
     let Some(app) = app().await else { return };
     app.seed().await;

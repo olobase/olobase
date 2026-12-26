@@ -293,7 +293,27 @@ async fn responses_fit_the_document() {
         )
         .await;
     fits(&spec, "post", "/auth/login", s, &b);
-    let token = b["token"].as_str().unwrap().to_owned();
+    let mut token = b["token"].as_str().unwrap().to_owned();
+    for (current, status) in [
+        ("wrong", StatusCode::FORBIDDEN),
+        (ADMIN_PASSWORD, StatusCode::OK),
+    ] {
+        let r = app
+            .http
+            .put(format!("{}/auth/password", app.url))
+            .bearer_auth(&token)
+            .json(&json!({"current_password":current,"new_password":"a much better password"}))
+            .send()
+            .await
+            .unwrap();
+        let s = r.status();
+        let b: Value = r.json().await.unwrap();
+        assert_eq!(s, status, "{b}");
+        fits(&spec, "put", "/auth/password", s, &b);
+        if let Some(t) = b["token"].as_str() {
+            token = t.to_owned();
+        }
+    }
     // Stands in for a language model.
     let answer = || async {
         axum::Json(json!({ "choices": [{ "message": {

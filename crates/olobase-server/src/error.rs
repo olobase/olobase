@@ -32,6 +32,13 @@ pub enum ApiError {
     /// 403: signed in, but this needs the built-in admin.
     #[error("only an admin may do this")]
     AdminOnly,
+    /// 403: only the built-in admin account has a password here.
+    #[error("only the built-in admin account has a password here")]
+    NoPassword,
+    /// 403: the current password sent with a new one is wrong. Not a 401:
+    /// the session itself is fine.
+    #[error("the current password is wrong")]
+    WrongPassword,
     /// 403: signed in, but the membership awaits an admin's approval.
     #[error("your membership is waiting for an admin's approval")]
     MembershipPending,
@@ -166,6 +173,14 @@ impl IntoResponse for ApiError {
             ApiError::Model(_) => (
                 StatusCode::BAD_GATEWAY,
                 json!({ "code": "model_error", "message": message }),
+            ),
+            ApiError::NoPassword => (
+                StatusCode::FORBIDDEN,
+                json!({ "code": "admin_only", "message": message }),
+            ),
+            ApiError::WrongPassword => (
+                StatusCode::FORBIDDEN,
+                json!({ "code": "wrong_password", "message": message }),
             ),
             ApiError::AdminOnly => (
                 StatusCode::FORBIDDEN,

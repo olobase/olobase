@@ -2,13 +2,13 @@
 //!
 //! Olobase stores no users. An [`Authenticator`] only answers "who made this
 //! request?"; the answer goes into `revision.author` / `author_name`.
-//! There are static tokens, the built-in admin account (a password hash in
-//! the configuration, signed session tokens), and sign-in through OpenID
+//! There are static tokens, the built-in admin account (one password hash,
+//! signed session tokens), and sign-in through OpenID
 //! Connect or GitHub (`oidc`), which ends in the same kind of session token.
 
 use std::collections::HashMap;
 use std::net::IpAddr;
-use std::sync::Mutex;
+use std::sync::{Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::config::LoginLimits;
@@ -18,6 +18,7 @@ use axum::http::HeaderMap;
 use axum::http::header::AUTHORIZATION;
 use hmac::{Hmac, Mac};
 use sha2::Sha256;
+use sqlx::PgPool;
 
 /// The identity of a request.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -164,25 +165,49 @@ impl Sessions {
 
     /// A new token for `subject` (no dots in it) and its expiry (Unix seconds).
     pub fn issue(&self, subject: &str) -> (String, u64) {
+        self.issue_bound(subject, "")
+    }
+
+    /// [`Self::issue`], valid only together with `binding`, which is signed
+    /// but not part of the token.
+    fn issue_bound(&self, subject: &str, binding: &str) -> (String, u64) {
         debug_assert!(!subject.contains('.'));
         let expires = now_secs() + self.ttl.as_secs();
         let payload = format!("{subject}.{expires}");
         (
-            format!("{SESSION_PREFIX}{payload}.{}", self.sign(&payload)),
+            format!(
+                "{SESSION_PREFIX}{payload}.{}",
+                self.sign_bound(&payload, binding)
+            ),
             expires,
         )
     }
 
     /// The subject of a valid, unexpired token.
     pub fn verify(&self, token: &str) -> Option<String> {
+        self.verify_bound(token, "")
+    }
+
+    fn verify_bound(&self, token: &str, binding: &str) -> Option<String> {
         let rest = token.strip_prefix(SESSION_PREFIX)?;
         let (payload, signature) = rest.rsplit_once('.')?;
-        if !constant_time_eq(self.sign(payload).as_bytes(), signature.as_bytes()) {
+        if !constant_time_eq(
+            self.sign_bound(payload, binding).as_bytes(),
+            signature.as_bytes(),
+        ) {
             return None;
         }
         let (subject, expires) = payload.rsplit_once('.')?;
         let expires: u64 = expires.parse().ok()?;
         (expires > now_secs()).then(|| subject.to_owned())
+    }
+
+    fn sign_bound(&self, payload: &str, binding: &str) -> String {
+        if binding.is_empty() {
+            self.sign(payload)
+        } else {
+            self.sign(&format!("{payload}\n{binding}"))
+        }
     }
 
     /// HMAC-SHA256 of `payload` with the session secret, hex.
@@ -199,10 +224,20 @@ pub fn is_session_token(token: &str) -> bool {
     token.starts_with(SESSION_PREFIX)
 }
 
-/// The built-in admin account: an argon2id password hash from the
-/// configuration; its sessions are [`Sessions`] tokens with the subject `admin`.
+/// Channel announcing a changed admin password.
+pub const ADMIN_CHANNEL: &str = "olobase_admin_password";
+/// Shortest admin password, in characters.
+pub const MIN_PASSWORD: usize = 12;
+
+/// The built-in admin account. Its argon2id password hash comes from the
+/// configuration, or from the database once the password was changed through
+/// the API. Its sessions are [`Sessions`] tokens with the subject `admin`,
+/// signed together with the hash: a new password ends them all.
 pub struct Admin {
-    hash: String,
+    /// The hash in the configuration.
+    configured: String,
+    /// The hash in effect.
+    hash: RwLock<String>,
     sessions: std::sync::Arc<Sessions>,
     /// Display name in revisions.
     name: String,
@@ -210,13 +245,10 @@ pub struct Admin {
 
 impl Admin {
     pub fn new(hash: String, secret: &str, ttl: Duration, name: String) -> Self {
-        Self::with_sessions(hash, std::sync::Arc::new(Sessions::new(secret, ttl)), name)
-    }
-
-    pub fn with_sessions(hash: String, sessions: std::sync::Arc<Sessions>, name: String) -> Self {
         Self {
-            hash,
-            sessions,
+            configured: hash.clone(),
+            hash: RwLock::new(hash),
+            sessions: std::sync::Arc::new(Sessions::new(secret, ttl)),
             name,
         }
     }
@@ -226,26 +258,64 @@ impl Admin {
         self.sessions.clone()
     }
 
-    /// Checks a user name and password. Slow on purpose (argon2): call it off
-    /// the async runtime.
-    pub fn check_password(&self, user: &str, password: &str) -> bool {
-        let Ok(hash) = PasswordHash::new(&self.hash) else {
-            return false;
-        };
-        let password_ok = Argon2::default()
-            .verify_password(password.as_bytes(), &hash)
-            .is_ok();
-        constant_time_eq(user.as_bytes(), ADMIN_USER.as_bytes()) && password_ok
+    fn hash(&self) -> String {
+        self.hash.read().expect("admin lock poisoned").clone()
     }
 
-    /// A new session token and its expiry (Unix seconds).
-    pub fn issue(&self) -> (String, u64) {
-        self.sessions.issue(ADMIN_USER)
+    /// Reads the password in effect: a changed one counts only while the
+    /// configuration still has the hash that it replaced.
+    pub async fn reload(&self, pool: &PgPool) -> Result<usize, sqlx::Error> {
+        let changed: Option<String> =
+            sqlx::query_scalar("SELECT hash FROM admin_password WHERE replaces = $1")
+                .bind(sha256(&self.configured).as_slice())
+                .fetch_optional(pool)
+                .await?;
+        let n = usize::from(changed.is_some());
+        *self.hash.write().expect("admin lock poisoned") =
+            changed.unwrap_or_else(|| self.configured.clone());
+        Ok(n)
+    }
+
+    /// Stores the hash of a new password and announces it to every server copy.
+    pub async fn change_password(&self, pool: &PgPool, hash: &str) -> Result<(), sqlx::Error> {
+        let mut tx = pool.begin().await?;
+        sqlx::query(
+            "INSERT INTO admin_password (hash, replaces) VALUES ($1, $2)
+             ON CONFLICT (only_row) DO UPDATE
+             SET hash = excluded.hash, replaces = excluded.replaces, changed_at = now()",
+        )
+        .bind(hash)
+        .bind(sha256(&self.configured).as_slice())
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query("SELECT pg_notify($1, '')")
+            .bind(ADMIN_CHANNEL)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        self.reload(pool).await?;
+        Ok(())
+    }
+
+    /// Checks a user name and password; the hash they fit, if they are right.
+    /// Slow on purpose (argon2): call it off the async runtime.
+    pub fn check_password(&self, user: &str, password: &str) -> Option<String> {
+        let stored = self.hash();
+        let password_ok = Argon2::default()
+            .verify_password(password.as_bytes(), &PasswordHash::new(&stored).ok()?)
+            .is_ok();
+        (constant_time_eq(user.as_bytes(), ADMIN_USER.as_bytes()) && password_ok).then_some(stored)
+    }
+
+    /// A new session token and its expiry (Unix seconds), good as long as
+    /// `hash` is the password in effect.
+    pub fn issue(&self, hash: &str) -> (String, u64) {
+        self.sessions.issue_bound(ADMIN_USER, hash)
     }
 
     /// The actor of a valid, unexpired admin session token.
     fn verify(&self, token: &str) -> Option<Actor> {
-        (self.sessions.verify(token)? == ADMIN_USER).then(|| Actor {
+        (self.sessions.verify_bound(token, &self.hash())? == ADMIN_USER).then(|| Actor {
             id: ADMIN_USER.into(),
             name: self.name.clone(),
         })
@@ -469,12 +539,16 @@ mod tests {
     #[test]
     fn admin_password_and_sessions() {
         let a = admin();
-        assert!(is_password_hash(&a.hash));
-        assert!(a.check_password("admin", "correct horse battery"));
-        assert!(!a.check_password("admin", "wrong"));
-        assert!(!a.check_password("root", "correct horse battery"));
+        let hash = a.hash();
+        assert!(is_password_hash(&hash));
+        assert_eq!(
+            a.check_password("admin", "correct horse battery"),
+            Some(hash.clone())
+        );
+        assert_eq!(a.check_password("admin", "wrong"), None);
+        assert_eq!(a.check_password("root", "correct horse battery"), None);
 
-        let (token, _) = a.issue();
+        let (token, _) = a.issue(&a.hash());
         let actor = a
             .authenticate(&headers(&format!("Bearer {token}")))
             .unwrap()
@@ -494,7 +568,7 @@ mod tests {
             Err(AuthError::Invalid)
         );
         let other = Admin::new(
-            a.hash.clone(),
+            hash.clone(),
             "another-secret-another-secret-xx",
             Duration::from_secs(60),
             "x".into(),
@@ -505,12 +579,12 @@ mod tests {
         );
         // Expired.
         let expired = Admin::new(
-            a.hash.clone(),
+            hash.clone(),
             "s3cret-s3cret-s3cret-s3cret-s3cret",
             Duration::ZERO,
             "x".into(),
         );
-        let (old, _) = expired.issue();
+        let (old, _) = expired.issue(&hash);
         assert_eq!(
             a.authenticate(&headers(&format!("Bearer {old}"))),
             Err(AuthError::Invalid)
@@ -518,11 +592,35 @@ mod tests {
     }
 
     #[test]
-    fn chain_tries_session_then_static() {
+    fn a_new_password_ends_admin_sessions() {
         let a = admin();
-        let (token, _) = a.issue();
+        let (token, _) = a.issue(&a.hash());
+        *a.hash.write().unwrap() = hash_password("another long password").unwrap();
+        assert_eq!(
+            a.authenticate(&headers(&format!("Bearer {token}"))),
+            Err(AuthError::Invalid)
+        );
+        // Signed without the password hash: not an admin session.
+        let (unbound, _) = a.sessions.issue(ADMIN_USER);
+        assert_eq!(
+            a.authenticate(&headers(&format!("Bearer {unbound}"))),
+            Ok(None),
+            "left to the external sessions, which refuse this subject"
+        );
+        // External sign-ins do not depend on the admin's password.
+        let (external, _) = a.sessions.issue("ext-00");
+        assert_eq!(
+            a.authenticate(&headers(&format!("Bearer {external}"))),
+            Ok(None)
+        );
+    }
+
+    #[test]
+    fn chain_tries_session_then_static() {
+        let a = std::sync::Arc::new(admin());
+        let (token, _) = a.issue(&a.hash());
         let chain = Chain(vec![
-            Box::new(admin()),
+            Box::new(a.clone()),
             Box::new(StaticTokens::new(vec![(
                 "bot".into(),
                 "0123456789abcdef".into(),

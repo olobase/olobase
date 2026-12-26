@@ -19,6 +19,9 @@ pub struct App {
     pub db_name: String,
     /// The search engine the server uses; an external index is deleted at the end.
     pub search: SearchConfig,
+    /// To start another copy of the server.
+    #[allow(dead_code)]
+    pub config: Config,
 }
 
 impl Drop for App {
@@ -253,5 +256,6 @@ async fn start(
         admin_url,
         db_name: name,
         search: config.search.clone(),
+        config,
     })
 }

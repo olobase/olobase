@@ -8,7 +8,7 @@ use axum::extract::rejection::BytesRejection;
 use axum::extract::{DefaultBodyLimit, Path, Query, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{get, post, put};
 use axum::{Json, Router};
 use olobase_core::lang::{fallback_chain, pick};
 use olobase_core::rdf::{RdfContext, entity_triples, to_jsonld, to_ntriples, to_rdfxml, to_turtle};
@@ -31,6 +31,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/health", get(health))
         .route("/openapi.json", get(openapi))
         .route("/auth/login", post(login))
+        .route("/auth/password", put(change_password))
         .route("/auth/whoami", get(whoami))
         .route("/auth/config", get(auth_config))
         .route("/auth/oidc/{id}/start", get(oidc_start))
@@ -272,37 +273,98 @@ struct LoginInput {
 /// for `Authorization: Bearer` (API reference: authentication).
 async fn login(
     State(state): State<Arc<AppState>>,
-    addr: Option<axum::Extension<axum::extract::ConnectInfo<std::net::SocketAddr>>>,
+    addr: Peer,
     headers: HeaderMap,
     Json(input): Json<LoginInput>,
 ) -> Result<Response, ApiError> {
     let admin = state.admin.clone().ok_or(ApiError::LoginDisabled)?;
+    let hash = check_password(&state, addr, &headers, input.username, input.password)
+        .await?
+        .ok_or(ApiError::InvalidCredentials)?;
+    Ok(session(admin.issue(&hash)))
+}
+
+/// The address of the connection, when the server knows it.
+type Peer = Option<axum::Extension<axum::extract::ConnectInfo<std::net::SocketAddr>>>;
+
+/// Checks the admin's password within the login limits; the password hash if
+/// it is right.
+async fn check_password(
+    state: &AppState,
+    addr: Peer,
+    headers: &HeaderMap,
+    username: String,
+    password: String,
+) -> Result<Option<String>, ApiError> {
+    let admin = state.admin.clone().ok_or(ApiError::LoginDisabled)?;
     // Without connection info (tests, unusual setups) all clients share one slot.
     let peer = addr.map_or(std::net::IpAddr::from([0, 0, 0, 0]), |a| a.0.0.ip());
     // Behind a reverse proxy every connection comes from the proxy.
-    let ip = crate::proxy::client_ip(peer, &headers, &state.trusted_proxies);
+    let ip = crate::proxy::client_ip(peer, headers, &state.trusted_proxies);
     state
         .login_throttle
         .attempt(ip)
         .map_err(ApiError::TooManyAttempts)?;
-    let checker = admin.clone();
-    let ok = tokio::task::spawn_blocking(move || {
-        checker.check_password(&input.username, &input.password)
-    })
-    .await
-    .unwrap_or(false);
-    if !ok {
+    let hash = tokio::task::spawn_blocking(move || admin.check_password(&username, &password))
+        .await
+        .unwrap_or(None);
+    if hash.is_some() {
+        state.login_throttle.succeeded(ip);
+    } else {
         state.login_throttle.failed(ip);
-        tracing::warn!(%ip, "failed admin login");
-        return Err(ApiError::InvalidCredentials);
+        tracing::warn!(%ip, "wrong admin password");
     }
-    state.login_throttle.succeeded(ip);
-    let (token, expires) = admin.issue();
+    Ok(hash)
+}
+
+/// An admin session as the API returns it.
+fn session((token, expires): (String, u64)) -> Response {
     let expires_at = chrono::DateTime::from_timestamp(expires as i64, 0).map(|t| t.to_rfc3339());
-    Ok(Json(
-        json!({ "token": token, "expires_at": expires_at, "username": crate::auth::ADMIN_USER }),
-    )
-    .into_response())
+    Json(json!({ "token": token, "expires_at": expires_at, "username": crate::auth::ADMIN_USER }))
+        .into_response()
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PasswordInput {
+    current_password: String,
+    new_password: String,
+}
+
+/// `PUT /auth/password`: a new password for the built-in admin, who must be
+/// signed in and know the current one. Ends every admin session; the answer
+/// is a new one.
+async fn change_password(
+    State(state): State<Arc<AppState>>,
+    addr: Peer,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Response, ApiError> {
+    let actor = require_actor(&state, &headers)?;
+    if actor.id != crate::auth::ADMIN_USER {
+        return Err(ApiError::NoPassword);
+    }
+    let admin = state.admin.clone().ok_or(ApiError::LoginDisabled)?;
+    let input: PasswordInput = serde_json::from_slice(&body)
+        .map_err(|e| ApiError::BadRequest(format!("invalid request body: {e}")))?;
+    let min = crate::auth::MIN_PASSWORD;
+    if input.new_password.chars().count() < min {
+        return Err(ApiError::violation(
+            "new_password",
+            "invalid_value",
+            format!("the password must be at least {min} characters"),
+        ));
+    }
+    check_password(&state, addr, &headers, actor.id, input.current_password)
+        .await?
+        .ok_or(ApiError::WrongPassword)?;
+    let hash = tokio::task::spawn_blocking(move || crate::auth::hash_password(&input.new_password))
+        .await
+        .unwrap_or_else(|e| Err(e.to_string()))
+        .map_err(|e| ApiError::Unavailable(format!("the password could not be hashed: {e}")))?;
+    admin.change_password(&state.pool, &hash).await?;
+    tracing::info!("admin password changed");
+    Ok(session(admin.issue(&hash)))
 }
 
 /// `GET /auth/whoami`: who the credentials belong to; 401 without valid ones.
