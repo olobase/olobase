@@ -19,11 +19,15 @@ thiserror = "2"
 unicode-normalization = "0.1"
 chrono = { version = "0.4", default-features = false, features = ["serde", "std", "clock"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal", "net"] }
-axum = "0.8"
+# `http2`: many requests at once over one connection.
+axum = { version = "0.8", features = ["http2"] }
 argon2 = "0.5"
 hmac = "0.12"
 sha2 = "0.10"
-tower-http = { version = "0.6", features = ["trace", "cors", "set-header"] }
+tower-http = { version = "0.6", features = [
+  "trace", "cors", "set-header",
+  "compression-gzip", "compression-zstd", "decompression-gzip", "decompression-zstd",
+] }
 sqlx = { version = "0.8", default-features = false, features = ["postgres", "runtime-tokio", "migrate", "json", "chrono", "uuid", "macros"] }
 # `rustls-tls`: OIDC providers are on https (QLever is usually plain http).
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }

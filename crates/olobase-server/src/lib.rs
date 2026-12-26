@@ -32,7 +32,10 @@ use std::time::Duration;
 use olobase_core::{LangTag, ValidationConfig};
 use sqlx::PgPool;
 use sqlx::postgres::PgPoolOptions;
+use tower_http::compression::CompressionLayer;
+use tower_http::compression::predicate::{DefaultPredicate, Predicate, SizeAbove};
 use tower_http::cors::{AllowOrigin, CorsLayer};
+use tower_http::decompression::RequestDecompressionLayer;
 use tower_http::set_header::SetResponseHeaderLayer;
 use tower_http::trace::TraceLayer;
 
@@ -237,9 +240,22 @@ pub async fn build_with_pool(pool: PgPool, config: &Config) -> Result<axum::Rout
             axum::http::header::CACHE_CONTROL,
             axum::http::HeaderValue::from_static("no-cache"),
         ))
+        // Request bodies may be compressed too (large batches). The body
+        // limits count the unpacked size.
+        .layer(RequestDecompressionLayer::new())
+        .layer(CompressionLayer::new().compress_when(compress_when()))
         .layer(cors(&config.cors_origins))
         .layer(TraceLayer::new_for_http()))
 }
+
+/// Responses worth compressing (gzip or zstd, as the client accepts): not the
+/// small ones, where it saves nothing.
+fn compress_when() -> impl Predicate {
+    DefaultPredicate::new().and(SizeAbove::new(MIN_COMPRESSED))
+}
+
+/// Smallest response that is compressed, in bytes: about one network packet.
+const MIN_COMPRESSED: u16 = 1024;
 
 /// CORS for browser clients on other origins, such as the control panel.
 /// Tokens travel in the `Authorization` header, not in cookies, so no

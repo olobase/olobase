@@ -34,3 +34,5 @@ aws-lc-rs.workspace = true
 [dev-dependencies]
 # Tests sign tokens with a PEM key.
 jsonwebtoken = { workspace = true, features = ["use_pem"] }
+# One test speaks HTTP/2 to the server.
+reqwest = { workspace = true, features = ["http2"] }
