@@ -4,6 +4,10 @@ CLAUDE.md
 docs/
 
 /target/
+__pycache__/
+
+# Answers of language models
+/evals/sparql/results/
 
 # Kurulum sihirbazının yazdığı gizli değerler
 deploy/.env

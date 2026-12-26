@@ -102,6 +102,7 @@ Layout:
 | `crates/olobase-server` | HTTP API (axum), PostgreSQL store (sqlx), QLever client and sync worker. |
 | `migrations/` | Database migrations, applied at start. |
 | `deploy/` | Docker Compose file. |
+| `evals/sparql/` | Questions with known answers: how well does a language model write SPARQL? |
 | `setup.sh` | Setup wizard. |
 
 ## Documentation

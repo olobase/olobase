@@ -1232,7 +1232,7 @@ const VOCABULARY: &str = r#"You help people query an Olobase knowledge graph wit
 - rdfs:label, skos:altLabel (aliases) and schema:description have a language tag.
 - obd:P1 goes from an entity straight to its best-ranked values. Use this unless qualifiers, references or ranks matter.
 - obp:P1 goes to the statement node. On that node: obv:P1 main value, obq:P2 qualifier value, ob:rank (ob:PreferredRank, ob:NormalRank, ob:DeprecatedRank), ob:reference to a node with obr:P3 values, obvn:P1 to a quantity's node with ob:amount, ob:unit (an item), ob:lowerBound, ob:upperBound.
-- An unknown value is a blank node. "No value" is the class obno:P1 on the entity or statement node.
+- An unknown value is a blank node. "No value" is the class obno:P1 on the entity and on its statement node: `?item a obno:P1, ob:Item` finds the entities.
 
 # Values by datatype
 - item, property: IRI (obe:E5). url: IRI. string, external_id: plain string. text: string with a language tag; compare with STR().
