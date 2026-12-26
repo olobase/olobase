@@ -182,9 +182,22 @@ pub async fn app_opensearch() -> Option<App> {
     .await
 }
 
+/// A server that sends SPARQL queries to `qlever_url`.
+pub async fn app_qlever(qlever_url: String) -> Option<App> {
+    start(true, Some(qlever_url), |_| SearchConfig::Postgres).await
+}
+
 /// A server on a new database; `search` gets the database name.
 pub async fn app_config(
     create_properties: bool,
+    search: impl FnOnce(&str) -> SearchConfig,
+) -> Option<App> {
+    start(create_properties, None, search).await
+}
+
+async fn start(
+    create_properties: bool,
+    qlever_url: Option<String>,
     search: impl FnOnce(&str) -> SearchConfig,
 ) -> Option<App> {
     let Ok(admin_url) = std::env::var("TEST_DATABASE_URL") else {
@@ -208,7 +221,7 @@ pub async fn app_config(
         languages: Default::default(),
         fallback: vec!["en".parse().unwrap()],
         tokens: vec![("ayse".into(), TOKEN.into())],
-        qlever_url: None,
+        qlever_url,
         qlever_token: None,
         sparql_timeout_secs: 30,
         create_properties,

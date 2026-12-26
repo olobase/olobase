@@ -229,16 +229,20 @@ pub struct ListQuery {
     pub limit: i64,
 }
 
-/// Lists entities that are not deleted, in kind and ID number order
-/// (`P2 < P10`), with keyset pagination.
-pub async fn list_entities(pool: &PgPool, q: &ListQuery) -> Result<Vec<ListRow>, ApiError> {
+/// The rows a [`ListQuery`] selects, in kind and ID number order
+/// (`P2 < P10`), with keyset pagination. `columns` is fixed SQL.
+async fn list_rows<T>(pool: &PgPool, columns: &str, q: &ListQuery) -> Result<Vec<T>, sqlx::Error>
+where
+    T: for<'r> sqlx::FromRow<'r, sqlx::postgres::PgRow> + Send + Unpin,
+{
     // (kind, number) of the cursor; kinds sort as text: item < property < schema.
     let (after_kind, after_num) = match q.after {
         Some(id) => (kind_str(id.kind()), entity_number(id) as i64),
         None => ("", 0),
     };
     // One fixed statement: empty strings switch the filters off.
-    let sql = "SELECT id, rev, datatype, doc->>'key', doc->'labels', doc->'descriptions'
+    sqlx::query_as(&format!(
+        "SELECT {columns}
          FROM entity
          WHERE NOT deleted
            AND (kind, substring(id FROM 2)::bigint) > ($1, $2)
@@ -248,7 +252,40 @@ pub async fn list_entities(pool: &PgPool, q: &ListQuery) -> Result<Vec<ListRow>,
                  '$[*] ? (@.value.value == $v && @.rank != \"deprecated\")',
                  jsonb_build_object('v', $5))))
          ORDER BY kind, substring(id FROM 2)::bigint
-         LIMIT $3";
+         LIMIT $3"
+    ))
+    .bind(after_kind)
+    .bind(after_num)
+    .bind(q.limit)
+    .bind(q.kind.map(kind_str).unwrap_or_default())
+    .bind(
+        q.type_filter
+            .map(|(_, t)| t.to_string())
+            .unwrap_or_default(),
+    )
+    .bind(
+        q.type_filter
+            .map(|(p, _)| p.to_string())
+            .unwrap_or_default(),
+    )
+    .fetch_all(pool)
+    .await
+}
+
+/// Whole entities, selected like [`list_entities`].
+pub async fn entity_page(pool: &PgPool, q: &ListQuery) -> Result<Vec<Entity>, ApiError> {
+    let rows: Vec<(String, i64, serde_json::Value)> = list_rows(pool, "id, rev, doc", q).await?;
+    rows.into_iter()
+        .map(|(id, rev, doc)| {
+            let parsed = id.parse().map_err(|_| ApiError::NotFound(id.clone()))?;
+            to_entity(parsed, rev, doc)
+        })
+        .collect()
+}
+
+/// Lists entities that are not deleted, in kind and ID number order
+/// (`P2 < P10`), with keyset pagination.
+pub async fn list_entities(pool: &PgPool, q: &ListQuery) -> Result<Vec<ListRow>, ApiError> {
     type Row = (
         String,
         i64,
@@ -257,23 +294,8 @@ pub async fn list_entities(pool: &PgPool, q: &ListQuery) -> Result<Vec<ListRow>,
         Option<serde_json::Value>,
         Option<serde_json::Value>,
     );
-    let rows: Vec<Row> = sqlx::query_as(sql)
-        .bind(after_kind)
-        .bind(after_num)
-        .bind(q.limit)
-        .bind(q.kind.map(kind_str).unwrap_or_default())
-        .bind(
-            q.type_filter
-                .map(|(_, t)| t.to_string())
-                .unwrap_or_default(),
-        )
-        .bind(
-            q.type_filter
-                .map(|(p, _)| p.to_string())
-                .unwrap_or_default(),
-        )
-        .fetch_all(pool)
-        .await?;
+    let columns = "id, rev, datatype, doc->>'key', doc->'labels', doc->'descriptions'";
+    let rows: Vec<Row> = list_rows(pool, columns, q).await?;
     let mut out = Vec::with_capacity(rows.len());
     for (id, rev, datatype, key, labels, descriptions) in rows {
         let Ok(id) = id.parse::<EntityId>() else {

@@ -35,5 +35,8 @@ reqwest = { version = "0.12", default-features = false, features = ["json", "rus
 jsonwebtoken = { version = "12", default-features = false, features = ["aws_lc_rs"] }
 # Already used by jsonwebtoken; also encrypts OIDC client secrets (AES-256-GCM).
 aws-lc-rs = "1"
+# Streams the export page by page (`try_unfold`); axum, sqlx and reqwest are
+# built on it already.
+futures-util = { version = "0.3", default-features = false }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }

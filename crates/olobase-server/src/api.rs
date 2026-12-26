@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use axum::body::Bytes;
+use axum::body::{Body, Bytes};
 use axum::extract::rejection::BytesRejection;
 use axum::extract::{DefaultBodyLimit, Path, Query, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
@@ -61,6 +61,7 @@ pub fn router(state: Arc<AppState>) -> Router {
             "/entities/batch",
             post(write_batch).layer(DefaultBodyLimit::max(batch::MAX_BODY)),
         )
+        .route("/entities/export", get(export))
         .route("/entities/delete-all", post(delete_all))
         .route("/entities/{id}", get(read).put(update).delete(delete))
         .route("/entities/{id}/restore", post(restore))
@@ -1801,6 +1802,116 @@ struct ListParams {
 const LIST_LIMIT: i64 = 50;
 const LIST_MAX: i64 = 500;
 
+/// The filters `GET /entities` and the export share. `None`: nothing can
+/// match (a type is asked for, but there is no type property yet).
+fn list_query(
+    state: &AppState,
+    kind: &Option<String>,
+    type_id: &Option<String>,
+    after: &Option<String>,
+    limit: i64,
+) -> Result<Option<store::ListQuery>, ApiError> {
+    let bad = |e: olobase_core::ParseError| ApiError::BadRequest(e.to_string());
+    let kind = parse_kind(kind.as_deref())?;
+    let after = after
+        .as_deref()
+        .map(|a| a.parse::<EntityId>().map_err(bad))
+        .transpose()?;
+    let type_filter = match type_id.as_deref() {
+        None => None,
+        Some(t) => {
+            let item = t.parse().map_err(bad)?;
+            match state.catalog.type_property() {
+                Some(p) => Some((p, item)),
+                None => return Ok(None),
+            }
+        }
+    };
+    Ok(Some(store::ListQuery {
+        kind,
+        type_filter,
+        after,
+        limit,
+    }))
+}
+
+#[derive(Deserialize)]
+struct ExportParams {
+    kind: Option<String>,
+    #[serde(rename = "type")]
+    type_id: Option<String>,
+    /// Go on after this entity (the last one of an interrupted export).
+    after: Option<String>,
+    #[serde(default = "yes")]
+    keys: bool,
+}
+
+/// Entities read at once by the export.
+const EXPORT_PAGE: i64 = 500;
+
+/// `GET /entities/export`: whole entities as NDJSON, one per line, in the
+/// order of the list.
+///
+/// Read and sent page by page, as fast as the client takes it: memory stays
+/// the same however many there are. Each page is a query of its own, so a
+/// slow client holds no database connection or snapshot; entities written
+/// meanwhile appear in the old or the new version.
+async fn export(
+    State(state): State<Arc<AppState>>,
+    Query(params): Query<ExportParams>,
+) -> Result<Response, ApiError> {
+    let ExportParams {
+        kind,
+        type_id,
+        after,
+        keys,
+    } = params;
+    let query = list_query(&state, &kind, &type_id, &after, EXPORT_PAGE)?;
+    // The first page before the status line: an error there is still a 500.
+    let first = match &query {
+        Some(q) => store::entity_page(&state.pool, q).await?,
+        None => Vec::new(),
+    };
+    let start = query.map(|q| (q, Some(first)));
+    let pages = futures_util::stream::try_unfold(start, move |next| {
+        let state = state.clone();
+        async move {
+            let Some((mut query, loaded)) = next else {
+                return Ok(None);
+            };
+            let page = match loaded {
+                Some(page) => page,
+                None => store::entity_page(&state.pool, &query).await?,
+            };
+            let Some(last) = page.last() else {
+                return Ok(None);
+            };
+            query.after = Some(last.id);
+            let mut lines = Vec::new();
+            for entity in &page {
+                let mut body = serde_json::to_value(entity)?;
+                if keys {
+                    keys::apply(&mut body, &state.catalog);
+                }
+                serde_json::to_writer(&mut lines, &body)?;
+                lines.push(b'\n');
+            }
+            let more = page.len() as i64 == EXPORT_PAGE;
+            Ok(Some((Bytes::from(lines), more.then_some((query, None)))))
+        }
+    });
+    let pages = futures_util::TryStreamExt::inspect_err(pages, |e: &ApiError| {
+        // The status is sent already: the connection is cut, so the client
+        // notices that the export is not complete.
+        tracing::error!(error = ?e, "export interrupted");
+    });
+    Ok((
+        [(header::CONTENT_TYPE, "application/x-ndjson")],
+        Body::from_stream(pages),
+    )
+        .into_response())
+}
+
 /// `GET /entities`: lists entities (not deleted) in kind and ID order, one
 /// label and description each; `?external=` finds by external id.
 async fn list(
@@ -1810,37 +1921,12 @@ async fn list(
     if let Some(external) = &params.external {
         return find_external(&state, external).await;
     }
-    let bad = |m: String| ApiError::BadRequest(m);
-    let kind = parse_kind(params.kind.as_deref())?;
     let limit = parse_limit(params.limit)?;
-    let after = params
-        .after
-        .as_deref()
-        .map(|a| a.parse::<EntityId>().map_err(|e| bad(e.to_string())))
-        .transpose()?;
-    let type_filter = match params.type_id.as_deref() {
-        None => None,
-        Some(t) => {
-            let item = t
-                .parse()
-                .map_err(|e: olobase_core::ParseError| bad(e.to_string()))?;
-            match state.catalog.type_property() {
-                Some(p) => Some((p, item)),
-                // No type property yet: nothing has a type.
-                None => return Ok(Json(json!({ "entities": [], "next": null })).into_response()),
-            }
-        }
+    let Some(query) = list_query(&state, &params.kind, &params.type_id, &params.after, limit)?
+    else {
+        return Ok(Json(json!({ "entities": [], "next": null })).into_response());
     };
-    let rows = store::list_entities(
-        &state.pool,
-        &store::ListQuery {
-            kind,
-            type_filter,
-            after,
-            limit,
-        },
-    )
-    .await?;
+    let rows = store::list_entities(&state.pool, &query).await?;
 
     let chain = lang_chain(&state, &params.lang)?;
     let term = |map: &BTreeMap<LangTag, String>| {

@@ -372,6 +372,63 @@
         }
       }
     },
+    "/entities/export": {
+      "get": {
+        "tags": [
+          "Entities"
+        ],
+        "summary": "Export entities",
+        "operationId": "exportEntities",
+        "security": [],
+        "description": "Every matching entity as NDJSON: one entity per line, the same document as `GET /entities/{id}`, in the order of `GET /entities`. Sent while it is read, so there is no size limit. If the server cannot finish, the connection is cut; continue with `after`.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/kind"
+          },
+          {
+            "name": "type",
+            "in": "query",
+            "schema": {
+              "$ref": "#/components/schemas/EntityId"
+            },
+            "description": "Only items of this type."
+          },
+          {
+            "name": "after",
+            "in": "query",
+            "schema": {
+              "$ref": "#/components/schemas/EntityId"
+            },
+            "description": "Continue after this entity."
+          },
+          {
+            "$ref": "#/components/parameters/keys"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "One `Entity` per line.",
+            "content": {
+              "application/x-ndjson": {
+                "schema": {
+                  "$ref": "#/components/schemas/Entity"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Error. `code`: `bad_request`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/entities/delete-all": {
       "post": {
         "tags": [
@@ -1550,7 +1607,7 @@
         ],
         "summary": "SPARQL query",
         "operationId": "sparqlGet",
-        "description": "Read-only SPARQL 1.1 Protocol. The installation's prefixes are added. Result format by `Accept`.",
+        "description": "Read-only SPARQL 1.1 Protocol. The installation's prefixes are added. Result format by `Accept`. Results are sent as the engine produces them; if it fails midway, the connection is cut.",
         "parameters": [
           {
             "name": "query",

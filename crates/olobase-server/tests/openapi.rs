@@ -201,6 +201,21 @@ async fn responses_fit_the_document() {
         fits(&spec, "get", doc_path, s, &b);
     }
 
+    // The export: each line is an `Entity`.
+    let (s, text) = app.get_text("/entities/export").await;
+    assert_eq!(s, StatusCode::OK);
+    let content = &spec["paths"]["/entities/export"]["get"]["responses"]["200"]["content"];
+    assert!(text.lines().count() > 3);
+    for line in text.lines() {
+        let entity: Value = serde_json::from_str(line).unwrap();
+        let mut problems = Vec::new();
+        let schema = &content["application/x-ndjson"]["schema"];
+        check(&spec, schema, &entity, "$", &mut problems);
+        assert!(problems.is_empty(), "{problems:?}\n{line}");
+    }
+    let (s, b) = app.get("/entities/export?after=x").await;
+    fits(&spec, "get", "/entities/export", s, &b);
+
     // Update, then a diff, a revert and the errors.
     let mut doc = e.clone();
     doc["labels"]["en"] = json!("Ada Lovelace");

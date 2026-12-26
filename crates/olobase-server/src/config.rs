@@ -10,7 +10,7 @@
 //! | `OLOBASE_TOKENS`      | (empty = read-only)     | Static write tokens: `name=sha256:<hex>` (from `olobase new-token`) or `name=token`, comma-separated |
 //! | `OLOBASE_QLEVER_URL`  | (unset = no SPARQL)     | QLever endpoint, e.g. `http://qlever:7019`      |
 //! | `OLOBASE_QLEVER_TOKEN`| (unset = no worker)     | QLever access token; enables the sync worker    |
-//! | `OLOBASE_SPARQL_TIMEOUT` | `60`                 | `/sparql` timeout in seconds                    |
+//! | `OLOBASE_SPARQL_TIMEOUT` | `60`                 | Seconds `/sparql` waits for QLever to go on     |
 //! | `OLOBASE_CREATE_PROPERTIES` | `true`            | Create unknown property keys on write           |
 //! | `OLOBASE_TYPE_PROPERTY` | `instance_of`         | Key of the property schemas select items by     |
 //! | `OLOBASE_CORS_ORIGINS` | (empty = none)         | Browser origins allowed to call the API, comma-separated, or `*` |
