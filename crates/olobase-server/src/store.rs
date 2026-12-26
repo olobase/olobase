@@ -42,7 +42,7 @@ pub struct NewProperties<'a> {
 
 impl NewProperties<'_> {
     /// `part_of` → a property labelled "part of".
-    fn doc(&self, p: &NewProperty) -> EntityDoc {
+    pub(crate) fn doc(&self, p: &NewProperty) -> EntityDoc {
         EntityDoc {
             kind: EntityKind::Property,
             datatype: Some(p.datatype),
@@ -59,7 +59,7 @@ impl NewProperties<'_> {
     }
 }
 
-fn key_label(key: &str) -> String {
+pub(crate) fn key_label(key: &str) -> String {
     let words: Vec<&str> = key.split('_').filter(|w| !w.is_empty()).collect();
     words.join(" ")
 }
@@ -110,7 +110,11 @@ async fn gone<'e, E: sqlx::PgExecutor<'e>>(executor: E, id: EntityId, rev: i64) 
     }
 }
 
-fn to_entity(id: EntityId, rev: i64, doc: serde_json::Value) -> Result<Entity, ApiError> {
+pub(crate) fn to_entity(
+    id: EntityId,
+    rev: i64,
+    doc: serde_json::Value,
+) -> Result<Entity, ApiError> {
     Ok(Entity {
         id,
         rev: rev as u64,
@@ -498,7 +502,7 @@ pub async fn check(
 
 /// The table that keeps every key ever given to an entity of this kind, and
 /// its id column. Property and schema keys are separate namespaces.
-fn key_table(kind: EntityKind) -> Option<(&'static str, &'static str)> {
+pub(crate) fn key_table(kind: EntityKind) -> Option<(&'static str, &'static str)> {
     match kind {
         EntityKind::Item => None,
         EntityKind::Property => Some(("property_key", "property_id")),
@@ -571,11 +575,7 @@ pub async fn create_entity(
     }
     let warnings = schema_warnings(&mut tx, catalog, &doc, None, input.new_properties).await?;
 
-    let (seq, prefix) = match doc.kind {
-        EntityKind::Item => ("item_id_seq", "E"),
-        EntityKind::Property => ("property_id_seq", "P"),
-        EntityKind::Schema => ("schema_id_seq", "S"),
-    };
+    let (seq, prefix) = id_sequence(doc.kind);
     let (n,): (i64,) = sqlx::query_as(&format!("SELECT nextval('{seq}')"))
         .fetch_one(&mut *tx)
         .await?;
@@ -585,13 +585,12 @@ pub async fn create_entity(
 
     assign_statement_ids(&mut doc);
     let mut written = create_properties(&mut tx, input.new_properties, input.actor, id).await?;
-    let doc_json = insert_entity(&mut tx, id, &doc).await?;
+    insert_entity(&mut tx, id, &doc).await?;
     write_derived(
         &mut tx,
         id,
         1,
         &doc,
-        &doc_json,
         input.actor,
         input.comment.as_deref(),
         false,
@@ -697,7 +696,6 @@ pub async fn update_entity(
         id,
         rev,
         &doc,
-        &doc_json,
         input.actor,
         input.comment.as_deref(),
         true,
@@ -832,23 +830,12 @@ pub async fn restore_entity(
     let warnings = schema_warnings(&mut tx, catalog, &doc, Some(id), none).await?;
 
     let rev = stored.rev + 1;
-    let doc_json = serde_json::to_value(&doc)?;
     sqlx::query("UPDATE entity SET rev = $2, deleted = false, updated_at = now() WHERE id = $1")
         .bind(id.to_string())
         .bind(rev as i64)
         .execute(&mut *tx)
         .await?;
-    write_derived(
-        &mut tx,
-        id,
-        rev,
-        &doc,
-        &doc_json,
-        actor,
-        comment.as_deref(),
-        true,
-    )
-    .await?;
+    write_derived(&mut tx, id, rev, &doc, actor, comment.as_deref(), true).await?;
     append_outbox(&mut tx, &[(id, rev)]).await?;
     tx.commit().await.map_err(map_constraint)?;
     Ok((Entity { id, rev, doc }, warnings))
@@ -917,17 +904,7 @@ pub async fn revert_entity(
         .bind(&doc_json)
         .execute(&mut *tx)
         .await?;
-    write_derived(
-        &mut tx,
-        id,
-        rev,
-        &doc,
-        &doc_json,
-        actor,
-        Some(&comment),
-        true,
-    )
-    .await?;
+    write_derived(&mut tx, id, rev, &doc, actor, Some(&comment), true).await?;
     append_outbox(&mut tx, &[(id, rev)]).await?;
     tx.commit().await.map_err(map_constraint)?;
     Ok((Entity { id, rev, doc }, warnings))
@@ -1044,7 +1021,7 @@ async fn validation_errors(
 /// The type property (`OLOBASE_TYPE_PROPERTY`): from the cache, from the
 /// properties this write creates, or from the database (a property created
 /// on another server may not be in this cache yet).
-async fn type_property(
+pub(crate) async fn type_property(
     tx: &mut Transaction<'_, Postgres>,
     catalog: &Catalog,
     new: NewProperties<'_>,
@@ -1064,9 +1041,7 @@ async fn type_property(
     Ok(row.and_then(|(id,)| id.parse().ok()))
 }
 
-/// Schema warnings for an item (never block the write): the schemas whose
-/// types it has, checked with the types of the items its `target` fields
-/// link to (one query).
+/// Schema warnings for an item (never block the write).
 async fn schema_warnings(
     tx: &mut Transaction<'_, Postgres>,
     catalog: &Catalog,
@@ -1080,12 +1055,32 @@ async fn schema_warnings(
     let Some(type_property) = type_property(tx, catalog, new).await? else {
         return Ok(Vec::new());
     };
-    let schemas = catalog.schemas();
-    let applicable = schema::applicable(doc, type_property, &schemas);
-    if applicable.is_empty() {
-        return Ok(Vec::new());
-    }
-    let targets = schema::target_items(doc, &applicable);
+    let docs = [(self_id, doc)];
+    let warnings = all_schema_warnings(tx, &catalog.schemas(), type_property, &docs).await?;
+    Ok(warnings.into_iter().map(|(_, w)| w).collect())
+}
+
+/// Schema warnings for the items among `docs`, each with the index of its
+/// document: the schemas whose types an item has, checked with the types of
+/// the items its `target` fields link to (one query; items in `docs` count
+/// as they are written now).
+pub(crate) async fn all_schema_warnings(
+    tx: &mut Transaction<'_, Postgres>,
+    schemas: &[Entity],
+    type_property: PropertyId,
+    docs: &[(Option<EntityId>, &EntityDoc)],
+) -> Result<Vec<(usize, ValidationError)>, ApiError> {
+    let applicable: Vec<(usize, &EntityDoc, Vec<&Entity>)> = docs
+        .iter()
+        .enumerate()
+        .filter(|(_, (_, d))| d.kind == EntityKind::Item)
+        .map(|(n, (_, d))| (n, *d, schema::applicable(d, type_property, schemas)))
+        .filter(|(.., s)| !s.is_empty())
+        .collect();
+    let targets: BTreeSet<ItemId> = applicable
+        .iter()
+        .flat_map(|(_, d, s)| schema::target_items(d, s))
+        .collect();
     let mut target_types: HashMap<ItemId, BTreeSet<ItemId>> = HashMap::new();
     if !targets.is_empty() {
         let ids: Vec<String> = targets.iter().map(ToString::to_string).collect();
@@ -1108,14 +1103,22 @@ async fn schema_warnings(
             }
             target_types.insert(id, schema::types_of(&target, type_property));
         }
-        // A self-link: the item's own types as written now.
-        if let Some(EntityId::Item(me)) = self_id
-            && targets.contains(&me)
-        {
-            target_types.insert(me, schema::types_of(doc, type_property));
+        for (id, doc) in docs {
+            if let Some(EntityId::Item(me)) = id
+                && targets.contains(me)
+            {
+                target_types.insert(*me, schema::types_of(doc, type_property));
+            }
         }
     }
-    Ok(schema::warnings(doc, &applicable, &target_types))
+    Ok(applicable
+        .into_iter()
+        .flat_map(|(n, doc, schemas)| {
+            schema::warnings(doc, &schemas, &target_types)
+                .into_iter()
+                .map(move |w| (n, w))
+        })
+        .collect())
 }
 
 /// The label made from a new key must be free, like any property label: in the
@@ -1206,8 +1209,8 @@ async fn create_properties(
     for p in new.list {
         let id = EntityId::from(p.id);
         let doc = new.doc(p);
-        let doc_json = insert_entity(tx, id, &doc).await?;
-        write_derived(tx, id, 1, &doc, &doc_json, actor, Some(&comment), false)
+        insert_entity(tx, id, &doc).await?;
+        write_derived(tx, id, 1, &doc, actor, Some(&comment), false)
             .await
             .map_err(|e| match e {
                 // Another write created the key after this one looked it up.
@@ -1221,201 +1224,400 @@ async fn create_properties(
     Ok(written)
 }
 
-/// Inserts the `entity` row of a new entity; returns the stored document.
+/// Inserts the `entity` row of a new entity.
 async fn insert_entity(
     tx: &mut Transaction<'_, Postgres>,
     id: EntityId,
     doc: &EntityDoc,
-) -> Result<serde_json::Value, ApiError> {
-    let doc_json = serde_json::to_value(doc)?;
-    sqlx::query("INSERT INTO entity (id, kind, datatype, rev, doc) VALUES ($1, $2, $3, 1, $4)")
-        .bind(id.to_string())
-        .bind(kind_str(doc.kind))
-        .bind(doc.datatype.map(datatype_str))
-        .bind(&doc_json)
-        .execute(&mut **tx)
-        .await?;
-    Ok(doc_json)
+) -> Result<(), ApiError> {
+    insert_entities(tx, &[(id, doc)]).await
 }
 
-/// Term rules that need the database: property labels are unique per
-/// language; an item's label + description pair is unique per language.
+/// Inserts the `entity` rows of new entities.
+pub(crate) async fn insert_entities(
+    tx: &mut Transaction<'_, Postgres>,
+    entities: &[(EntityId, &EntityDoc)],
+) -> Result<(), ApiError> {
+    let ids: Vec<String> = entities.iter().map(|(id, _)| id.to_string()).collect();
+    let kinds: Vec<&str> = entities.iter().map(|(_, d)| kind_str(d.kind)).collect();
+    let datatypes: Vec<Option<String>> = entities
+        .iter()
+        .map(|(_, d)| d.datatype.map(datatype_str))
+        .collect();
+    let docs = entities
+        .iter()
+        .map(|(_, d)| serde_json::to_value(d))
+        .collect::<Result<Vec<_>, _>>()?;
+    sqlx::query(
+        "INSERT INTO entity (id, kind, datatype, rev, doc)
+         SELECT id, kind, datatype, 1, doc
+         FROM UNNEST($1::text[], $2::text[], $3::text[], $4::jsonb[]) AS x(id, kind, datatype, doc)",
+    )
+    .bind(&ids)
+    .bind(&kinds)
+    .bind(&datatypes)
+    .bind(&docs)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
+
+/// [`all_term_uniqueness`] for one document.
 async fn term_uniqueness(
     tx: &mut Transaction<'_, Postgres>,
     doc: &EntityDoc,
     self_id: Option<EntityId>,
 ) -> Result<Vec<ValidationError>, ApiError> {
-    let self_id = self_id.map(|i| i.to_string()).unwrap_or_default();
+    let errors = all_term_uniqueness(tx, &[(self_id, doc)]).await?;
+    Ok(errors.into_iter().map(|(_, e)| e).collect())
+}
+
+/// Term rules that need the database: property labels are unique per
+/// language; an item's label + description pair is unique per language; a
+/// key names one property (or schema) for good. Several documents of one
+/// write are checked against the database and against each other: what the
+/// database holds for them is replaced by the write, so it does not count.
+/// Each error comes with the index of its document.
+pub(crate) async fn all_term_uniqueness(
+    tx: &mut Transaction<'_, Postgres>,
+    docs: &[(Option<EntityId>, &EntityDoc)],
+) -> Result<Vec<(usize, ValidationError)>, ApiError> {
+    let ids: Vec<String> = docs
+        .iter()
+        .map(|(id, _)| id.map(|i| i.to_string()).unwrap_or_default())
+        .collect();
+    let own: HashSet<&str> = ids.iter().map(String::as_str).collect();
+    // Another document of the same write, for messages and `params`.
+    let name = |n: usize| match docs[n].0 {
+        Some(id) => format!("{id} (entities[{n}])"),
+        None => format!("entities[{n}]"),
+    };
+    let entity = |n: usize| match docs[n].0 {
+        Some(id) => id.to_string(),
+        None => format!("entities[{n}]"),
+    };
     let mut errors = Vec::new();
-    match doc.kind {
-        EntityKind::Property => {
-            let (langs, norms): (Vec<String>, Vec<String>) = doc
-                .labels
-                .iter()
-                .map(|(l, v)| (l.to_string(), normalize(v, l)))
-                .unzip();
-            let rows: Vec<(String, String)> = sqlx::query_as(
-                "SELECT t.lang, t.entity_id FROM term t
-                 JOIN UNNEST($1::text[], $2::text[]) AS x(lang, norm) ON t.lang = x.lang AND t.norm = x.norm
-                 WHERE t.kind = 'label' AND t.entity_kind = 'property' AND t.entity_id <> $3",
-            )
-            .bind(&langs)
-            .bind(&norms)
-            .bind(&self_id)
-            .fetch_all(&mut **tx)
-            .await?;
-            for (lang, other) in rows {
-                errors.push(uniqueness_error(
-                    format!("labels.{lang}"),
+
+    // Property labels.
+    let (mut at, mut langs, mut norms) = (Vec::new(), Vec::new(), Vec::new());
+    for (n, (_, doc)) in docs.iter().enumerate() {
+        if doc.kind == EntityKind::Property {
+            for (l, v) in &doc.labels {
+                at.push(n);
+                langs.push(l.to_string());
+                norms.push(normalize(v, l));
+            }
+        }
+    }
+    if !at.is_empty() {
+        let rows: Vec<(i64, String)> = sqlx::query_as(
+            "SELECT x.n, t.entity_id
+             FROM UNNEST($1::text[], $2::text[]) WITH ORDINALITY AS x(lang, norm, n)
+             JOIN term t ON t.lang = x.lang AND t.norm = x.norm
+             WHERE t.kind = 'label' AND t.entity_kind = 'property' ORDER BY x.n",
+        )
+        .bind(&langs)
+        .bind(&norms)
+        .fetch_all(&mut **tx)
+        .await?;
+        for (x, other) in rows {
+            let x = x as usize - 1;
+            if own.contains(other.as_str()) {
+                continue;
+            }
+            errors.push((
+                at[x],
+                uniqueness_error(
+                    format!("labels.{}", langs[x]),
                     "property_label_not_unique",
                     format!("property {other} already has this label"),
                     other,
-                ));
-            }
+                ),
+            ));
         }
-        EntityKind::Schema => {}
-        EntityKind::Item => {
-            let mut langs = Vec::new();
-            let mut labels = Vec::new();
-            let mut descriptions = Vec::new();
-            for (lang, label) in &doc.labels {
-                if let Some(desc) = doc.descriptions.get(lang) {
-                    langs.push(lang.to_string());
-                    labels.push(normalize(label, lang));
-                    descriptions.push(normalize(desc, lang));
-                }
-            }
-            let rows: Vec<(String, String)> = sqlx::query_as(
-                "SELECT l.lang, l.entity_id FROM term l
-                 JOIN term d ON d.entity_id = l.entity_id AND d.lang = l.lang AND d.kind = 'description'
-                 JOIN UNNEST($1::text[], $2::text[], $3::text[]) AS x(lang, label, description)
-                   ON l.lang = x.lang AND l.norm = x.label AND d.norm = x.description
-                 WHERE l.kind = 'label' AND l.entity_kind = 'item' AND l.entity_id <> $4",
-            )
-            .bind(&langs)
-            .bind(&labels)
-            .bind(&descriptions)
-            .bind(&self_id)
-            .fetch_all(&mut **tx)
-            .await?;
-            for (lang, other) in rows {
-                errors.push(uniqueness_error(
-                    format!("labels.{lang}"),
-                    "label_description_not_unique",
-                    format!("item {other} already has this label and description"),
-                    other,
+        let mut seen: HashMap<(&str, &str), usize> = HashMap::new();
+        for (x, n) in at.iter().enumerate() {
+            if let Some(first) = seen.insert((&langs[x], &norms[x]), *n) {
+                errors.push((
+                    *n,
+                    uniqueness_error(
+                        format!("labels.{}", langs[x]),
+                        "property_label_not_unique",
+                        format!("{} has the same label", name(first)),
+                        entity(first),
+                    ),
                 ));
             }
         }
     }
+
+    // Label and description of items.
+    let (mut at, mut langs, mut labels, mut descriptions) =
+        (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    for (n, (_, doc)) in docs.iter().enumerate() {
+        if doc.kind != EntityKind::Item {
+            continue;
+        }
+        for (lang, label) in &doc.labels {
+            if let Some(desc) = doc.descriptions.get(lang) {
+                at.push(n);
+                langs.push(lang.to_string());
+                labels.push(normalize(label, lang));
+                descriptions.push(normalize(desc, lang));
+            }
+        }
+    }
+    if !at.is_empty() {
+        let rows: Vec<(i64, String)> = sqlx::query_as(
+            "SELECT x.n, l.entity_id
+             FROM UNNEST($1::text[], $2::text[], $3::text[]) WITH ORDINALITY AS x(lang, label, description, n)
+             JOIN term l ON l.lang = x.lang AND l.norm = x.label
+             JOIN term d ON d.entity_id = l.entity_id AND d.lang = l.lang AND d.kind = 'description'
+               AND d.norm = x.description
+             WHERE l.kind = 'label' AND l.entity_kind = 'item' ORDER BY x.n",
+        )
+        .bind(&langs)
+        .bind(&labels)
+        .bind(&descriptions)
+        .fetch_all(&mut **tx)
+        .await?;
+        for (x, other) in rows {
+            let x = x as usize - 1;
+            if own.contains(other.as_str()) {
+                continue;
+            }
+            errors.push((
+                at[x],
+                uniqueness_error(
+                    format!("labels.{}", langs[x]),
+                    "label_description_not_unique",
+                    format!("item {other} already has this label and description"),
+                    other,
+                ),
+            ));
+        }
+        let mut seen: HashMap<(&str, &str, &str), usize> = HashMap::new();
+        for (x, n) in at.iter().enumerate() {
+            let pair = (&*langs[x], &*labels[x], &*descriptions[x]);
+            if let Some(first) = seen.insert(pair, *n) {
+                errors.push((
+                    *n,
+                    uniqueness_error(
+                        format!("labels.{}", langs[x]),
+                        "label_description_not_unique",
+                        format!("{} has the same label and description", name(first)),
+                        entity(first),
+                    ),
+                ));
+            }
+        }
+    }
+
     // A key, once given to a property or schema, names it for good (also
     // after a rename), so it is checked against every key ever used.
-    if let (Some(key), Some((table, column))) = (&doc.key, key_table(doc.kind)) {
-        let owner: Option<(String,)> =
-            sqlx::query_as(&format!("SELECT {column} FROM {table} WHERE key = $1"))
-                .bind(key)
-                .fetch_optional(&mut **tx)
-                .await?;
-        if let Some((other,)) = owner.filter(|(o,)| *o != self_id) {
-            errors.push(uniqueness_error(
-                "key".into(),
-                "key_not_unique",
-                format!("the key `{key}` belongs to {other}"),
-                other,
-            ));
+    for kind in [EntityKind::Property, EntityKind::Schema] {
+        let Some((table, column)) = key_table(kind) else {
+            continue;
+        };
+        let keys: Vec<(usize, &str)> = docs
+            .iter()
+            .enumerate()
+            .filter(|(_, (_, d))| d.kind == kind)
+            .filter_map(|(n, (_, d))| Some((n, d.key.as_deref()?)))
+            .collect();
+        if keys.is_empty() {
+            continue;
+        }
+        let list: Vec<&str> = keys.iter().map(|(_, k)| *k).collect();
+        let rows: Vec<(String, String)> = sqlx::query_as(&format!(
+            "SELECT key, {column} FROM {table} WHERE key = ANY($1)"
+        ))
+        .bind(&list)
+        .fetch_all(&mut **tx)
+        .await?;
+        let owners: HashMap<String, String> = rows.into_iter().collect();
+        let mut seen: HashMap<&str, usize> = HashMap::new();
+        for (n, key) in keys {
+            if let Some(other) = owners.get(key).filter(|o| **o != ids[n]) {
+                errors.push((
+                    n,
+                    uniqueness_error(
+                        "key".into(),
+                        "key_not_unique",
+                        format!("the key `{key}` belongs to {other}"),
+                        other.clone(),
+                    ),
+                ));
+            } else if let Some(first) = seen.insert(key, n) {
+                errors.push((
+                    n,
+                    uniqueness_error(
+                        "key".into(),
+                        "key_not_unique",
+                        format!("{} has the same key `{key}`", name(first)),
+                        entity(first),
+                    ),
+                ));
+            }
         }
     }
     Ok(errors)
 }
 
-/// Adds the revision and rebuilds the derived rows of an entity. The caller
-/// finishes with [`append_outbox`].
-#[allow(clippy::too_many_arguments)]
+/// An entity whose row the transaction has just written.
+pub(crate) struct WrittenEntity<'a> {
+    pub id: EntityId,
+    pub rev: u64,
+    pub doc: &'a EntityDoc,
+    pub comment: Option<&'a str>,
+    /// Put before error paths (`entities[3].` in a batch).
+    pub prefix: String,
+}
+
+/// [`write_all_derived`] for one entity.
 async fn write_derived(
     tx: &mut Transaction<'_, Postgres>,
     id: EntityId,
     rev: u64,
     doc: &EntityDoc,
-    doc_json: &serde_json::Value,
     actor: &Actor,
     comment: Option<&str>,
     replace: bool,
 ) -> Result<(), ApiError> {
-    let id_str = id.to_string();
+    let written = WrittenEntity {
+        id,
+        rev,
+        doc,
+        comment,
+        prefix: String::new(),
+    };
+    write_all_derived(tx, &[written], actor, replace).await
+}
+
+/// Adds the revisions and rebuilds the derived rows of entities whose rows
+/// are already written; the number of queries does not depend on how many
+/// there are. The caller finishes with [`append_outbox`].
+pub(crate) async fn write_all_derived(
+    tx: &mut Transaction<'_, Postgres>,
+    entities: &[WrittenEntity<'_>],
+    actor: &Actor,
+    replace: bool,
+) -> Result<(), ApiError> {
+    let ids: Vec<String> = entities.iter().map(|e| e.id.to_string()).collect();
+    let comments: Vec<Option<&str>> = entities.iter().map(|e| e.comment).collect();
+    let revs: Vec<i64> = entities.iter().map(|e| e.rev as i64).collect();
     sqlx::query(
-        "INSERT INTO revision (entity_id, rev, doc, author, author_name, comment) VALUES ($1, $2, $3, $4, $5, $6)",
+        "INSERT INTO revision (entity_id, rev, doc, author, author_name, comment)
+         SELECT e.id, x.rev, e.doc, $4, $5, x.comment
+         FROM UNNEST($1::text[], $2::bigint[], $3::text[]) AS x(id, rev, comment)
+         JOIN entity e ON e.id = x.id",
     )
-    .bind(&id_str)
-    .bind(rev as i64)
-    .bind(doc_json)
+    .bind(&ids)
+    .bind(&revs)
+    .bind(&comments)
     .bind(&actor.id)
     .bind(&actor.name)
-    .bind(comment)
     .execute(&mut **tx)
     .await?;
 
-    // Key: added to the keys of this property or schema; former keys stay.
+    // Keys: added to the keys of the property or schema; former keys stay.
     // The check before validation covers the normal case; this one covers a
     // concurrent write that took the key in the meantime.
-    if let (Some(key), Some((table, column))) = (&doc.key, key_table(doc.kind)) {
+    for kind in [EntityKind::Property, EntityKind::Schema] {
+        let Some((table, column)) = key_table(kind) else {
+            continue;
+        };
+        let (mut keys, mut owners) = (Vec::new(), Vec::new());
+        for (e, id) in entities
+            .iter()
+            .zip(&ids)
+            .filter(|(e, _)| e.doc.kind == kind)
+        {
+            if let Some(key) = &e.doc.key {
+                keys.push(key.as_str());
+                owners.push(id.as_str());
+            }
+        }
+        if keys.is_empty() {
+            continue;
+        }
+        // In key order, so that concurrent writes cannot deadlock.
         sqlx::query(&format!(
-            "INSERT INTO {table} (key, {column}) VALUES ($1, $2) ON CONFLICT (key) DO NOTHING"
+            "INSERT INTO {table} (key, {column})
+             SELECT * FROM UNNEST($1::text[], $2::text[]) AS x(key, id) ORDER BY key
+             ON CONFLICT (key) DO NOTHING"
         ))
-        .bind(key)
-        .bind(&id_str)
+        .bind(&keys)
+        .bind(&owners)
         .execute(&mut **tx)
         .await?;
-        let (owner,): (String,) =
-            sqlx::query_as(&format!("SELECT {column} FROM {table} WHERE key = $1"))
-                .bind(key)
-                .fetch_one(&mut **tx)
-                .await?;
-        if owner != id_str {
-            return Err(ApiError::violation(
-                "key",
-                "key_not_unique",
-                format!("the key `{key}` belongs to {owner}"),
-            ));
+        let rows: Vec<(String, String)> = sqlx::query_as(&format!(
+            "SELECT key, {column} FROM {table} WHERE key = ANY($1)"
+        ))
+        .bind(&keys)
+        .fetch_all(&mut **tx)
+        .await?;
+        let stored: HashMap<String, String> = rows.into_iter().collect();
+        for (e, id) in entities
+            .iter()
+            .zip(&ids)
+            .filter(|(e, _)| e.doc.kind == kind)
+        {
+            if let Some(key) = &e.doc.key
+                && let Some(owner) = stored.get(key).filter(|o| *o != id)
+            {
+                return Err(ApiError::violation(
+                    &format!("{}key", e.prefix),
+                    "key_not_unique",
+                    format!("the key `{key}` belongs to {owner}"),
+                ));
+            }
         }
     }
 
     if replace {
-        for table in ["term", "external_id", "search_value"] {
-            sqlx::query(&format!("DELETE FROM {table} WHERE entity_id = $1"))
-                .bind(&id_str)
+        for (table, column) in [
+            ("term", "entity_id"),
+            ("external_id", "entity_id"),
+            ("search_value", "entity_id"),
+            ("entity_link", "from_id"),
+        ] {
+            sqlx::query(&format!("DELETE FROM {table} WHERE {column} = ANY($1)"))
+                .bind(&ids)
                 .execute(&mut **tx)
                 .await?;
         }
-        sqlx::query("DELETE FROM entity_link WHERE from_id = $1")
-            .bind(&id_str)
-            .execute(&mut **tx)
-            .await?;
     }
 
     // term
+    let (mut owners, mut owner_kinds) = (Vec::new(), Vec::new());
     let (mut langs, mut kinds, mut values, mut norms) =
         (Vec::new(), Vec::new(), Vec::new(), Vec::new());
-    let mut push = |lang: &olobase_core::LangTag, kind: &str, value: &str| {
-        langs.push(lang.to_string());
-        kinds.push(kind.to_owned());
-        values.push(value.to_owned());
-        norms.push(normalize(value, lang));
-    };
-    for (l, v) in &doc.labels {
-        push(l, "label", v);
-    }
-    for (l, v) in &doc.descriptions {
-        push(l, "description", v);
-    }
-    for (l, vs) in &doc.aliases {
-        vs.iter().for_each(|v| push(l, "alias", v));
+    for (e, id) in entities.iter().zip(&ids) {
+        let mut push = |lang: &LangTag, kind: &'static str, value: &str| {
+            owners.push(id.as_str());
+            owner_kinds.push(kind_str(e.doc.kind));
+            langs.push(lang.to_string());
+            kinds.push(kind);
+            values.push(value.to_owned());
+            norms.push(normalize(value, lang));
+        };
+        for (l, v) in &e.doc.labels {
+            push(l, "label", v);
+        }
+        for (l, v) in &e.doc.descriptions {
+            push(l, "description", v);
+        }
+        for (l, vs) in &e.doc.aliases {
+            vs.iter().for_each(|v| push(l, "alias", v));
+        }
     }
     sqlx::query(
         "INSERT INTO term (entity_id, entity_kind, lang, kind, value, norm)
-         SELECT $1, $2, * FROM UNNEST($3::text[], $4::text[], $5::text[], $6::text[])",
+         SELECT * FROM UNNEST($1::text[], $2::text[], $3::text[], $4::text[], $5::text[], $6::text[])",
     )
-    .bind(&id_str)
-    .bind(kind_str(doc.kind))
+    .bind(&owners)
+    .bind(&owner_kinds)
     .bind(&langs)
     .bind(&kinds)
     .bind(&values)
@@ -1425,64 +1627,77 @@ async fn write_derived(
     .map_err(map_constraint)?;
 
     // entity_link: every referenced entity, property keys included.
-    let links: Vec<String> = referenced_ids(doc)
-        .all()
-        .iter()
-        .map(ToString::to_string)
-        .collect();
-    sqlx::query("INSERT INTO entity_link (from_id, to_id) SELECT $1, UNNEST($2::text[])")
-        .bind(&id_str)
-        .bind(&links)
-        .execute(&mut **tx)
-        .await
-        .map_err(map_constraint)?;
+    let (mut from, mut to) = (Vec::new(), Vec::new());
+    for (e, id) in entities.iter().zip(&ids) {
+        for target in referenced_ids(e.doc).all() {
+            from.push(id.as_str());
+            to.push(target.to_string());
+        }
+    }
+    sqlx::query(
+        "INSERT INTO entity_link (from_id, to_id) SELECT * FROM UNNEST($1::text[], $2::text[])",
+    )
+    .bind(&from)
+    .bind(&to)
+    .execute(&mut **tx)
+    .await
+    .map_err(map_constraint)?;
 
     // external_id: main values of non-deprecated statements.
-    let (mut props, mut ext_values) = (Vec::new(), Vec::new());
-    for (property, statements) in &doc.statements {
-        for s in statements.iter().filter(|s| s.rank != Rank::Deprecated) {
-            if let Some(Value::ExternalId { value }) = s.value.value() {
-                props.push(property.to_string());
-                ext_values.push(value.clone());
+    let (mut owners, mut props, mut ext_values) = (Vec::new(), Vec::new(), Vec::new());
+    for (e, id) in entities.iter().zip(&ids) {
+        for (property, statements) in &e.doc.statements {
+            for s in statements.iter().filter(|s| s.rank != Rank::Deprecated) {
+                if let Some(Value::ExternalId { value }) = s.value.value() {
+                    owners.push(id.as_str());
+                    props.push(property.to_string());
+                    ext_values.push(value.as_str());
+                }
             }
         }
     }
     sqlx::query(
         "INSERT INTO external_id (entity_id, property, value)
-         SELECT DISTINCT $1, * FROM UNNEST($2::text[], $3::text[])",
+         SELECT DISTINCT * FROM UNNEST($1::text[], $2::text[], $3::text[])",
     )
-    .bind(&id_str)
+    .bind(&owners)
     .bind(&props)
     .bind(&ext_values)
     .execute(&mut **tx)
     .await?;
 
-    insert_search_values(&mut **tx, &id_str, doc).await?;
+    let docs = entities
+        .iter()
+        .zip(&ids)
+        .map(|(e, id)| (id.as_str(), e.doc));
+    insert_search_values(&mut **tx, docs).await?;
     Ok(())
 }
 
-/// `search_value` rows of an entity (none deleted first).
-async fn insert_search_values<'e>(
+/// `search_value` rows of entities (none deleted first).
+async fn insert_search_values<'e, 'd>(
     db: impl sqlx::PgExecutor<'e>,
-    id: &str,
-    doc: &EntityDoc,
+    docs: impl Iterator<Item = (&'d str, &'d EntityDoc)>,
 ) -> Result<(), sqlx::Error> {
-    let values = olobase_core::search_values(doc);
-    if values.is_empty() {
+    let (mut ids, mut props, mut langs) = (Vec::new(), Vec::new(), Vec::new());
+    let (mut texts, mut norms) = (Vec::new(), Vec::new());
+    for (id, doc) in docs {
+        for v in olobase_core::search_values(doc) {
+            ids.push(id);
+            props.push(v.property.to_string());
+            langs.push(v.lang.as_ref().map(ToString::to_string));
+            texts.push(v.text.to_string());
+            norms.push(v.norm.to_string());
+        }
+    }
+    if ids.is_empty() {
         return Ok(());
     }
-    let props: Vec<String> = values.iter().map(|v| v.property.to_string()).collect();
-    let langs: Vec<Option<String>> = values
-        .iter()
-        .map(|v| v.lang.as_ref().map(ToString::to_string))
-        .collect();
-    let texts: Vec<&str> = values.iter().map(|v| v.text.as_str()).collect();
-    let norms: Vec<&str> = values.iter().map(|v| v.norm.as_str()).collect();
     sqlx::query(
         "INSERT INTO search_value (entity_id, property, lang, value, norm)
-         SELECT $1, * FROM UNNEST($2::text[], $3::text[], $4::text[], $5::text[])",
+         SELECT * FROM UNNEST($1::text[], $2::text[], $3::text[], $4::text[], $5::text[])",
     )
-    .bind(id)
+    .bind(&ids)
     .bind(&props)
     .bind(&langs)
     .bind(&texts)
@@ -1512,8 +1727,9 @@ pub async fn run_pending_jobs(pool: &PgPool) -> Result<(), sqlx::Error> {
         sqlx::query_as("SELECT id, doc FROM entity WHERE NOT deleted")
             .fetch_all(&mut *tx)
             .await?;
-    for (id, doc) in &rows {
-        insert_search_values(&mut *tx, id, doc).await?;
+    for chunk in rows.chunks(1000) {
+        let docs = chunk.iter().map(|(id, doc)| (id.as_str(), &doc.0));
+        insert_search_values(&mut *tx, docs).await?;
     }
     sqlx::query("DELETE FROM pending_job WHERE name = 'search_value'")
         .execute(&mut *tx)
@@ -1531,18 +1747,14 @@ pub async fn run_pending_jobs(pool: &PgPool) -> Result<(), sqlx::Error> {
 /// larger one (the sync worker would otherwise skip it for good). Waiting for
 /// another row lock while holding it could deadlock with a writer that has
 /// that row and waits here.
-async fn append_outbox(
+pub(crate) async fn append_outbox(
     tx: &mut Transaction<'_, Postgres>,
     written: &[(EntityId, u64)],
 ) -> Result<(), ApiError> {
     let ids: Vec<String> = written.iter().map(|(id, _)| id.to_string()).collect();
     let revs: Vec<i64> = written.iter().map(|(_, rev)| *rev as i64).collect();
     // Properties and schemas are cached by every server copy.
-    let properties: Vec<String> = written
-        .iter()
-        .filter(|(id, _)| id.kind() != EntityKind::Item)
-        .map(|(id, _)| id.to_string())
-        .collect();
+    let cached = written.iter().any(|(id, _)| id.kind() != EntityKind::Item);
     sqlx::query("SELECT pg_advisory_xact_lock($1)")
         .bind(OUTBOX_LOCK)
         .execute(&mut **tx)
@@ -1555,10 +1767,11 @@ async fn append_outbox(
     .bind(&revs)
     .execute(&mut **tx)
     .await?;
-    for (channel, ids) in [(crate::sync::CHANNEL, &ids), (CHANNEL, &properties)] {
-        sqlx::query("SELECT pg_notify($1, id) FROM UNNEST($2::text[]) AS x(id)")
+    // One notification per channel, however many entities: it only says that
+    // there is something new.
+    for channel in std::iter::once(crate::sync::CHANNEL).chain(cached.then_some(CHANNEL)) {
+        sqlx::query("SELECT pg_notify($1, '')")
             .bind(channel)
-            .bind(ids)
             .execute(&mut **tx)
             .await?;
     }
@@ -1569,7 +1782,7 @@ async fn append_outbox(
 // Helpers
 // ---------------------------------------------------------------------------
 
-fn assign_statement_ids(doc: &mut EntityDoc) {
+pub(crate) fn assign_statement_ids(doc: &mut EntityDoc) {
     for statements in doc.statements.values_mut() {
         for s in statements.iter_mut().filter(|s| s.id.is_none()) {
             s.id = Some(StatementId(Uuid::new_v4()));
@@ -1577,14 +1790,14 @@ fn assign_statement_ids(doc: &mut EntityDoc) {
     }
 }
 
-fn statement_index(doc: &EntityDoc) -> HashMap<StatementId, PropertyId> {
+pub(crate) fn statement_index(doc: &EntityDoc) -> HashMap<StatementId, PropertyId> {
     doc.statements
         .iter()
         .flat_map(|(p, ss)| ss.iter().filter_map(move |s| s.id.map(|id| (id, *p))))
         .collect()
 }
 
-fn check_comment(comment: &Option<String>) -> Result<(), ApiError> {
+pub(crate) fn check_comment(comment: &Option<String>) -> Result<(), ApiError> {
     match comment {
         Some(c) if c.chars().count() > MAX_COMMENT_LEN => Err(ApiError::violation(
             "comment",
@@ -1595,7 +1808,7 @@ fn check_comment(comment: &Option<String>) -> Result<(), ApiError> {
     }
 }
 
-fn immutable_error(path: &str, message: &str) -> ValidationError {
+pub(crate) fn immutable_error(path: &str, message: &str) -> ValidationError {
     ValidationError {
         path: path.into(),
         statement_id: None,
@@ -1622,7 +1835,7 @@ fn uniqueness_error(
 
 /// Constraint violations that can only happen in a race between validation and
 /// commit (a target deleted, a label taken) become 422, not 500.
-fn map_constraint(e: sqlx::Error) -> ApiError {
+pub(crate) fn map_constraint(e: sqlx::Error) -> ApiError {
     if let sqlx::Error::Database(db) = &e {
         match db.constraint() {
             Some("entity_link_to_id_fkey") => {
@@ -1645,7 +1858,16 @@ fn map_constraint(e: sqlx::Error) -> ApiError {
     e.into()
 }
 
-fn kind_str(kind: EntityKind) -> &'static str {
+/// The sequence that numbers entities of this kind, and their ID prefix.
+pub(crate) fn id_sequence(kind: EntityKind) -> (&'static str, &'static str) {
+    match kind {
+        EntityKind::Item => ("item_id_seq", "E"),
+        EntityKind::Property => ("property_id_seq", "P"),
+        EntityKind::Schema => ("schema_id_seq", "S"),
+    }
+}
+
+pub(crate) fn kind_str(kind: EntityKind) -> &'static str {
     match kind {
         EntityKind::Item => "item",
         EntityKind::Property => "property",

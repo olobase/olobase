@@ -67,12 +67,28 @@ pub enum ApiError {
         /// Merged so far; our side in each conflicting part.
         merged: Box<olobase_core::EntityDoc>,
     },
+    /// 409: updates in a batch that could not be merged.
+    #[error("{} of the batch changed since their base revision and could not be merged", entities(.0.len()))]
+    BatchConflict(Vec<EntryConflict>),
+    /// 413: the request body is larger than the server reads.
+    #[error("{0}")]
+    TooLarge(String),
     /// 409: a concurrent write created the same new property key. The API
     /// retries, so clients see this only if it keeps happening.
     #[error("the property key `{0}` was created by another write; try again")]
     KeyConflict(String),
     #[error("internal error")]
     Internal(#[from] InternalError),
+}
+
+/// One update of a batch that conflicts with the current revision.
+#[derive(Debug, serde::Serialize)]
+pub struct EntryConflict {
+    /// Position in the request's `entities`.
+    pub index: usize,
+    pub id: olobase_core::EntityId,
+    pub current_rev: u64,
+    pub conflicts: Vec<olobase_core::Conflict>,
 }
 
 /// Errors that are logged but not shown to clients.
@@ -192,6 +208,14 @@ impl IntoResponse for ApiError {
                 json!({ "code": "edit_conflict", "message": message, "current_rev": current_rev,
                         "conflicts": conflicts, "merged": merged }),
             ),
+            ApiError::BatchConflict(entries) => (
+                StatusCode::CONFLICT,
+                json!({ "code": "edit_conflict", "message": message, "entries": entries }),
+            ),
+            ApiError::TooLarge(_) => (
+                StatusCode::PAYLOAD_TOO_LARGE,
+                json!({ "code": "too_large", "message": message }),
+            ),
             ApiError::KeyConflict(_) => (
                 StatusCode::CONFLICT,
                 json!({ "code": "key_conflict", "message": message }),
@@ -214,6 +238,14 @@ fn parts(n: usize) -> String {
         "1 part was".into()
     } else {
         format!("{n} parts were")
+    }
+}
+
+fn entities(n: usize) -> String {
+    if n == 1 {
+        "1 entity".into()
+    } else {
+        format!("{n} entities")
     }
 }
 

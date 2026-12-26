@@ -49,6 +49,9 @@ pub struct NewProperty {
     /// Where the request first used the key, for error messages.
     #[serde(skip)]
     pub path: String,
+    /// The document that first used it (index in a batch).
+    #[serde(skip)]
+    pub used_by: usize,
 }
 
 /// Property names of a request, resolved.
@@ -62,6 +65,7 @@ pub struct ResolvedKeys {
 /// Where a name was first used, and the datatype of the first value under it.
 struct Usage {
     path: String,
+    doc: usize,
     datatype: Option<Datatype>,
 }
 
@@ -182,29 +186,54 @@ pub async fn resolve(
     doc: &mut Map<String, Value>,
     on_unknown: OnUnknown,
 ) -> Result<ResolvedKeys, ApiError> {
+    let docs = std::slice::from_mut(doc);
+    let (mut written, new) = resolve_all(pool, catalog, docs, &HashMap::new(), on_unknown, |_| {
+        String::new()
+    })
+    .await?;
+    Ok(ResolvedKeys {
+        written: written.pop().unwrap_or_default(),
+        new,
+    })
+}
+
+/// [`resolve`] for several documents of one write, with the same number of
+/// queries. `declared` holds the keys the write itself gives to properties;
+/// `prefix` is put before the paths of a document's errors.
+pub async fn resolve_all(
+    pool: &PgPool,
+    catalog: &Catalog,
+    docs: &mut [Map<String, Value>],
+    declared: &HashMap<String, PropertyId>,
+    on_unknown: OnUnknown,
+    prefix: impl Fn(usize) -> String,
+) -> Result<(Vec<WrittenKeys>, Vec<NewProperty>), ApiError> {
     // 1. Collect every name that is not an ID.
     let mut wanted: BTreeMap<String, Usage> = BTreeMap::new();
-    visit_property_maps(doc, &mut |prefix, map| {
-        for (name, list) in map.iter().filter(|(k, _)| !is_id(k)) {
-            let usage = wanted.entry(name.clone()).or_insert_with(|| Usage {
-                path: format!("{prefix}.{name}"),
-                datatype: None,
-            });
-            usage.datatype = usage.datatype.or_else(|| first_datatype(prefix, list));
-        }
-    });
-    visit_schema_names(doc, &mut |path, name, datatype| {
-        if is_id(name) {
-            return;
-        }
-        let usage = wanted.entry(name.clone()).or_insert_with(|| Usage {
-            path: path.to_owned(),
-            datatype: None,
+    for (n, doc) in docs.iter_mut().enumerate() {
+        let mut want = |path: &dyn Fn() -> String, name: &str, datatype: Option<Datatype>| {
+            if is_id(name) {
+                return;
+            }
+            if let Some(usage) = wanted.get_mut(name) {
+                usage.datatype = usage.datatype.or(datatype);
+                return;
+            }
+            let usage = Usage {
+                path: format!("{}{}", prefix(n), path()),
+                doc: n,
+                datatype,
+            };
+            wanted.insert(name.to_owned(), usage);
+        };
+        visit_property_maps(doc, &mut |at, map| {
+            for (name, list) in map.iter() {
+                want(&|| format!("{at}.{name}"), name, first_datatype(at, list));
+            }
         });
-        usage.datatype = usage.datatype.or(datatype);
-    });
-    if wanted.is_empty() {
-        return Ok(ResolvedKeys::default());
+        visit_schema_names(doc, &mut |path, name, datatype| {
+            want(&|| path.to_owned(), name, datatype);
+        });
     }
 
     // 2. Resolve them: the cache first, then one query for the rest (a key
@@ -212,6 +241,10 @@ pub async fn resolve(
     let mut resolved: HashMap<String, PropertyId> = HashMap::new();
     let mut missing = Vec::new();
     for k in wanted.keys() {
+        if let Some(id) = declared.get(k) {
+            resolved.insert(k.clone(), *id);
+            continue;
+        }
         match catalog.resolve_key(k) {
             Some(id) => {
                 resolved.insert(k.clone(), id);
@@ -268,44 +301,49 @@ pub async fn resolve(
             key,
             datatype,
             path: usage.path,
+            used_by: usage.doc,
         })
         .collect();
     resolved.extend(new.iter().map(|p| (p.key.clone(), p.id)));
 
     // 4. Rewrite.
-    let mut written = WrittenKeys::default();
-    visit_property_maps(doc, &mut |prefix, map| {
-        let old = std::mem::take(map);
-        let mut seen: HashMap<String, String> = HashMap::new();
-        for (name, value) in old {
-            let id = if is_id(&name) {
-                name.clone()
-            } else if let Some(id) = resolved.get(&name) {
-                written.0.insert(*id, name.clone());
-                id.to_string()
-            } else {
-                continue; // reported in step 3
-            };
-            if let Some(first) = seen.get(&id) {
-                errors.push(violation(
-                    format!("{prefix}.{name}"),
-                    "duplicate_property",
-                    format!("`{name}` and `{first}` name the same property ({id})"),
-                ));
-                continue;
+    let mut all_written = Vec::with_capacity(docs.len());
+    for (n, doc) in docs.iter_mut().enumerate() {
+        let mut written = WrittenKeys::default();
+        visit_property_maps(doc, &mut |at, map| {
+            let old = std::mem::take(map);
+            let mut seen: HashMap<String, String> = HashMap::new();
+            for (name, value) in old {
+                let id = if is_id(&name) {
+                    name.clone()
+                } else if let Some(id) = resolved.get(&name) {
+                    written.0.insert(*id, name.clone());
+                    id.to_string()
+                } else {
+                    continue; // reported in step 3
+                };
+                if let Some(first) = seen.get(&id) {
+                    errors.push(violation(
+                        format!("{}{at}.{name}", prefix(n)),
+                        "duplicate_property",
+                        format!("`{name}` and `{first}` name the same property ({id})"),
+                    ));
+                    continue;
+                }
+                seen.insert(id.clone(), name);
+                map.insert(id, value);
             }
-            seen.insert(id.clone(), name);
-            map.insert(id, value);
-        }
-    });
-    visit_schema_names(doc, &mut |_, name, _| {
-        if let Some(id) = resolved.get(name.as_str()) {
-            written.0.insert(*id, name.clone());
-            *name = id.to_string();
-        }
-    });
+        });
+        visit_schema_names(doc, &mut |_, name, _| {
+            if let Some(id) = resolved.get(name.as_str()) {
+                written.0.insert(*id, name.clone());
+                *name = id.to_string();
+            }
+        });
+        all_written.push(written);
+    }
     if errors.is_empty() {
-        Ok(ResolvedKeys { written, new })
+        Ok((all_written, new))
     } else {
         Err(ApiError::Validation(errors))
     }
@@ -364,7 +402,7 @@ impl WrittenKeys {
         }
     }
 
-    fn rewrite_path(&self, path: &str) -> String {
+    pub fn rewrite_path(&self, path: &str) -> String {
         rename_path(path, |id| self.0.get(&id).cloned())
     }
 }

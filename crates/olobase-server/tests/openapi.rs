@@ -240,6 +240,36 @@ async fn responses_fit_the_document() {
         .await;
     fits(&spec, "post", "/validate", s, &b);
 
+    // A batch: dry run, written, refused, in conflict.
+    let batch = json!({"comment":"import","entities":[
+        {"id":"_:babbage","kind":"item","labels":{"en":"Babbage"},
+         "statements":{"instance_of":[{"value":{"type":"item","value":"E1"}}],
+                       "machine":[{"value":{"type":"string","value":"engine"}}]}},
+        {"kind":"item","statements":{"spouse":[{"value":{"type":"item","value":"_:babbage"}}]}}]});
+    for path in ["/entities/batch?dry_run=true", "/entities/batch"] {
+        let (s, b) = app.post(path, batch.clone()).await;
+        assert_eq!(s, StatusCode::OK, "{b}");
+        assert_ne!(b["warnings"], Value::Null, "{b}");
+        assert_ne!(b["created_properties"], Value::Null, "{b}");
+        fits(&spec, "post", "/entities/batch", s, &b);
+    }
+    for (entry, status) in [
+        (
+            json!({"kind":"item","labels":{"en":" x"}}),
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+        (
+            json!({"id":id,"base_rev":1,"kind":"item","labels":{"en":"Third"}}),
+            StatusCode::CONFLICT,
+        ),
+    ] {
+        let (s, b) = app
+            .post("/entities/batch", json!({ "entities": [entry] }))
+            .await;
+        assert_eq!(s, status, "{b}");
+        fits(&spec, "post", "/entities/batch", s, &b);
+    }
+
     // Admin endpoints with the admin's session.
     let (s, b) = app
         .post(

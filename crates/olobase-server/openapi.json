@@ -261,6 +261,117 @@
         }
       }
     },
+    "/entities/batch": {
+      "post": {
+        "tags": [
+          "Entities"
+        ],
+        "summary": "Create and update many entities",
+        "operationId": "writeBatch",
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "description": "Up to 10,000 entities and 64 MB in one transaction: all are written or none. An entry without `id`, or with a local ID (`_:name`), is created; one with an entity ID is updated and needs `base_rev` (or `rev`). A local ID stands for the new entity wherever the request expects an entity ID. Violation paths start with the entry: `entities[3].labels.en`.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/keys"
+          },
+          {
+            "name": "dry_run",
+            "in": "query",
+            "description": "Check everything, write nothing.",
+            "schema": {
+              "type": "boolean",
+              "default": false
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/BatchRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Written (or, with `dry_run`, valid).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BatchResult"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Error. `code`: `bad_request`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Error. `code`: `unauthorized`, `invalid_credentials`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Error. `code`: `membership_pending`, `member_suspended`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Error. `code`: `edit_conflict` (with `entries`), `key_conflict`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "Error. `code`: `too_large`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation failed. `code`: `validation_failed`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/entities/delete-all": {
       "post": {
         "tags": [
@@ -3339,6 +3450,13 @@
               "retry_after": {
                 "type": "integer",
                 "description": "With `too_many_attempts`: seconds."
+              },
+              "entries": {
+                "type": "array",
+                "items": {
+                  "$ref": "#/components/schemas/EntryConflict"
+                },
+                "description": "With `edit_conflict` of a batch, instead of `current_rev`, `conflicts` and `merged`."
               }
             },
             "required": [
@@ -4441,6 +4559,179 @@
           "callback_url",
           "server_sign_in",
           "secrets"
+        ],
+        "additionalProperties": false
+      },
+      "BatchEntry": {
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/EntityDoc"
+          },
+          {
+            "type": "object",
+            "properties": {
+              "base_rev": {
+                "type": "integer",
+                "minimum": 1,
+                "description": "Update: the revision the edit is based on. `rev` from a read counts too."
+              },
+              "rev": {
+                "type": "integer",
+                "description": "Accepted on update as `base_rev`."
+              },
+              "id": {
+                "type": "string",
+                "pattern": "^([EPS][1-9][0-9]*|_:.+)$",
+                "description": "Entity ID to update, or a local ID (`_:name`) for a new entity."
+              },
+              "comment": {
+                "type": "string",
+                "maxLength": 500,
+                "description": "Edit summary."
+              }
+            }
+          }
+        ],
+        "description": "One entity of a batch: a new one (no `id`, or a local ID) or an update (`id` and `base_rev`). Wherever the document holds an entity ID, the local ID of a new entity of the same batch may stand instead; the ID patterns do not show this."
+      },
+      "BatchRequest": {
+        "type": "object",
+        "properties": {
+          "comment": {
+            "type": "string",
+            "maxLength": 500,
+            "description": "Change comment of every entry without one of its own."
+          },
+          "entities": {
+            "type": "array",
+            "maxItems": 10000,
+            "items": {
+              "$ref": "#/components/schemas/BatchEntry"
+            }
+          }
+        },
+        "required": [
+          "entities"
+        ],
+        "additionalProperties": false
+      },
+      "BatchResult": {
+        "type": "object",
+        "properties": {
+          "dry_run": {
+            "type": "boolean"
+          },
+          "created": {
+            "type": "integer"
+          },
+          "updated": {
+            "type": "integer"
+          },
+          "unchanged": {
+            "type": "integer"
+          },
+          "entities": {
+            "type": "array",
+            "description": "In the order of the request.",
+            "items": {
+              "$ref": "#/components/schemas/BatchEntryResult"
+            }
+          },
+          "created_properties": {
+            "type": "array",
+            "description": "Properties created because the batch uses their keys.",
+            "items": {
+              "type": "object",
+              "properties": {
+                "id": {
+                  "$ref": "#/components/schemas/EntityId",
+                  "description": "Not in a dry run."
+                },
+                "key": {
+                  "type": "string"
+                },
+                "datatype": {
+                  "$ref": "#/components/schemas/Datatype"
+                }
+              },
+              "required": [
+                "key",
+                "datatype"
+              ],
+              "additionalProperties": false
+            }
+          },
+          "warnings": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Warning"
+            }
+          }
+        },
+        "required": [
+          "dry_run",
+          "created",
+          "updated",
+          "unchanged",
+          "entities"
+        ],
+        "additionalProperties": false
+      },
+      "BatchEntryResult": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "$ref": "#/components/schemas/EntityId",
+            "description": "Left out for new entities in a dry run."
+          },
+          "rev": {
+            "type": "integer",
+            "description": "Not in a dry run."
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "created",
+              "updated",
+              "unchanged"
+            ]
+          },
+          "local_id": {
+            "type": "string",
+            "description": "The local ID the entry was sent with."
+          }
+        },
+        "required": [
+          "status"
+        ],
+        "additionalProperties": false
+      },
+      "EntryConflict": {
+        "type": "object",
+        "description": "One update of a batch that conflicts with the current revision.",
+        "properties": {
+          "index": {
+            "type": "integer",
+            "description": "Position in `entities`, from 0."
+          },
+          "id": {
+            "$ref": "#/components/schemas/EntityId"
+          },
+          "current_rev": {
+            "type": "integer"
+          },
+          "conflicts": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Conflict"
+            }
+          }
+        },
+        "required": [
+          "index",
+          "id",
+          "current_rev",
+          "conflicts"
         ],
         "additionalProperties": false
       }

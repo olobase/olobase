@@ -4,7 +4,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use axum::body::Bytes;
-use axum::extract::{Path, Query, State};
+use axum::extract::rejection::BytesRejection;
+use axum::extract::{DefaultBodyLimit, Path, Query, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -19,6 +20,7 @@ use serde_json::json;
 
 use crate::AppState;
 use crate::auth::{Actor, AuthError};
+use crate::batch;
 use crate::error::ApiError;
 use crate::keys::{self, NewProperty, OnUnknown, ResolvedKeys};
 use crate::store::{self, NewProperties, WriteInput};
@@ -55,6 +57,10 @@ pub fn router(state: Arc<AppState>) -> Router {
             axum::routing::put(update_provider).delete(delete_provider),
         )
         .route("/entities", post(create).get(list))
+        .route(
+            "/entities/batch",
+            post(write_batch).layer(DefaultBodyLimit::max(batch::MAX_BODY)),
+        )
         .route("/entities/delete-all", post(delete_all))
         .route("/entities/{id}", get(read).put(update).delete(delete))
         .route("/entities/{id}/restore", post(restore))
@@ -91,7 +97,7 @@ struct WriteRequest {
     doc: EntityDoc,
 }
 
-fn parse_json<T: for<'de> Deserialize<'de>>(body: &Bytes) -> Result<T, ApiError> {
+pub(crate) fn parse_json<T: for<'de> Deserialize<'de>>(body: &Bytes) -> Result<T, ApiError> {
     serde_json::from_slice(body)
         .map_err(|e| ApiError::BadRequest(format!("invalid request body: {e}")))
 }
@@ -102,17 +108,20 @@ const RESPONSE_ONLY: [&str; 3] = ["referenced_labels", "created_properties", "wa
 
 /// Attempts of a write that lost a race for a new property key. Each retry
 /// finds the key that the other write created.
-const KEY_CONFLICT_ATTEMPTS: usize = 5;
+pub(crate) const KEY_CONFLICT_ATTEMPTS: usize = 5;
 
-/// Parses a write body and resolves property keys to IDs. The returned
-/// [`ResolvedKeys`] put the client's names back into error paths and list the
-/// properties to create.
-async fn parse_write(
-    state: &AppState,
-    body: &Bytes,
-    on_unknown: OnUnknown,
-) -> Result<(WriteRequest, ResolvedKeys), ApiError> {
-    let mut obj: serde_json::Map<String, serde_json::Value> = parse_json(body)?;
+/// The fields of a write body that are not part of the document.
+pub(crate) struct Envelope {
+    pub id: Option<String>,
+    pub base_rev: Option<u64>,
+    pub comment: Option<String>,
+}
+
+/// Takes the envelope out of a write body and drops [`RESPONSE_ONLY`]
+/// fields; the document remains.
+pub(crate) fn take_envelope(
+    obj: &mut serde_json::Map<String, serde_json::Value>,
+) -> Result<Envelope, ApiError> {
     fn take<T: for<'de> Deserialize<'de>>(
         obj: &mut serde_json::Map<String, serde_json::Value>,
         key: &str,
@@ -124,9 +133,9 @@ async fn parse_write(
                 .map_err(|e| ApiError::BadRequest(format!("invalid request body: `{key}`: {e}"))),
         }
     }
-    let id = take(&mut obj, "id")?;
-    let base_rev: Option<u64> = take(&mut obj, "base_rev")?;
-    let rev: Option<u64> = take(&mut obj, "rev")?;
+    let id: Option<String> = take(obj, "id")?;
+    let base_rev: Option<u64> = take(obj, "base_rev")?;
+    let rev: Option<u64> = take(obj, "rev")?;
     let base_rev = match (base_rev, rev) {
         (Some(b), Some(r)) if b != r => {
             return Err(ApiError::violation(
@@ -140,12 +149,42 @@ async fn parse_write(
     for field in RESPONSE_ONLY {
         obj.remove(field);
     }
-    let comment = take(&mut obj, "comment")?;
-    let on_unknown = if state.create_properties {
+    let comment = take(obj, "comment")?;
+    Ok(Envelope {
+        id,
+        base_rev,
+        comment,
+    })
+}
+
+/// `on_unknown`, unless the installation does not create properties.
+pub(crate) fn allowed(state: &AppState, on_unknown: OnUnknown) -> OnUnknown {
+    if state.create_properties {
         on_unknown
     } else {
         OnUnknown::Reject
-    };
+    }
+}
+
+/// Parses a write body and resolves property keys to IDs. The returned
+/// [`ResolvedKeys`] put the client's names back into error paths and list the
+/// properties to create.
+async fn parse_write(
+    state: &AppState,
+    body: &Bytes,
+    on_unknown: OnUnknown,
+) -> Result<(WriteRequest, ResolvedKeys), ApiError> {
+    let mut obj: serde_json::Map<String, serde_json::Value> = parse_json(body)?;
+    let Envelope {
+        id,
+        base_rev,
+        comment,
+    } = take_envelope(&mut obj)?;
+    let id = id
+        .map(|id| id.parse())
+        .transpose()
+        .map_err(|e| ApiError::BadRequest(format!("invalid request body: `id`: {e}")))?;
+    let on_unknown = allowed(state, on_unknown);
     let resolved = keys::resolve(&state.pool, &state.catalog, &mut obj, on_unknown).await?;
     let doc = serde_json::from_value(serde_json::Value::Object(obj))
         .map_err(|e| ApiError::BadRequest(format!("invalid request body: {e}")))?;
@@ -162,7 +201,7 @@ async fn parse_write(
 
 /// The language of labels made from keys: the first fallback language the
 /// installation accepts.
-fn key_label_lang(state: &AppState) -> LangTag {
+pub(crate) fn key_label_lang(state: &AppState) -> LangTag {
     let accepted = &state.validation.languages;
     state
         .fallback
@@ -1154,6 +1193,41 @@ async fn delete(
         state.catalog.reload(&state.pool).await?;
     }
     Ok(Json(json!({ "id": id, "rev": rev, "deleted": true })))
+}
+
+#[derive(Deserialize)]
+struct BatchParams {
+    #[serde(default = "yes")]
+    keys: bool,
+    /// Check everything, write nothing.
+    #[serde(default)]
+    dry_run: bool,
+}
+
+/// `POST /entities/batch`: creates and updates many entities in one
+/// transaction, all or none of them.
+async fn write_batch(
+    State(state): State<Arc<AppState>>,
+    Query(params): Query<BatchParams>,
+    headers: HeaderMap,
+    body: Result<Bytes, BytesRejection>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let actor = require_actor(&state, &headers)?;
+    let body = body.map_err(|e| {
+        if e.status() == StatusCode::PAYLOAD_TOO_LARGE {
+            ApiError::TooLarge(format!(
+                "the request body is larger than {} MB; split it into several batches",
+                batch::MAX_BODY / (1024 * 1024)
+            ))
+        } else {
+            ApiError::BadRequest(e.body_text())
+        }
+    })?;
+    let mut done = batch::write(&state, &actor, &body, params.dry_run).await?;
+    if params.keys {
+        keys::apply_paths(&mut done.warnings, &state.catalog);
+    }
+    Ok(Json(serde_json::to_value(done)?))
 }
 
 /// Body of `POST /entities/delete-all`.
