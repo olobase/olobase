@@ -142,6 +142,7 @@ async fn env() -> Option<Env> {
         // No worker in the app: the test drives `sync::pass` itself.
         qlever_token: None,
         sparql_timeout_secs: 30,
+        ai_hourly: 60,
         create_properties: true,
         type_property: "instance_of".into(),
         cors_origins: vec!["http://localhost:4200".into()],

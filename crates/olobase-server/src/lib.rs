@@ -3,6 +3,7 @@
 //! `main.rs` only reads the configuration and starts [`run`]; integration
 //! tests build the same app with [`build`].
 
+pub mod ai;
 pub mod api;
 pub mod api_tokens;
 pub mod auth;
@@ -72,8 +73,12 @@ pub struct AppState {
     /// Signs session tokens (admin, and sign-ins through the server); `None`
     /// without `OLOBASE_SESSION_SECRET`.
     pub sessions: Option<Arc<auth::Sessions>>,
-    /// Encrypts client secrets (`OLOBASE_SECRET_KEY`).
+    /// Encrypts client secrets and models' API keys (`OLOBASE_SECRET_KEY`).
     pub secret_box: Option<secret_box::SecretBox>,
+    /// Calls the language models that help with SPARQL.
+    pub ai: ai::AiClient,
+    /// `OLOBASE_AI_HOURLY`: requests to them per user.
+    pub ai_limit: ai::AiLimit,
     /// API keys managed by the admin.
     pub api_tokens: Arc<api_tokens::ApiTokens>,
     /// `OLOBASE_PUBLIC_URL`.
@@ -208,6 +213,8 @@ pub async fn build_with_pool(pool: PgPool, config: &Config) -> Result<axum::Rout
         sessions,
         api_tokens,
         secret_box: config.secret_key.as_deref().map(secret_box::SecretBox::new),
+        ai: ai::AiClient::default(),
+        ai_limit: ai::AiLimit::new(config.ai_hourly),
         public_url: config.public_url.clone(),
         cors_origins: config.cors_origins.clone(),
         pool,

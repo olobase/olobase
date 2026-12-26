@@ -294,6 +294,15 @@ async fn responses_fit_the_document() {
         .await;
     fits(&spec, "post", "/auth/login", s, &b);
     let token = b["token"].as_str().unwrap().to_owned();
+    // Stands in for a language model.
+    let answer = || async {
+        axum::Json(json!({ "choices": [{ "message": {
+            "content": "```sparql\nSELECT ?s WHERE { ?s obd:P1 obe:E99 }\n```\nFinds things." } }] }))
+    };
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let model_url = format!("http://{}", l.local_addr().unwrap());
+    let models = axum::Router::new().fallback(answer);
+    tokio::spawn(async move { axum::serve(l, models).await.unwrap() });
     // So that the lists are not empty. Disabled: the issuer is not fetched.
     for (path, body) in [
         ("/admin/api-tokens", json!({"name":"bot"})),
@@ -301,6 +310,11 @@ async fn responses_fit_the_document() {
             "/admin/oidc-providers",
             json!({"name":"Company account","issuer":"https://id.example.org","audience":"olobase",
                    "client_id":"olobase","enabled":false}),
+        ),
+        (
+            "/admin/ai-models",
+            json!({"name":"Local","api":"openai","base_url":model_url,"model":"m",
+                   "api_key":"sk-test-0123456789"}),
         ),
     ] {
         let r = app
@@ -328,6 +342,8 @@ async fn responses_fit_the_document() {
     for (path, doc_path) in [
         ("/auth/whoami", "/auth/whoami"),
         ("/admin/members", "/admin/members"),
+        ("/admin/ai-models", "/admin/ai-models"),
+        ("/ai/models", "/ai/models"),
         ("/admin/api-tokens", "/admin/api-tokens"),
         ("/admin/oidc-providers", "/admin/oidc-providers"),
     ] {
@@ -341,9 +357,19 @@ async fn responses_fit_the_document() {
         let s = r.status();
         let b: Value = r.json().await.unwrap();
         fits(&spec, "get", doc_path, s, &b);
-        for list in ["members", "tokens", "providers"] {
+        for list in ["members", "tokens", "providers", "models"] {
             assert_ne!(b[list], json!([]), "{path}: nothing to check");
         }
+    }
+
+    for (body, status) in [
+        (json!({"task":"write","question":"things"}), StatusCode::OK),
+        (json!({"task":"explain","query":"ASK {}"}), StatusCode::OK),
+        (json!({"task":"write"}), StatusCode::BAD_REQUEST),
+    ] {
+        let (s, b) = app.post("/ai/sparql", body).await;
+        assert_eq!(s, status, "{b}");
+        fits(&spec, "post", "/ai/sparql", s, &b);
     }
 
     // Refused: another entity links to it.

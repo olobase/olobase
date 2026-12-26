@@ -236,6 +236,7 @@ async fn start(
             name: "Site admin".into(),
             login_limits: Default::default(),
         }),
+        ai_hourly: 5,
         public_url: None,
         secret_key: Some("test-secret-key-0123456789abcdef0123".into()),
         search: search(&name),

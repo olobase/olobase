@@ -19,6 +19,7 @@ use serde::Deserialize;
 use serde_json::json;
 
 use crate::AppState;
+use crate::ai;
 use crate::auth::{Actor, AuthError};
 use crate::batch;
 use crate::error::ApiError;
@@ -51,6 +52,15 @@ pub fn router(state: Arc<AppState>) -> Router {
             "/admin/api-tokens/{id}",
             axum::routing::delete(delete_api_token),
         )
+        .route(
+            "/admin/ai-models",
+            get(ai::list_models).post(ai::create_model),
+        )
+        .route("/admin/ai-models/test", post(ai::test_model))
+        .route(
+            "/admin/ai-models/{id}",
+            axum::routing::put(ai::update_model).delete(ai::delete_model),
+        )
         .route("/admin/oidc-providers/test", post(test_provider))
         .route(
             "/admin/oidc-providers/{id}",
@@ -77,6 +87,8 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/sparql/prefixes", get(sparql_prefixes))
         .route("/sparql/model", get(sparql_model))
         .route("/labels", get(labels))
+        .route("/ai/models", get(ai::models))
+        .route("/ai/sparql", post(ai::sparql))
         .with_state(state)
 }
 
@@ -217,7 +229,7 @@ fn parse_id(s: &str) -> Result<EntityId, ApiError> {
     s.parse().map_err(|_| ApiError::NotFound(s.to_owned()))
 }
 
-fn require_actor(state: &AppState, headers: &HeaderMap) -> Result<Actor, ApiError> {
+pub(crate) fn require_actor(state: &AppState, headers: &HeaderMap) -> Result<Actor, ApiError> {
     match state.auth.authenticate(headers) {
         Ok(Some(actor)) => Ok(actor),
         Ok(None) => Err(ApiError::Unauthorized),
@@ -304,7 +316,7 @@ async fn whoami(
 
 /// The built-in admin, or an error: managing sign-in providers is theirs
 /// alone, since whoever adds a provider decides who can write.
-fn require_admin(state: &AppState, headers: &HeaderMap) -> Result<Actor, ApiError> {
+pub(crate) fn require_admin(state: &AppState, headers: &HeaderMap) -> Result<Actor, ApiError> {
     let actor = require_actor(state, headers)?;
     if is_admin(state, &actor) {
         Ok(actor)
@@ -1627,7 +1639,7 @@ async fn sparql_model(
 }
 
 /// One label per entity, chosen along `chain`: `{ "E5": { "lang", "value" } }`.
-async fn labels_in(
+pub(crate) async fn labels_in(
     state: &AppState,
     ids: &[String],
     chain: &[LangTag],
@@ -2023,7 +2035,10 @@ fn parse_limit(limit: Option<i64>) -> Result<i64, ApiError> {
 }
 
 /// `?lang=` along the fallback chain, or the installation's chain.
-fn lang_chain(state: &AppState, lang: &Option<String>) -> Result<Vec<LangTag>, ApiError> {
+pub(crate) fn lang_chain(
+    state: &AppState,
+    lang: &Option<String>,
+) -> Result<Vec<LangTag>, ApiError> {
     let lang: Option<LangTag> = parse_langs(lang)?.and_then(|v| v.into_iter().next());
     Ok(match &lang {
         Some(l) => fallback_chain(l, &state.fallback),

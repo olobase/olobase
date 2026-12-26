@@ -1,0 +1,1368 @@
+//! Help with SPARQL from a language model: writes a query from a question,
+//! corrects one, or explains it (API reference: ai).
+//!
+//! The admin sets the models up; their API keys are encrypted in the
+//! database and never leave the server again. The model gets the RDF
+//! vocabulary, the properties and schemas, and the entities it asks for by
+//! name, not the data. What it writes is only text for the user to look at:
+//! `/sparql` stays read-only and nothing is run on the user's behalf except
+//! a check that the query engine accepts the query.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use axum::Json;
+use axum::body::Bytes;
+use axum::extract::{Path, State};
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
+use olobase_core::{EntityId, LangTag, PropertyId, ValidationError};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use uuid::Uuid;
+
+use crate::AppState;
+use crate::api::{labels_in, lang_chain, parse_json, require_actor, require_admin};
+use crate::error::ApiError;
+
+// ---------------------------------------------------------------------------
+// Model providers
+// ---------------------------------------------------------------------------
+
+/// How long a model may take for one answer.
+const MODEL_TIMEOUT: Duration = Duration::from_secs(120);
+/// Room for the answer, including what a model thinks before it.
+const MAX_TOKENS: u32 = 16_000;
+/// The Anthropic API version this code is written for.
+const ANTHROPIC_VERSION: &str = "2026-10-21";
+
+#[derive(Debug, Clone, sqlx::FromRow, Serialize)]
+pub struct AiModel {
+    pub id: Uuid,
+    pub name: String,
+    pub api: String,
+    pub base_url: String,
+    pub model: String,
+    #[serde(skip)]
+    pub api_key: Option<Vec<u8>>,
+    pub key_hint: Option<String>,
+    pub enabled: bool,
+    pub is_default: bool,
+}
+
+/// One message of the exchange with a model.
+struct Turn {
+    /// `user` or `assistant`.
+    role: &'static str,
+    text: String,
+}
+
+#[derive(Debug, Default, Clone, Copy, Serialize)]
+struct Usage {
+    input_tokens: u64,
+    output_tokens: u64,
+}
+
+#[derive(Debug, thiserror::Error)]
+enum ModelError {
+    #[error("the model provider cannot be reached: {0}")]
+    Unreachable(String),
+    #[error("the model provider answered {status}: {message}")]
+    Status { status: u16, message: String },
+    #[error("the model declined to answer")]
+    Refused,
+    #[error("the model's answer was cut off because it became too long")]
+    CutOff,
+    #[error("the model gave an empty answer")]
+    Empty,
+}
+
+impl ModelError {
+    /// For users who are not admins: what they can do, without the
+    /// provider's own words (they may be about the account or the key).
+    fn public(&self) -> ApiError {
+        let message = match self {
+            ModelError::Unreachable(_) => "the model provider cannot be reached".to_owned(),
+            ModelError::Status { status, .. } => match status {
+                401 | 403 => {
+                    "the model provider refused this server's API key; tell an admin".into()
+                }
+                402 => "the account at the model provider has no credit left; tell an admin".into(),
+                404 => "the model provider does not know this model; tell an admin".into(),
+                429 | 529 => {
+                    "the model provider is busy or its limit is reached; try again later".into()
+                }
+                _ => format!("the model provider answered with an error ({status})"),
+            },
+            other => other.to_string(),
+        };
+        ApiError::Model(message)
+    }
+}
+
+/// Calls models over HTTP.
+pub struct AiClient {
+    http: reqwest::Client,
+}
+
+impl Default for AiClient {
+    fn default() -> Self {
+        AiClient {
+            http: reqwest::Client::builder()
+                .connect_timeout(Duration::from_secs(10))
+                .timeout(MODEL_TIMEOUT)
+                // A redirect must not carry the key to another address.
+                .redirect(reqwest::redirect::Policy::none())
+                .build()
+                .expect("HTTP client"),
+        }
+    }
+}
+
+impl AiClient {
+    async fn ask(
+        &self,
+        m: &AiModel,
+        key: Option<&str>,
+        system: &str,
+        turns: &[Turn],
+    ) -> Result<(String, Usage), ModelError> {
+        let messages: Vec<Value> = turns
+            .iter()
+            .map(|t| json!({ "role": t.role, "content": t.text }))
+            .collect();
+        let request = if m.api == "anthropic" {
+            let mut r = self
+                .http
+                .post(format!("{}/v1/messages", m.base_url))
+                .header("anthropic-version", ANTHROPIC_VERSION)
+                .json(&json!({
+                    "model": m.model,
+                    "max_tokens": MAX_TOKENS,
+                    // The same for every question in a language: read from
+                    // the provider's cache when asked again soon.
+                    "system": [{ "type": "text", "text": system,
+                                 "cache_control": { "type": "ephemeral" } }],
+                    "messages": messages,
+                }));
+            if let Some(k) = key {
+                r = r.header("x-api-key", k);
+            }
+            r
+        } else {
+            let mut all = vec![json!({ "role": "system", "content": system })];
+            all.extend(messages);
+            // No token limit: servers disagree on the parameter's name.
+            let mut r = self
+                .http
+                .post(format!("{}/chat/completions", m.base_url))
+                .json(&json!({ "model": m.model, "messages": all }));
+            if let Some(k) = key {
+                r = r.bearer_auth(k);
+            }
+            r
+        };
+        let unreachable = |e: reqwest::Error| {
+            ModelError::Unreachable(if e.is_timeout() {
+                format!("no answer within {} seconds", MODEL_TIMEOUT.as_secs())
+            } else {
+                source_message(&e)
+            })
+        };
+        let res = request.send().await.map_err(unreachable)?;
+        let status = res.status();
+        let body = res.bytes().await.map_err(unreachable)?;
+        let v: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+        if !status.is_success() {
+            let mut message = provider_message(&v)
+                .unwrap_or_else(|| String::from_utf8_lossy(&body).chars().take(300).collect());
+            // Some providers repeat the key they got.
+            if let Some(k) = key {
+                message = message.replace(k, "…");
+            }
+            return Err(ModelError::Status {
+                status: status.as_u16(),
+                message,
+            });
+        }
+        if m.api == "anthropic" {
+            read_anthropic(&v)
+        } else {
+            read_openai(&v)
+        }
+    }
+}
+
+/// The innermost cause: "connection refused" rather than "error sending request".
+fn source_message(e: &reqwest::Error) -> String {
+    let mut cause: &dyn std::error::Error = e;
+    while let Some(next) = cause.source() {
+        cause = next;
+    }
+    cause.to_string()
+}
+
+fn provider_message(v: &Value) -> Option<String> {
+    let e = &v["error"];
+    e["message"]
+        .as_str()
+        .or(e.as_str())
+        .or(v["message"].as_str())
+        .map(str::to_owned)
+}
+
+fn read_anthropic(v: &Value) -> Result<(String, Usage), ModelError> {
+    let u = &v["usage"];
+    let count = |k: &str| u[k].as_u64().unwrap_or(0);
+    let usage = Usage {
+        input_tokens: count("input_tokens")
+            + count("cache_read_input_tokens")
+            + count("cache_creation_input_tokens"),
+        output_tokens: count("output_tokens"),
+    };
+    match v["stop_reason"].as_str() {
+        Some("refusal") => return Err(ModelError::Refused),
+        Some("max_tokens") => return Err(ModelError::CutOff),
+        _ => {}
+    }
+    let text: String = v["content"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|b| b["type"] == "text")
+        .filter_map(|b| b["text"].as_str())
+        .collect();
+    finished(text, usage)
+}
+
+fn read_openai(v: &Value) -> Result<(String, Usage), ModelError> {
+    let usage = Usage {
+        input_tokens: v["usage"]["prompt_tokens"].as_u64().unwrap_or(0),
+        output_tokens: v["usage"]["completion_tokens"].as_u64().unwrap_or(0),
+    };
+    let choice = &v["choices"][0];
+    match choice["finish_reason"].as_str() {
+        Some("length") => return Err(ModelError::CutOff),
+        Some("content_filter") => return Err(ModelError::Refused),
+        _ => {}
+    }
+    let text = choice["message"]["content"].as_str().unwrap_or_default();
+    // Some open models write their reasoning into the answer.
+    let text = match text.split_once("</think>") {
+        Some((_, answer)) => answer,
+        None => text,
+    };
+    finished(text.to_owned(), usage)
+}
+
+fn finished(text: String, usage: Usage) -> Result<(String, Usage), ModelError> {
+    if text.trim().is_empty() {
+        Err(ModelError::Empty)
+    } else {
+        Ok((text, usage))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Limit per user
+// ---------------------------------------------------------------------------
+
+/// Counts each user's requests of the last hour: every one costs money.
+/// Per server process, like the login throttle.
+pub struct AiLimit {
+    per_hour: usize,
+    users: Mutex<HashMap<String, VecDeque<Instant>>>,
+}
+
+impl AiLimit {
+    const HOUR: Duration = Duration::from_secs(3600);
+
+    pub fn new(per_hour: usize) -> Self {
+        AiLimit {
+            per_hour,
+            users: Mutex::default(),
+        }
+    }
+
+    /// Counts a request, or says in how many seconds the next one is allowed.
+    fn take(&self, user: &str, now: Instant) -> Result<(), u64> {
+        let mut users = self.users.lock().expect("limit lock poisoned");
+        users.retain(|_, times| {
+            while times
+                .front()
+                .is_some_and(|t| now.duration_since(*t) >= Self::HOUR)
+            {
+                times.pop_front();
+            }
+            !times.is_empty()
+        });
+        let times = users.entry(user.to_owned()).or_default();
+        if times.len() >= self.per_hour {
+            let oldest = times.front().map_or(now, |t| *t);
+            return Err((Self::HOUR - now.duration_since(oldest)).as_secs() + 1);
+        }
+        times.push_back(now);
+        Ok(())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Setting up models (admins)
+// ---------------------------------------------------------------------------
+
+const COLUMNS: &str = "id, name, api, base_url, model, api_key, key_hint, enabled, is_default";
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ModelInput {
+    name: String,
+    api: String,
+    /// Empty or absent: the provider's own address.
+    #[serde(default)]
+    base_url: String,
+    model: String,
+    /// Absent: keep the stored one; empty: remove it.
+    api_key: Option<String>,
+    #[serde(default = "yes")]
+    enabled: bool,
+    #[serde(default)]
+    is_default: bool,
+}
+
+fn yes() -> bool {
+    true
+}
+
+fn invalid(errors: Vec<(&'static str, String)>) -> ApiError {
+    ApiError::Validation(
+        errors
+            .into_iter()
+            .map(|(field, message)| ValidationError {
+                path: field.into(),
+                statement_id: None,
+                code: "invalid_value",
+                message,
+                params: Default::default(),
+            })
+            .collect(),
+    )
+}
+
+/// Checks the input against the stored model (`None`: a new one) and gives
+/// the model with its key as it would be stored, and the key in plain text.
+fn checked(
+    state: &AppState,
+    id: Uuid,
+    input: ModelInput,
+    stored: Option<&AiModel>,
+) -> Result<(AiModel, Option<String>), ApiError> {
+    let mut errors = Vec::new();
+    let name = input.name.trim().to_owned();
+    if name.is_empty() || name.chars().count() > 100 {
+        errors.push(("name", "a name of 1 to 100 characters".to_owned()));
+    }
+    let default_url = match input.api.as_str() {
+        "anthropic" => "https://api.anthropic.com",
+        "openai" => "https://api.openai.com/v1",
+        _ => {
+            errors.push(("api", "expected `anthropic` or `openai`".to_owned()));
+            ""
+        }
+    };
+    let mut base_url = input.base_url.trim().trim_end_matches('/').to_owned();
+    if base_url.is_empty() {
+        base_url = default_url.to_owned();
+    }
+    let url_ok = reqwest::Url::parse(&base_url).is_ok_and(|u| {
+        matches!(u.scheme(), "http" | "https")
+            && u.has_host()
+            && u.username().is_empty()
+            && u.password().is_none()
+            && u.query().is_none()
+            && u.fragment().is_none()
+    });
+    if !url_ok && !default_url.is_empty() {
+        errors.push((
+            "base_url",
+            "expected an address like https://api.example.org/v1".to_owned(),
+        ));
+    }
+    let model = input.model.trim().to_owned();
+    if model.is_empty() || model.chars().count() > 200 {
+        errors.push(("model", "the model's name at the provider".to_owned()));
+    }
+
+    let given = input.api_key.map(|k| k.trim().to_owned());
+    let (sealed, hint, plain) = match given {
+        Some(k) if k.is_empty() => (None, None, None),
+        Some(k) => {
+            if !k.chars().all(|c| c.is_ascii_graphic()) {
+                errors.push((
+                    "api_key",
+                    "the key has characters that no key has".to_owned(),
+                ));
+            }
+            match &state.secret_box {
+                Some(b) => {
+                    let hint = (k.len() >= 12 && k.is_ascii()).then(|| k[k.len() - 4..].to_owned());
+                    (Some(b.seal(&k, id.as_bytes())), hint, Some(k))
+                }
+                None => {
+                    errors.push((
+                        "api_key",
+                        "the server cannot store API keys: set OLOBASE_SECRET_KEY".to_owned(),
+                    ));
+                    (None, None, None)
+                }
+            }
+        }
+        None => match stored {
+            Some(s) if s.api_key.is_some() => {
+                // Otherwise a new address would be sent a key that nobody
+                // may read back.
+                if s.base_url != base_url {
+                    errors.push((
+                        "api_key",
+                        "the address changed: enter the API key again".to_owned(),
+                    ));
+                }
+                (
+                    s.api_key.clone(),
+                    s.key_hint.clone(),
+                    plain_key(state, s).ok().flatten(),
+                )
+            }
+            _ => (None, None, None),
+        },
+    };
+    if !errors.is_empty() {
+        return Err(invalid(errors));
+    }
+    Ok((
+        AiModel {
+            id,
+            name,
+            api: input.api,
+            base_url,
+            model,
+            api_key: sealed,
+            key_hint: hint,
+            enabled: input.enabled,
+            is_default: input.is_default,
+        },
+        plain,
+    ))
+}
+
+fn plain_key(state: &AppState, m: &AiModel) -> Result<Option<String>, ApiError> {
+    let Some(sealed) = &m.api_key else {
+        return Ok(None);
+    };
+    let opened = state
+        .secret_box
+        .as_ref()
+        .and_then(|b| b.open(sealed, m.id.as_bytes()));
+    match opened {
+        Some(k) => Ok(Some(k)),
+        None => {
+            tracing::error!(model = %m.name, "the model's API key cannot be read: OLOBASE_SECRET_KEY changed?");
+            Err(ApiError::Unavailable(
+                "the model's API key cannot be read; an admin must enter it again".into(),
+            ))
+        }
+    }
+}
+
+fn admin_json(m: &AiModel) -> Value {
+    let mut v = json!(m);
+    v["has_key"] = json!(m.api_key.is_some());
+    v
+}
+
+async fn stored_model(state: &AppState, id: Uuid) -> Result<AiModel, ApiError> {
+    sqlx::query_as(&format!("SELECT {COLUMNS} FROM ai_model WHERE id = $1"))
+        .bind(id)
+        .fetch_optional(&state.pool)
+        .await?
+        .ok_or_else(|| ApiError::NotFound(format!("model {id}")))
+}
+
+/// `GET /admin/ai-models`: every model, never the keys.
+pub async fn list_models(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    require_admin(&state, &headers)?;
+    let rows: Vec<AiModel> =
+        sqlx::query_as(&format!("SELECT {COLUMNS} FROM ai_model ORDER BY name"))
+            .fetch_all(&state.pool)
+            .await?;
+    let list: Vec<_> = rows.iter().map(admin_json).collect();
+    Ok(Json(json!({ "models": list, "secrets": state.secret_box.is_some() })).into_response())
+}
+
+/// `POST /admin/ai-models`.
+pub async fn create_model(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Response, ApiError> {
+    require_admin(&state, &headers)?;
+    let (m, _) = checked(&state, Uuid::new_v4(), parse_json(&body)?, None)?;
+    save_model(&state, &m, true).await?;
+    Ok((StatusCode::CREATED, Json(admin_json(&m))).into_response())
+}
+
+/// `PUT /admin/ai-models/{id}`.
+pub async fn update_model(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<Uuid>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Response, ApiError> {
+    require_admin(&state, &headers)?;
+    let input = parse_json(&body)?;
+    let stored = stored_model(&state, id).await?;
+    let (m, _) = checked(&state, id, input, Some(&stored))?;
+    save_model(&state, &m, false).await?;
+    Ok(Json(admin_json(&m)).into_response())
+}
+
+async fn save_model(state: &AppState, m: &AiModel, insert: bool) -> Result<(), ApiError> {
+    let mut tx = state.pool.begin().await?;
+    if m.is_default {
+        sqlx::query("UPDATE ai_model SET is_default = false WHERE is_default AND id <> $1")
+            .bind(m.id)
+            .execute(&mut *tx)
+            .await?;
+    }
+    let sql = if insert {
+        "INSERT INTO ai_model (id, name, api, base_url, model, api_key, key_hint, enabled, is_default)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)"
+    } else {
+        "UPDATE ai_model SET name = $2, api = $3, base_url = $4, model = $5, api_key = $6,
+           key_hint = $7, enabled = $8, is_default = $9, updated_at = now()
+         WHERE id = $1"
+    };
+    let done = sqlx::query(sql)
+        .bind(m.id)
+        .bind(&m.name)
+        .bind(&m.api)
+        .bind(&m.base_url)
+        .bind(&m.model)
+        .bind(&m.api_key)
+        .bind(&m.key_hint)
+        .bind(m.enabled)
+        .bind(m.is_default)
+        .execute(&mut *tx)
+        .await;
+    match done {
+        Ok(r) if r.rows_affected() == 0 => {
+            return Err(ApiError::NotFound(format!("model {}", m.id)));
+        }
+        Ok(_) => {}
+        Err(sqlx::Error::Database(e)) if e.constraint() == Some("ai_model_name_key") => {
+            return Err(ApiError::violation(
+                "name",
+                "duplicate_name",
+                "another model has this name",
+            ));
+        }
+        Err(e) => return Err(e.into()),
+    }
+    tx.commit().await?;
+    Ok(())
+}
+
+/// `DELETE /admin/ai-models/{id}`: also deletes its key.
+pub async fn delete_model(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<Uuid>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    require_admin(&state, &headers)?;
+    let n = sqlx::query("DELETE FROM ai_model WHERE id = $1")
+        .bind(id)
+        .execute(&state.pool)
+        .await?
+        .rows_affected();
+    if n == 0 {
+        return Err(ApiError::NotFound(format!("model {id}")));
+    }
+    Ok(StatusCode::NO_CONTENT.into_response())
+}
+
+/// `POST /admin/ai-models/test`: the settings of a model, with the `id` of a
+/// stored one to use its key. Asks the model for one word; saves nothing.
+pub async fn test_model(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Response, ApiError> {
+    require_admin(&state, &headers)?;
+    let mut v: Value = parse_json(&body)?;
+    let id: Option<Uuid> = match v.as_object_mut().and_then(|o| o.remove("id")) {
+        None => None,
+        Some(id) => Some(
+            serde_json::from_value(id)
+                .map_err(|_| ApiError::BadRequest("`id` is not a model ID".into()))?,
+        ),
+    };
+    let input: ModelInput = serde_json::from_value(v)
+        .map_err(|e| ApiError::BadRequest(format!("invalid request body: {e}")))?;
+    let stored = match id {
+        Some(id) => Some(stored_model(&state, id).await?),
+        None => None,
+    };
+    let (m, key) = checked(
+        &state,
+        id.unwrap_or_else(Uuid::new_v4),
+        input,
+        stored.as_ref(),
+    )?;
+    let turns = [Turn {
+        role: "user",
+        text: "Answer with the word: ready".into(),
+    }];
+    let started = Instant::now();
+    let result = state
+        .ai
+        .ask(&m, key.as_deref(), "You answer briefly.", &turns)
+        .await;
+    Ok(Json(match result {
+        Ok(_) => json!({ "ok": true, "ms": started.elapsed().as_millis() as u64 }),
+        Err(e) => json!({ "ok": false, "error": e.to_string() }),
+    })
+    .into_response())
+}
+
+// ---------------------------------------------------------------------------
+// Using models
+// ---------------------------------------------------------------------------
+
+/// `GET /ai/models`: the models to choose from, the default first. Public,
+/// so that a query editor knows whether to offer help at all.
+pub async fn models(State(state): State<Arc<AppState>>) -> Result<Response, ApiError> {
+    let rows: Vec<(Uuid, String)> = sqlx::query_as(
+        "SELECT id, name FROM ai_model WHERE enabled ORDER BY is_default DESC, name",
+    )
+    .fetch_all(&state.pool)
+    .await?;
+    let list: Vec<_> = rows
+        .iter()
+        .map(|(id, name)| json!({ "id": id, "name": name }))
+        .collect();
+    Ok(Json(json!({ "models": list })).into_response())
+}
+
+#[derive(Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
+#[serde(rename_all = "lowercase")]
+enum Task {
+    /// A query from a question, or a change to `query`.
+    Write,
+    /// Corrects `query`; `error` is what the engine said.
+    Fix,
+    /// Says in plain words what `query` does.
+    Explain,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SparqlHelp {
+    task: Task,
+    question: Option<String>,
+    query: Option<String>,
+    error: Option<String>,
+    /// Language of the explanation and of the labels.
+    lang: Option<String>,
+    /// Absent: the default model.
+    model: Option<Uuid>,
+}
+
+const QUESTION_MAX: usize = 2_000;
+const QUERY_MAX: usize = 20_000;
+/// How often a model may look names up before it has to answer.
+const LOOKUP_ROUNDS: usize = 2;
+/// Names looked up per round.
+const LOOKUPS: usize = 8;
+/// More properties than this are not all listed; the model looks them up.
+const PROPERTIES_LISTED: usize = 300;
+
+/// `POST /ai/sparql`: a query, or an explanation of one. Needs a sign-in:
+/// each request costs money.
+pub async fn sparql(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Response, ApiError> {
+    let actor = require_actor(&state, &headers)?;
+    let input: SparqlHelp = parse_json(&body)?;
+    let given = |s: &Option<String>| {
+        s.as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+    };
+    let (question, query) = (given(&input.question), given(&input.query));
+    if input.task == Task::Write && question.is_none() {
+        return Err(ApiError::BadRequest("`write` needs a `question`".into()));
+    }
+    if input.task != Task::Write && query.is_none() {
+        return Err(ApiError::BadRequest("this task needs a `query`".into()));
+    }
+    for (name, text, max) in [
+        ("question", &question, QUESTION_MAX),
+        ("query", &query, QUERY_MAX),
+    ] {
+        if text.as_ref().is_some_and(|t| t.chars().count() > max) {
+            return Err(ApiError::BadRequest(format!(
+                "`{name}` is longer than {max} characters"
+            )));
+        }
+    }
+    let chain = lang_chain(&state, &input.lang)?;
+
+    let model: Option<AiModel> = sqlx::query_as(&format!(
+        "SELECT {COLUMNS} FROM ai_model WHERE enabled AND ($1::uuid IS NULL OR id = $1)
+         ORDER BY is_default DESC, name LIMIT 1"
+    ))
+    .bind(input.model)
+    .fetch_optional(&state.pool)
+    .await?;
+    let model = match (model, input.model) {
+        (Some(m), _) => m,
+        (None, Some(id)) => return Err(ApiError::NotFound(format!("model {id}"))),
+        (None, None) => {
+            return Err(ApiError::Unavailable(
+                "no language model is set up on this server".into(),
+            ));
+        }
+    };
+    let key = plain_key(&state, &model)?;
+    state
+        .ai_limit
+        .take(&actor.id, Instant::now())
+        .map_err(ApiError::TooManyRequests)?;
+
+    let system = system_prompt(&state, &chain).await?;
+    let mut request = String::new();
+    match input.task {
+        Task::Write => {
+            if let Some(q) = &query {
+                request += &format!(
+                    "The current query:\n```sparql\n{q}\n```\nChange it, or write a new one if the request is about something else.\n\n"
+                );
+            }
+            request += &format!(
+                "Write the SPARQL query for this request:\n{}",
+                question.as_deref().unwrap_or_default()
+            );
+        }
+        Task::Fix => {
+            request += &format!(
+                "Correct this query:\n```sparql\n{}\n```\n",
+                query.as_deref().unwrap_or_default()
+            );
+            match given(&input.error) {
+                Some(e) => {
+                    request += &format!(
+                        "The query engine says:\n{}\n",
+                        e.chars().take(3_000).collect::<String>()
+                    )
+                }
+                None => request += "It runs, but does not give the expected result.\n",
+            }
+            if let Some(q) = &question {
+                request += &format!("What it should find: {q}\n");
+            }
+            request += "Change only what is needed, and say what was wrong.";
+        }
+        Task::Explain => {
+            request += &format!(
+                "Explain what this query finds, for someone who does not know SPARQL, in a few sentences. Use the names of properties and items, not only their IDs. If it has a mistake, say so. Do not write a query.\n```sparql\n{}\n```",
+                query.as_deref().unwrap_or_default()
+            );
+        }
+    }
+    if let Some(q) = &query {
+        request += &mentioned(&state, q, &chain).await?;
+    }
+    request += &format!("\n\nWrite the explanation in the language `{}`.", chain[0]);
+
+    let mut chat = Chat {
+        state: &state,
+        model: &model,
+        key: key.as_deref(),
+        system,
+        turns: Vec::new(),
+        usage: Usage::default(),
+    };
+    let answer = chat.answer(request, &chain).await;
+    let (mut answer, mut check) = match answer {
+        Ok(a) if input.task == Task::Explain => (
+            Answer {
+                query: None,
+                text: a.whole,
+            },
+            None,
+        ),
+        Ok(a) => {
+            let checked = match &a.query {
+                Some(q) => check_query(&state, q).await?,
+                None => None,
+            };
+            (
+                Answer {
+                    query: a.query,
+                    text: a.text,
+                },
+                checked,
+            )
+        }
+        Err(e) => return Err(chat.failed(e)),
+    };
+    // One more try when the engine refuses the query.
+    if let Some(Err(problem)) = &check {
+        let again = format!(
+            "That query does not work: {problem}\nCorrect it. Answer in the same form; the explanation is about the query, not about this correction."
+        );
+        // If this fails, the first query is still worth showing.
+        if let Ok(a) = chat.answer(again, &chain).await
+            && let Some(q) = a.query
+        {
+            check = check_query(&state, &q).await?;
+            answer = Answer {
+                query: Some(q),
+                text: a.text,
+            };
+        }
+    }
+    tracing::info!(
+        actor = %actor.id, model = %model.name, task = ?input.task,
+        input_tokens = chat.usage.input_tokens, output_tokens = chat.usage.output_tokens,
+        "sparql help"
+    );
+    Ok(Json(json!({
+        "query": answer.query,
+        "explanation": answer.text,
+        // `null`: not checked, or the engine was still busy with it.
+        "check": check.map(|c| match c {
+            Ok(()) => json!({ "ok": true }),
+            Err(e) => json!({ "ok": false, "error": e }),
+        }),
+        "model": { "id": model.id, "name": model.name },
+        "usage": chat.usage,
+    }))
+    .into_response())
+}
+
+struct Answer {
+    query: Option<String>,
+    text: String,
+}
+
+/// A model's answer taken apart.
+#[derive(Debug, PartialEq)]
+struct Reply {
+    query: Option<String>,
+    /// The answer without the query.
+    text: String,
+    whole: String,
+    /// Names the model wants to look up.
+    lookups: Vec<String>,
+}
+
+fn read_reply(whole: &str) -> Reply {
+    let whole = whole.trim();
+    let mut query = None;
+    let mut rest = String::new();
+    let mut block: Option<Vec<&str>> = None;
+    for line in whole.lines() {
+        let fence = line.trim_start().starts_with("```");
+        match (&mut block, fence) {
+            (None, true) => block = Some(Vec::new()),
+            (None, false) => {
+                rest += line;
+                rest.push('\n');
+            }
+            (Some(b), true) => {
+                // The first block is the query; further ones are examples.
+                let text = b.join("\n").trim().to_owned();
+                if query.is_none() && !text.is_empty() {
+                    query = Some(text + "\n");
+                }
+                block = None;
+            }
+            (Some(b), false) => b.push(line),
+        }
+    }
+    let mut lookups = Vec::new();
+    if query.is_none() {
+        for line in whole.lines() {
+            let line = line.trim().trim_start_matches(['-', '*', ' ']);
+            if let Some(name) = line.strip_prefix("LOOKUP:") {
+                let name: String = name
+                    .trim()
+                    .trim_matches(['"', '`'])
+                    .chars()
+                    .take(100)
+                    .collect();
+                if !name.is_empty() && !lookups.contains(&name) && lookups.len() < LOOKUPS {
+                    lookups.push(name);
+                }
+            }
+        }
+    }
+    Reply {
+        query,
+        text: rest.trim().to_owned(),
+        whole: whole.to_owned(),
+        lookups,
+    }
+}
+
+/// An exchange with one model.
+struct Chat<'a> {
+    state: &'a AppState,
+    model: &'a AiModel,
+    key: Option<&'a str>,
+    system: String,
+    turns: Vec<Turn>,
+    usage: Usage,
+}
+
+/// Why there is no answer.
+enum ChatError {
+    Model(ModelError),
+    Api(ApiError),
+}
+
+impl Chat<'_> {
+    /// Asks, and looks up the names the model wants to know.
+    async fn answer(&mut self, request: String, chain: &[LangTag]) -> Result<Reply, ChatError> {
+        self.turns.push(Turn {
+            role: "user",
+            text: request,
+        });
+        for round in 0.. {
+            let (text, usage) = self
+                .state
+                .ai
+                .ask(self.model, self.key, &self.system, &self.turns)
+                .await
+                .map_err(ChatError::Model)?;
+            self.usage.input_tokens += usage.input_tokens;
+            self.usage.output_tokens += usage.output_tokens;
+            let reply = read_reply(&text);
+            self.turns.push(Turn {
+                role: "assistant",
+                text,
+            });
+            if reply.lookups.is_empty() || round >= LOOKUP_ROUNDS {
+                return Ok(reply);
+            }
+            let mut found = look_up(self.state, &reply.lookups, chain)
+                .await
+                .map_err(ChatError::Api)?;
+            if round + 1 == LOOKUP_ROUNDS {
+                found += "\nNo more lookups: answer now with what you know. If something needed does not exist here, say so.";
+            }
+            self.turns.push(Turn {
+                role: "user",
+                text: found,
+            });
+        }
+        unreachable!("the loop returns")
+    }
+
+    fn failed(&self, e: ChatError) -> ApiError {
+        match e {
+            ChatError::Api(e) => e,
+            ChatError::Model(e) => {
+                tracing::warn!(model = %self.model.name, error = %e, "language model failed");
+                e.public()
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// What the model is told
+// ---------------------------------------------------------------------------
+
+const VOCABULARY: &str = r#"You help people query an Olobase knowledge graph with SPARQL.
+
+# Rules
+- Standard SPARQL 1.1 SELECT, ASK or CONSTRUCT queries only. No updates, no SERVICE (there is no label service), no extensions of a particular engine.
+- This is not Wikidata: never use wd:, wdt:, p:, ps:, pq: or Wikidata IDs from memory. Use only IDs listed below, given in the conversation or looked up.
+- These prefixes are predefined; write no PREFIX lines for them: ob, obe, obd, obp, obv, obq, obr, obs, obno, obvn, obqn, obrn, rdf, rdfs, xsd, skos, schema, owl, geo.
+- Give variables speaking names. Put LIMIT 100 on queries that can return many rows, unless the request asks for all or for a number.
+- Return the items themselves (?item); the user sees their labels anyway. Add rdfs:label only when the query filters or sorts by it.
+
+# Vocabulary
+- obe:E5 is an item, obe:P1 a property, obe:S1 a schema. Classes: ob:Item, ob:Property, ob:Schema, ob:Statement.
+- rdfs:label, skos:altLabel (aliases) and schema:description have a language tag.
+- obd:P1 goes from an entity straight to its best-ranked values. Use this unless qualifiers, references or ranks matter.
+- obp:P1 goes to the statement node. On that node: obv:P1 main value, obq:P2 qualifier value, ob:rank (ob:PreferredRank, ob:NormalRank, ob:DeprecatedRank), ob:reference to a node with obr:P3 values, obvn:P1 to a quantity's node with ob:amount, ob:unit (an item), ob:lowerBound, ob:upperBound.
+- An unknown value is a blank node. "No value" is the class obno:P1 on the entity or statement node.
+
+# Values by datatype
+- item, property: IRI (obe:E5). url: IRI. string, external_id: plain string. text: string with a language tag; compare with STR().
+- quantity: xsd:decimal, without the unit.
+- time: xsd:date, xsd:gYear, xsd:gYearMonth or xsd:dateTime, by precision, mixed in one property. For years use YEAR(?date).
+- globe_coordinate: geo:wktLiteral "POINT(longitude latitude)".
+
+# Looking names up
+If the request names an item or property whose ID you do not know, answer with nothing but lines of this form, and you will get what was found:
+LOOKUP: Istanbul
+Use the plain dictionary form of the name, one per line, in the languages of the labels. Look up a type or class ("city" for "cities") unless it is listed below.
+
+# Your answer
+First the query in one ```sparql block, then a short explanation in plain words, one to three sentences, without headings. If the data model cannot answer the request, write no query and say what is missing."#;
+
+fn quoted(s: &str) -> String {
+    // Labels are data: keep them on one line and short.
+    let s: String = s
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .take(120)
+        .collect();
+    format!("\"{}\"", s.replace('"', "'"))
+}
+
+fn label_of(labels: &BTreeMap<String, Value>, id: &str) -> String {
+    labels
+        .get(id)
+        .and_then(|l| l["value"].as_str())
+        .map(|l| format!(" {}", quoted(l)))
+        .unwrap_or_default()
+}
+
+/// The vocabulary, the data model and the most used types. The same text for
+/// the same data and language, so that providers can cache it.
+async fn system_prompt(state: &AppState, chain: &[LangTag]) -> Result<String, ApiError> {
+    let props = state.catalog.snapshot();
+    let schemas = state.catalog.schemas();
+    let type_property = state.catalog.type_property();
+    let in_schemas: BTreeSet<PropertyId> = schemas
+        .iter()
+        .flat_map(|s| s.doc.fields.iter())
+        .flat_map(|f| std::iter::once(f).chain(f.qualifiers.iter()))
+        .filter_map(|f| f.property.to_string().parse().ok())
+        .collect();
+    let mut listed: Vec<PropertyId> = props.keys().copied().collect();
+    // With too many: the type property and those in schemas, then the oldest.
+    listed.sort_by_key(|p| {
+        (
+            Some(*p) != type_property,
+            !in_schemas.contains(p),
+            number(p),
+        )
+    });
+    listed.truncate(PROPERTIES_LISTED);
+    listed.sort_by_key(number);
+
+    let types = match type_property {
+        Some(p) => used_types(state, p).await,
+        None => Vec::new(),
+    };
+    let mut ids: Vec<String> = listed.iter().map(ToString::to_string).collect();
+    ids.extend(types.iter().cloned());
+    for s in schemas.iter() {
+        ids.push(s.id.to_string());
+        for items in s.doc.applies_to.iter().flat_map(|a| a.values()) {
+            ids.extend(items.iter().map(ToString::to_string));
+        }
+    }
+    let labels = labels_in(state, &ids, chain).await?;
+
+    let mut out = VOCABULARY.to_owned();
+    out += "\n\n# Properties (ID, key, label, datatype)\n";
+    for p in &listed {
+        let info = &props[p];
+        let id = p.to_string();
+        out += &format!(
+            "{id} {}{} {}\n",
+            info.key.as_deref().unwrap_or("-"),
+            label_of(&labels, &id),
+            json!(info.datatype).as_str().unwrap_or_default(),
+        );
+    }
+    if props.len() > listed.len() {
+        out += &format!("… and {} more: look them up.\n", props.len() - listed.len());
+    }
+    if let Some(p) = type_property {
+        out += &format!("\nThe type of an item is given by {p}: `?item obd:{p} obe:E…`.\n");
+        if !types.is_empty() {
+            out += "Types in use, most used first:";
+            for t in &types {
+                out += &format!(" {t}{};", label_of(&labels, t));
+            }
+            out.push('\n');
+        }
+    }
+    if !schemas.is_empty() {
+        out += "\n# Schemas (which properties items of a type have)\n";
+        for s in schemas.iter().take(50) {
+            let id = s.id.to_string();
+            out += &format!("{id}{}: items with", label_of(&labels, &id));
+            for (p, items) in s.doc.applies_to.iter().flatten() {
+                for e in items {
+                    let e = e.to_string();
+                    out += &format!(" {p} {e}{}", label_of(&labels, &e));
+                }
+            }
+            out += "; fields";
+            for f in &s.doc.fields {
+                out += &format!(" {}", f.property);
+                if !f.qualifiers.is_empty() {
+                    let q: Vec<_> = f
+                        .qualifiers
+                        .iter()
+                        .map(|q| q.property.to_string())
+                        .collect();
+                    out += &format!(" (qualifiers {})", q.join(", "));
+                }
+            }
+            out.push('\n');
+        }
+    }
+    Ok(out)
+}
+
+fn number(p: &PropertyId) -> u64 {
+    p.to_string()[1..].parse().unwrap_or(u64::MAX)
+}
+
+/// The items most used as types. A help, not a must: without an answer in
+/// time the model looks types up.
+async fn used_types(state: &AppState, type_property: PropertyId) -> Vec<String> {
+    let query = format!(
+        "SELECT ?type (COUNT(?item) AS ?n) WHERE {{ ?item obd:{type_property} ?type }} GROUP BY ?type ORDER BY DESC(?n) ?type LIMIT 40"
+    );
+    let Some(Ok(body)) = run(state, &query, Duration::from_secs(5)).await else {
+        return Vec::new();
+    };
+    let entity = olobase_core::rdf::Namespaces::new(&state.base_iri).entity;
+    body["results"]["bindings"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|b| {
+            b["type"]["value"]
+                .as_str()?
+                .strip_prefix(&entity)
+                .map(str::to_owned)
+        })
+        .collect()
+}
+
+/// The entities a query mentions (`obe:E5`, `obd:P1` …), without doubles.
+fn entities_in(query: &str) -> BTreeSet<EntityId> {
+    query
+        .split(|c: char| !(c.is_ascii_alphanumeric() || c == ':' || c == '_'))
+        .filter_map(|t| t.split_once(':'))
+        .filter(|(prefix, _)| prefix.starts_with("ob"))
+        .filter_map(|(_, id)| id.parse().ok())
+        .collect()
+}
+
+/// The names of the items a query mentions (properties may be listed
+/// already, but not all of them always are).
+async fn mentioned(state: &AppState, query: &str, chain: &[LangTag]) -> Result<String, ApiError> {
+    let ids: Vec<String> = entities_in(query)
+        .iter()
+        .map(ToString::to_string)
+        .take(200)
+        .collect();
+    if ids.is_empty() {
+        return Ok(String::new());
+    }
+    let labels = labels_in(state, &ids, chain).await?;
+    let mut out = "\n\nIn this query:".to_owned();
+    for id in &ids {
+        out += &format!(" {id}{};", label_of(&labels, id));
+    }
+    Ok(out)
+}
+
+/// What the search finds for each name.
+async fn look_up(
+    state: &AppState,
+    names: &[String],
+    chain: &[LangTag],
+) -> Result<String, ApiError> {
+    let mut out = "Found:\n".to_owned();
+    for name in names {
+        let found = crate::search::search(
+            &state.pool,
+            state.search.as_ref(),
+            crate::search::SearchQuery {
+                text: name.clone(),
+                kind: None,
+                langs: chain.to_vec(),
+                limit: 6,
+                offset: 0,
+                types: None,
+                exclude: Vec::new(),
+                type_property: None,
+                facets: Vec::new(),
+            },
+        )
+        .await?;
+        out += &format!("{}:", quoted(name));
+        if found.hits.is_empty() {
+            out += " nothing\n";
+            continue;
+        }
+        let ids: Vec<String> = found.hits.iter().map(|h| h.id.to_string()).collect();
+        let labels = labels_in(state, &ids, chain).await?;
+        let descriptions = crate::store::terms(&state.pool, &ids, "description").await?;
+        for id in &ids {
+            out += &format!(" {id}{}", label_of(&labels, id));
+            if let Some((_, d)) = descriptions
+                .get(id)
+                .and_then(|m| olobase_core::lang::pick(m, chain))
+            {
+                out += &format!(" ({})", quoted(d));
+            }
+            out.push(';');
+        }
+        out.push('\n');
+    }
+    Ok(out)
+}
+
+// ---------------------------------------------------------------------------
+// Checking a query
+// ---------------------------------------------------------------------------
+
+/// Whether the query can work: `Some(Err(problem))` if not, `None` if that
+/// is not known (no engine, or it needs longer than a check may take).
+async fn check_query(
+    state: &AppState,
+    query: &str,
+) -> Result<Option<Result<(), String>>, ApiError> {
+    if crate::sparql::uses_service(query) {
+        return Ok(Some(Err("SERVICE is not allowed here".into())));
+    }
+    let ids: Vec<String> = entities_in(query).iter().map(ToString::to_string).collect();
+    let known: Vec<String> = sqlx::query_scalar("SELECT id FROM entity WHERE id = ANY($1)")
+        .bind(&ids)
+        .fetch_all(&state.pool)
+        .await?;
+    let unknown: Vec<&str> = ids
+        .iter()
+        .filter(|id| !known.contains(id))
+        .map(String::as_str)
+        .collect();
+    if !unknown.is_empty() {
+        return Ok(Some(Err(format!("{} does not exist", unknown.join(", ")))));
+    }
+    Ok(run(state, query, Duration::from_secs(10))
+        .await
+        .map(|r| r.map(|_| ())))
+}
+
+/// Runs a query for the server's own use. `None`: no engine, not reachable
+/// or not done in time. The result is `null` when it is large or not JSON.
+async fn run(state: &AppState, query: &str, limit: Duration) -> Option<Result<Value, String>> {
+    let qlever = state.qlever.as_ref()?;
+    let ns = olobase_core::rdf::Namespaces::new(&state.base_iri);
+    let full = format!("{}{query}", crate::sparql::prologue(&ns));
+    // CONSTRUCT has no JSON results; the engine then picks its own format.
+    let accept = "application/sparql-results+json, text/turtle;q=0.5";
+    let work = async {
+        let res = qlever.query(&full, accept).await.ok()?;
+        let ok = (200..300).contains(&res.status);
+        let client_error = (400..500).contains(&res.status);
+        let body = axum::body::to_bytes(res.body, 1 << 20)
+            .await
+            .unwrap_or_default();
+        let v: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+        if ok {
+            Some(Ok(v))
+        } else if client_error {
+            let message = v["exception"].as_str().map(str::to_owned);
+            Some(Err(
+                message.unwrap_or_else(|| "the query engine refused it".into())
+            ))
+        } else {
+            None
+        }
+    };
+    tokio::time::timeout(limit, work).await.ok().flatten()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn replies() {
+        let r = read_reply("```sparql\nSELECT * {}\n```\nAll of it.\n```\nother\n```");
+        assert_eq!(r.query.as_deref(), Some("SELECT * {}\n"));
+        assert_eq!(r.text, "All of it.");
+        let r = read_reply("I need names.\n- LOOKUP: Istanbul\nLOOKUP: \"city\"\nLOOKUP: city");
+        assert_eq!(r.query, None);
+        assert_eq!(r.lookups, ["Istanbul", "city"]);
+        // An unfinished block is no query.
+        assert_eq!(read_reply("```sparql\nSELECT").query, None);
+        // A query wins over lookups.
+        assert!(read_reply("LOOKUP: x\n```\nASK {}\n```").lookups.is_empty());
+    }
+
+    #[test]
+    fn anthropic_answers() {
+        let v = json!({ "stop_reason": "end_turn",
+            "content": [{ "type": "thinking", "thinking": "" }, { "type": "text", "text": "hi" }],
+            "usage": { "input_tokens": 3, "cache_read_input_tokens": 100, "output_tokens": 5 } });
+        let (text, usage) = read_anthropic(&v).unwrap();
+        assert_eq!(
+            (text.as_str(), usage.input_tokens, usage.output_tokens),
+            ("hi", 103, 5)
+        );
+        let stopped = |r: &str| read_anthropic(&json!({ "stop_reason": r, "content": [] }));
+        assert!(matches!(stopped("refusal"), Err(ModelError::Refused)));
+        assert!(matches!(stopped("max_tokens"), Err(ModelError::CutOff)));
+        assert!(matches!(stopped("end_turn"), Err(ModelError::Empty)));
+    }
+
+    #[test]
+    fn openai_answers() {
+        let answer = |text: &str, why: &str| {
+            read_openai(
+                &json!({ "choices": [{ "finish_reason": why, "message": { "content": text } }],
+                                 "usage": { "prompt_tokens": 7, "completion_tokens": 2 } }),
+            )
+        };
+        assert_eq!(answer("<think>hm</think>hi", "stop").unwrap().0, "hi");
+        assert!(matches!(answer("hi", "length"), Err(ModelError::CutOff)));
+    }
+
+    #[test]
+    fn finds_entities() {
+        let ids: Vec<String> = entities_in(
+            "?x obd:P1/obd:P2 obe:E5 ; rdfs:label ?l . ?x obv:P1 ob:Item . FILTER(?x!=obe:E5)",
+        )
+        .iter()
+        .map(ToString::to_string)
+        .collect();
+        assert_eq!(ids.len(), 3, "{ids:?}");
+    }
+
+    #[test]
+    fn limits_each_user() {
+        let l = AiLimit::new(2);
+        let now = Instant::now();
+        assert_eq!(l.take("a", now), Ok(()));
+        assert_eq!(l.take("a", now), Ok(()));
+        assert!(
+            l.take("a", now + Duration::from_secs(600))
+                .is_err_and(|s| s > 2990 && s <= 3001)
+        );
+        assert_eq!(l.take("b", now), Ok(()));
+        assert_eq!(l.take("a", now + AiLimit::HOUR), Ok(()));
+    }
+}

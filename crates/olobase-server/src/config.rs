@@ -16,7 +16,8 @@
 //! | `OLOBASE_CORS_ORIGINS` | (empty = none)         | Browser origins allowed to call the API, comma-separated, or `*` |
 //! | `OLOBASE_TRUSTED_PROXIES` | (empty = none)      | Reverse proxies whose `X-Forwarded-For` is believed: addresses or CIDR networks, comma-separated |
 //! | `OLOBASE_PUBLIC_URL`  | (from the `Host` header) | Address of this server as browsers reach it; sign-in providers send people back to it |
-//! | `OLOBASE_SECRET_KEY`  | (unset)                 | Encrypts sign-in providers' client secrets in the database; at least 32 characters |
+//! | `OLOBASE_SECRET_KEY`  | (unset)                 | Encrypts sign-in providers' client secrets and language models' API keys in the database; at least 32 characters |
+//! | `OLOBASE_AI_HOURLY`   | `60`                    | Requests for help with SPARQL (`/ai/sparql`) per user and hour |
 //! | `OLOBASE_SEARCH`      | `postgres`              | Search engine: `postgres`, `meilisearch` or `opensearch` |
 //! | `OLOBASE_SEARCH_URL`  | (required for an engine) | Engine address, e.g. `http://meilisearch:7700`, `https://opensearch:9200` |
 //! | `OLOBASE_SEARCH_KEY`  | (unset)                 | Meilisearch: API key; OpenSearch: `user:password` |
@@ -51,7 +52,9 @@ pub struct Config {
     pub admin: Option<AdminConfig>,
     /// `https://data.example.org`: this server as browsers reach it.
     pub public_url: Option<String>,
-    /// Encrypts client secrets of sign-in providers.
+    /// Requests to language models per user and hour.
+    pub ai_hourly: usize,
+    /// Encrypts client secrets of sign-in providers and models' API keys.
     pub secret_key: Option<String>,
     /// The search engine.
     pub search: SearchConfig,
@@ -343,6 +346,13 @@ impl Config {
                         message: "expected a positive number of seconds".into(),
                     })?,
             },
+            ai_hourly: number_var(
+                var("OLOBASE_AI_HOURLY"),
+                "OLOBASE_AI_HOURLY",
+                60,
+                1..=10_000,
+                "expected requests per hour, between 1 and 10000",
+            )? as usize,
             trusted_proxies: var("OLOBASE_TRUSTED_PROXIES")
                 .unwrap_or_default()
                 .split(',')

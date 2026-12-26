@@ -23,6 +23,12 @@ pub enum ApiError {
     /// 429: too many failed logins from this address.
     #[error("too many failed attempts; try again in {0} seconds")]
     TooManyAttempts(u64),
+    /// 429: this user's requests to language models are used up for now.
+    #[error("too many requests; try again in {0} seconds")]
+    TooManyRequests(u64),
+    /// 502: the language model failed.
+    #[error("{0}")]
+    Model(String),
     /// 403: signed in, but this needs the built-in admin.
     #[error("only an admin may do this")]
     AdminOnly,
@@ -152,6 +158,14 @@ impl IntoResponse for ApiError {
             ApiError::TooManyAttempts(secs) => (
                 StatusCode::TOO_MANY_REQUESTS,
                 json!({ "code": "too_many_attempts", "message": message, "retry_after": secs }),
+            ),
+            ApiError::TooManyRequests(secs) => (
+                StatusCode::TOO_MANY_REQUESTS,
+                json!({ "code": "too_many_requests", "message": message, "retry_after": secs }),
+            ),
+            ApiError::Model(_) => (
+                StatusCode::BAD_GATEWAY,
+                json!({ "code": "model_error", "message": message }),
             ),
             ApiError::AdminOnly => (
                 StatusCode::FORBIDDEN,
