@@ -58,72 +58,20 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "type": "object",
-                  "properties": {
-                    "status": {
-                      "type": "string",
-                      "enum": [
-                        "ok",
-                        "degraded"
-                      ]
-                    },
-                    "database": {
-                      "type": "boolean"
-                    },
-                    "qlever": {
-                      "oneOf": [
-                        {
-                          "type": "boolean"
-                        },
-                        {
-                          "type": "null"
-                        }
-                      ]
-                    },
-                    "sync_lag": {
-                      "oneOf": [
-                        {
-                          "type": "integer"
-                        },
-                        {
-                          "type": "null"
-                        }
-                      ]
-                    },
-                    "search": {
-                      "type": "object",
-                      "properties": {
-                        "engine": {
-                          "type": "string",
-                          "enum": [
-                            "postgres",
-                            "meilisearch",
-                            "opensearch"
-                          ]
-                        },
-                        "lag": {
-                          "oneOf": [
-                            {
-                              "type": "integer"
-                            },
-                            {
-                              "type": "null"
-                            }
-                          ]
-                        }
-                      },
-                      "additionalProperties": false
-                    },
-                    "login": {
-                      "type": "boolean"
-                    }
-                  }
+                  "$ref": "#/components/schemas/Health"
                 }
               }
             }
           },
           "503": {
-            "description": "The database is unreachable; same body with `status: degraded`."
+            "description": "The database is unreachable; same body with `status: degraded`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Health"
+                }
+              }
+            }
           }
         },
         "security": []
@@ -199,59 +147,10 @@
                 "schema": {
                   "oneOf": [
                     {
-                      "type": "object",
-                      "properties": {
-                        "entities": {
-                          "type": "array",
-                          "items": {
-                            "$ref": "#/components/schemas/ListEntry"
-                          }
-                        },
-                        "next": {
-                          "oneOf": [
-                            {
-                              "type": "string",
-                              "pattern": "^[EPS][1-9][0-9]*$",
-                              "description": "Entity ID: `E…` item, `P…` property, `S…` schema.",
-                              "example": "E2"
-                            },
-                            {
-                              "type": "null"
-                            }
-                          ]
-                        }
-                      },
-                      "required": [
-                        "entities",
-                        "next"
-                      ],
-                      "additionalProperties": false
+                      "$ref": "#/components/schemas/EntityList"
                     },
                     {
-                      "type": "object",
-                      "properties": {
-                        "property": {
-                          "type": "string"
-                        },
-                        "value": {
-                          "type": "string"
-                        },
-                        "entities": {
-                          "type": "array",
-                          "items": {
-                            "type": "string",
-                            "pattern": "^[EPS][1-9][0-9]*$",
-                            "description": "Entity ID: `E…` item, `P…` property, `S…` schema.",
-                            "example": "E2"
-                          }
-                        }
-                      },
-                      "required": [
-                        "property",
-                        "value",
-                        "entities"
-                      ],
-                      "additionalProperties": false
+                      "$ref": "#/components/schemas/ExternalIdMatches"
                     }
                   ]
                 }
@@ -1038,26 +937,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "type": "object",
-                  "properties": {
-                    "id": {
-                      "type": "string",
-                      "pattern": "^[EPS][1-9][0-9]*$",
-                      "description": "Entity ID: `E…` item, `P…` property, `S…` schema.",
-                      "example": "E2"
-                    },
-                    "revisions": {
-                      "type": "array",
-                      "items": {
-                        "$ref": "#/components/schemas/RevisionMeta"
-                      }
-                    }
-                  },
-                  "required": [
-                    "id",
-                    "revisions"
-                  ],
-                  "additionalProperties": false
+                  "$ref": "#/components/schemas/History"
                 }
               }
             }
@@ -1107,22 +987,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "allOf": [
-                    {
-                      "$ref": "#/components/schemas/Entity"
-                    },
-                    {
-                      "type": "object",
-                      "properties": {
-                        "revision": {
-                          "$ref": "#/components/schemas/RevisionMeta"
-                        }
-                      },
-                      "required": [
-                        "revision"
-                      ]
-                    }
-                  ]
+                  "$ref": "#/components/schemas/Revision"
                 }
               }
             }
@@ -1180,71 +1045,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "type": "object",
-                  "properties": {
-                    "id": {
-                      "type": "string",
-                      "pattern": "^[EPS][1-9][0-9]*$",
-                      "description": "Entity ID: `E…` item, `P…` property, `S…` schema.",
-                      "example": "E2"
-                    },
-                    "from": {
-                      "oneOf": [
-                        {
-                          "$ref": "#/components/schemas/RevisionMeta"
-                        },
-                        {
-                          "type": "null"
-                        }
-                      ]
-                    },
-                    "to": {
-                      "$ref": "#/components/schemas/RevisionMeta"
-                    },
-                    "changes": {
-                      "type": "array",
-                      "items": {
-                        "type": "object",
-                        "properties": {
-                          "op": {
-                            "type": "string",
-                            "enum": [
-                              "added",
-                              "removed",
-                              "changed"
-                            ]
-                          },
-                          "path": {
-                            "type": "string"
-                          },
-                          "property": {
-                            "type": "string"
-                          },
-                          "statement": {
-                            "type": "string"
-                          },
-                          "old": {},
-                          "new": {}
-                        },
-                        "required": [
-                          "op",
-                          "path"
-                        ],
-                        "additionalProperties": false
-                      }
-                    },
-                    "referenced_labels": {
-                      "type": "object",
-                      "additionalProperties": {
-                        "$ref": "#/components/schemas/Label"
-                      }
-                    }
-                  },
-                  "required": [
-                    "id",
-                    "to",
-                    "changes"
-                  ]
+                  "$ref": "#/components/schemas/Diff"
                 }
               }
             }
@@ -1364,79 +1165,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "type": "object",
-                  "properties": {
-                    "changes": {
-                      "type": "array",
-                      "items": {
-                        "type": "object",
-                        "properties": {
-                          "seq": {
-                            "type": "integer"
-                          },
-                          "id": {
-                            "type": "string",
-                            "pattern": "^[EPS][1-9][0-9]*$",
-                            "description": "Entity ID: `E…` item, `P…` property, `S…` schema.",
-                            "example": "E2"
-                          },
-                          "kind": {
-                            "$ref": "#/components/schemas/Kind"
-                          },
-                          "rev": {
-                            "type": "integer"
-                          },
-                          "action": {
-                            "type": "string",
-                            "enum": [
-                              "create",
-                              "edit",
-                              "delete",
-                              "restore"
-                            ]
-                          },
-                          "author": {
-                            "type": "string"
-                          },
-                          "author_name": {
-                            "type": "string"
-                          },
-                          "comment": {
-                            "type": "string"
-                          },
-                          "created_at": {
-                            "type": "string",
-                            "format": "date-time"
-                          },
-                          "label": {
-                            "$ref": "#/components/schemas/Label"
-                          }
-                        },
-                        "required": [
-                          "seq",
-                          "id",
-                          "kind",
-                          "rev",
-                          "action"
-                        ]
-                      }
-                    },
-                    "next": {
-                      "oneOf": [
-                        {
-                          "type": "integer"
-                        },
-                        {
-                          "type": "null"
-                        }
-                      ]
-                    }
-                  },
-                  "required": [
-                    "changes",
-                    "next"
-                  ],
-                  "additionalProperties": false
+                  "$ref": "#/components/schemas/ChangeList"
                 }
               }
             }
@@ -1523,90 +1252,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "type": "object",
-                  "properties": {
-                    "results": {
-                      "type": "array",
-                      "items": {
-                        "type": "object",
-                        "properties": {
-                          "id": {
-                            "type": "string",
-                            "pattern": "^[EPS][1-9][0-9]*$",
-                            "description": "Entity ID: `E…` item, `P…` property, `S…` schema.",
-                            "example": "E2"
-                          },
-                          "kind": {
-                            "$ref": "#/components/schemas/Kind"
-                          },
-                          "match": {
-                            "$ref": "#/components/schemas/SearchMatch"
-                          },
-                          "label": {
-                            "$ref": "#/components/schemas/Label"
-                          },
-                          "description": {
-                            "$ref": "#/components/schemas/Label"
-                          }
-                        },
-                        "required": [
-                          "id",
-                          "kind",
-                          "match"
-                        ],
-                        "additionalProperties": false
-                      }
-                    },
-                    "next_offset": {
-                      "oneOf": [
-                        {
-                          "type": "integer"
-                        },
-                        {
-                          "type": "null"
-                        }
-                      ]
-                    },
-                    "total": {
-                      "type": "object",
-                      "properties": {
-                        "value": {
-                          "type": "integer"
-                        },
-                        "exact": {
-                          "type": "boolean"
-                        }
-                      },
-                      "required": [
-                        "value",
-                        "exact"
-                      ],
-                      "additionalProperties": false
-                    },
-                    "facets": {
-                      "type": "object",
-                      "properties": {
-                        "kind": {
-                          "type": "array",
-                          "items": {
-                            "$ref": "#/components/schemas/Count"
-                          }
-                        },
-                        "type": {
-                          "type": "array",
-                          "items": {
-                            "$ref": "#/components/schemas/TypeCount"
-                          }
-                        }
-                      },
-                      "additionalProperties": false
-                    }
-                  },
-                  "required": [
-                    "results",
-                    "next_offset"
-                  ],
-                  "additionalProperties": false
+                  "$ref": "#/components/schemas/SearchResults"
                 }
               }
             }
@@ -1968,73 +1614,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "type": "object",
-                  "properties": {
-                    "properties": {
-                      "type": "array",
-                      "items": {
-                        "type": "object",
-                        "properties": {
-                          "id": {
-                            "type": "string",
-                            "pattern": "^[EPS][1-9][0-9]*$",
-                            "description": "Entity ID: `E…` item, `P…` property, `S…` schema.",
-                            "example": "E2"
-                          },
-                          "key": {
-                            "type": "string"
-                          },
-                          "datatype": {
-                            "$ref": "#/components/schemas/Datatype"
-                          },
-                          "label": {
-                            "$ref": "#/components/schemas/Label"
-                          }
-                        },
-                        "required": [
-                          "id",
-                          "datatype"
-                        ]
-                      }
-                    },
-                    "schemas": {
-                      "type": "array",
-                      "items": {
-                        "type": "object",
-                        "properties": {
-                          "id": {
-                            "type": "string",
-                            "pattern": "^[EPS][1-9][0-9]*$",
-                            "description": "Entity ID: `E…` item, `P…` property, `S…` schema.",
-                            "example": "E2"
-                          },
-                          "key": {
-                            "type": "string"
-                          },
-                          "label": {
-                            "$ref": "#/components/schemas/Label"
-                          },
-                          "applies_to": {
-                            "$ref": "#/components/schemas/TypeFilter"
-                          },
-                          "fields": {
-                            "type": "array",
-                            "items": {
-                              "$ref": "#/components/schemas/SchemaField"
-                            }
-                          }
-                        },
-                        "required": [
-                          "id"
-                        ]
-                      }
-                    }
-                  },
-                  "required": [
-                    "properties",
-                    "schemas"
-                  ],
-                  "additionalProperties": false
+                  "$ref": "#/components/schemas/DataModel"
                 }
               }
             }
@@ -2079,25 +1659,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "type": "object",
-                  "properties": {
-                    "token": {
-                      "type": "string"
-                    },
-                    "expires_at": {
-                      "type": "string",
-                      "format": "date-time"
-                    },
-                    "username": {
-                      "type": "string"
-                    }
-                  },
-                  "required": [
-                    "token",
-                    "expires_at",
-                    "username"
-                  ],
-                  "additionalProperties": false
+                  "$ref": "#/components/schemas/Session"
                 }
               }
             }
@@ -2154,24 +1716,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "type": "object",
-                  "properties": {
-                    "id": {
-                      "type": "string"
-                    },
-                    "name": {
-                      "type": "string"
-                    },
-                    "admin": {
-                      "type": "boolean"
-                    }
-                  },
-                  "required": [
-                    "id",
-                    "name",
-                    "admin"
-                  ],
-                  "additionalProperties": false
+                  "$ref": "#/components/schemas/Identity"
                 }
               }
             }
@@ -2212,46 +1757,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "type": "object",
-                  "properties": {
-                    "password_login": {
-                      "type": "boolean"
-                    },
-                    "oidc": {
-                      "type": "array",
-                      "items": {
-                        "type": "object",
-                        "properties": {
-                          "id": {
-                            "type": "string"
-                          },
-                          "name": {
-                            "type": "string"
-                          },
-                          "kind": {
-                            "type": "string"
-                          },
-                          "flow": {
-                            "type": "string"
-                          },
-                          "issuer": {
-                            "type": "string"
-                          },
-                          "client_id": {
-                            "type": "string"
-                          },
-                          "scopes": {
-                            "type": "string"
-                          }
-                        }
-                      }
-                    }
-                  },
-                  "required": [
-                    "password_login",
-                    "oidc"
-                  ],
-                  "additionalProperties": false
+                  "$ref": "#/components/schemas/AuthConfig"
                 }
               }
             }
@@ -2649,8 +2155,16 @@
                     "pattern": "^[A-Za-z0-9._-]{1,64}$"
                   },
                   "expires_at": {
-                    "type": "string",
-                    "format": "date-time"
+                    "oneOf": [
+                      {
+                        "type": "string",
+                        "format": "date-time"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "description": "Left out or `null`: does not expire."
                   }
                 },
                 "required": [
@@ -2783,28 +2297,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "type": "object",
-                  "properties": {
-                    "providers": {
-                      "type": "array",
-                      "items": {
-                        "$ref": "#/components/schemas/Provider"
-                      }
-                    },
-                    "callback_url": {
-                      "type": "string"
-                    },
-                    "server_sign_in": {
-                      "type": "boolean"
-                    },
-                    "secrets": {
-                      "type": "boolean"
-                    }
-                  },
-                  "required": [
-                    "providers"
-                  ],
-                  "additionalProperties": false
+                  "$ref": "#/components/schemas/ProviderList"
                 }
               }
             }
@@ -2954,7 +2447,10 @@
                       "type": "string"
                     }
                   },
-                  "additionalProperties": false
+                  "additionalProperties": false,
+                  "required": [
+                    "ok"
+                  ]
                 }
               }
             }
@@ -3671,7 +3167,9 @@
             "type": "string"
           },
           "params": {
-            "type": "object"
+            "type": "object",
+            "additionalProperties": true,
+            "description": "Values for building a translated message."
           }
         },
         "required": [
@@ -3790,13 +3288,63 @@
               },
               "message": {
                 "type": "string"
+              },
+              "violations": {
+                "type": "array",
+                "items": {
+                  "$ref": "#/components/schemas/Violation"
+                },
+                "description": "With `validation_failed`."
+              },
+              "current_rev": {
+                "type": "integer",
+                "description": "With `edit_conflict`."
+              },
+              "conflicts": {
+                "type": "array",
+                "items": {
+                  "$ref": "#/components/schemas/Conflict"
+                },
+                "description": "With `edit_conflict`; empty where the server does not merge (delete, restore, revert)."
+              },
+              "merged": {
+                "type": "object",
+                "additionalProperties": true,
+                "description": "With `edit_conflict`: the document with your side in each conflicting part."
+              },
+              "linked_from": {
+                "type": "array",
+                "items": {
+                  "$ref": "#/components/schemas/EntityId"
+                },
+                "description": "With `entity_in_use`."
+              },
+              "id": {
+                "type": "string",
+                "description": "With `entity_deleted`."
+              },
+              "rev": {
+                "type": "integer",
+                "description": "With `entity_deleted`: the deletion revision."
+              },
+              "deleted_by": {
+                "type": "string",
+                "description": "With `entity_deleted`."
+              },
+              "deleted_at": {
+                "type": "string",
+                "format": "date-time",
+                "description": "With `entity_deleted`."
+              },
+              "retry_after": {
+                "type": "integer",
+                "description": "With `too_many_attempts`: seconds."
               }
             },
             "required": [
               "code",
               "message"
-            ],
-            "description": "Some codes add fields: `edit_conflict` `current_rev`, `conflicts`, `merged`; `entity_in_use` `linked_from`; `entity_deleted` `id`, `rev`, `deleted_by`, `deleted_at`; `too_many_attempts` `retry_after`."
+            ]
           }
         },
         "required": [
@@ -3820,7 +3368,9 @@
             "type": "string"
           },
           "params": {
-            "type": "object"
+            "type": "object",
+            "additionalProperties": true,
+            "description": "Values for building a translated message."
           }
         },
         "required": [
@@ -4031,7 +3581,18 @@
               }
             ]
           }
-        }
+        },
+        "required": [
+          "id",
+          "identity",
+          "display_name",
+          "email",
+          "provider_id",
+          "role",
+          "status",
+          "created_at",
+          "last_seen_at"
+        ]
       },
       "ApiToken": {
         "type": "object",
@@ -4076,7 +3637,15 @@
             "type": "string",
             "description": "Only in the response that creates it."
           }
-        }
+        },
+        "required": [
+          "id",
+          "name",
+          "prefix",
+          "expires_at",
+          "last_used_at",
+          "created_at"
+        ]
       },
       "Provider": {
         "type": "object",
@@ -4133,25 +3702,46 @@
           "has_secret": {
             "type": "boolean"
           },
-          "created_at": {
-            "type": "string",
-            "format": "date-time"
-          },
-          "updated_at": {
-            "type": "string",
-            "format": "date-time"
-          },
           "keys": {
+            "description": "Cached signing keys, in the list only; `null` when disabled, and for GitHub.",
             "oneOf": [
               {
-                "type": "object"
+                "type": "object",
+                "properties": {
+                  "keys": {
+                    "type": "integer"
+                  },
+                  "error": {
+                    "type": "string",
+                    "description": "Why the last fetch failed."
+                  }
+                },
+                "required": [
+                  "keys"
+                ],
+                "additionalProperties": false
               },
               {
                 "type": "null"
               }
             ]
           }
-        }
+        },
+        "required": [
+          "id",
+          "name",
+          "issuer",
+          "audience",
+          "client_id",
+          "scopes",
+          "id_claim",
+          "name_claim",
+          "signup",
+          "enabled",
+          "kind",
+          "flow",
+          "has_secret"
+        ]
       },
       "ProviderInput": {
         "type": "object",
@@ -4213,6 +3803,644 @@
         "required": [
           "name",
           "client_id"
+        ],
+        "additionalProperties": false
+      },
+      "Conflict": {
+        "type": "object",
+        "description": "A part both sides changed differently. A side that does not have the part is left out.",
+        "properties": {
+          "path": {
+            "type": "string"
+          },
+          "statement_id": {
+            "type": "string"
+          },
+          "base": {},
+          "theirs": {},
+          "ours": {}
+        },
+        "required": [
+          "path"
+        ],
+        "additionalProperties": false
+      },
+      "Health": {
+        "type": "object",
+        "properties": {
+          "status": {
+            "type": "string",
+            "enum": [
+              "ok",
+              "degraded"
+            ]
+          },
+          "database": {
+            "type": "boolean"
+          },
+          "qlever": {
+            "oneOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "sync_lag": {
+            "oneOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "search": {
+            "type": "object",
+            "properties": {
+              "engine": {
+                "type": "string",
+                "enum": [
+                  "postgres",
+                  "meilisearch",
+                  "opensearch"
+                ]
+              },
+              "lag": {
+                "oneOf": [
+                  {
+                    "type": "integer"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              }
+            },
+            "additionalProperties": false,
+            "required": [
+              "engine",
+              "lag"
+            ]
+          },
+          "login": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "status",
+          "database",
+          "qlever",
+          "sync_lag",
+          "search",
+          "login"
+        ]
+      },
+      "EntityList": {
+        "type": "object",
+        "properties": {
+          "entities": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ListEntry"
+            }
+          },
+          "next": {
+            "oneOf": [
+              {
+                "type": "string",
+                "pattern": "^[EPS][1-9][0-9]*$",
+                "description": "Entity ID: `E…` item, `P…` property, `S…` schema.",
+                "example": "E2"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "entities",
+          "next"
+        ],
+        "additionalProperties": false
+      },
+      "ExternalIdMatches": {
+        "type": "object",
+        "properties": {
+          "property": {
+            "type": "string"
+          },
+          "value": {
+            "type": "string"
+          },
+          "entities": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "pattern": "^[EPS][1-9][0-9]*$",
+              "description": "Entity ID: `E…` item, `P…` property, `S…` schema.",
+              "example": "E2"
+            }
+          }
+        },
+        "required": [
+          "property",
+          "value",
+          "entities"
+        ],
+        "additionalProperties": false
+      },
+      "Change": {
+        "type": "object",
+        "properties": {
+          "seq": {
+            "type": "integer"
+          },
+          "id": {
+            "type": "string",
+            "pattern": "^[EPS][1-9][0-9]*$",
+            "description": "Entity ID: `E…` item, `P…` property, `S…` schema.",
+            "example": "E2"
+          },
+          "kind": {
+            "$ref": "#/components/schemas/Kind"
+          },
+          "rev": {
+            "type": "integer"
+          },
+          "action": {
+            "type": "string",
+            "enum": [
+              "create",
+              "edit",
+              "delete",
+              "restore"
+            ]
+          },
+          "author": {
+            "type": "string"
+          },
+          "author_name": {
+            "type": "string"
+          },
+          "comment": {
+            "type": "string"
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "label": {
+            "$ref": "#/components/schemas/Label"
+          }
+        },
+        "required": [
+          "seq",
+          "id",
+          "kind",
+          "rev",
+          "action",
+          "author",
+          "created_at"
+        ]
+      },
+      "ChangeList": {
+        "type": "object",
+        "properties": {
+          "changes": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Change"
+            }
+          },
+          "next": {
+            "oneOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "changes",
+          "next"
+        ],
+        "additionalProperties": false
+      },
+      "SearchResult": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^[EPS][1-9][0-9]*$",
+            "description": "Entity ID: `E…` item, `P…` property, `S…` schema.",
+            "example": "E2"
+          },
+          "kind": {
+            "$ref": "#/components/schemas/Kind"
+          },
+          "match": {
+            "$ref": "#/components/schemas/SearchMatch"
+          },
+          "label": {
+            "$ref": "#/components/schemas/Label"
+          },
+          "description": {
+            "$ref": "#/components/schemas/Label"
+          }
+        },
+        "required": [
+          "id",
+          "kind",
+          "match"
+        ],
+        "additionalProperties": false
+      },
+      "SearchResults": {
+        "type": "object",
+        "properties": {
+          "results": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SearchResult"
+            }
+          },
+          "next_offset": {
+            "oneOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "total": {
+            "type": "object",
+            "properties": {
+              "value": {
+                "type": "integer"
+              },
+              "exact": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "value",
+              "exact"
+            ],
+            "additionalProperties": false
+          },
+          "facets": {
+            "type": "object",
+            "properties": {
+              "kind": {
+                "type": "array",
+                "items": {
+                  "$ref": "#/components/schemas/Count"
+                }
+              },
+              "type": {
+                "type": "array",
+                "items": {
+                  "$ref": "#/components/schemas/TypeCount"
+                }
+              }
+            },
+            "additionalProperties": false
+          }
+        },
+        "required": [
+          "results",
+          "next_offset",
+          "total"
+        ],
+        "additionalProperties": false
+      },
+      "DiffChange": {
+        "type": "object",
+        "properties": {
+          "op": {
+            "type": "string",
+            "enum": [
+              "added",
+              "removed",
+              "changed"
+            ]
+          },
+          "path": {
+            "type": "string"
+          },
+          "property": {
+            "type": "string"
+          },
+          "statement": {
+            "type": "string"
+          },
+          "old": {},
+          "new": {}
+        },
+        "required": [
+          "op",
+          "path"
+        ],
+        "additionalProperties": false
+      },
+      "Diff": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^[EPS][1-9][0-9]*$",
+            "description": "Entity ID: `E…` item, `P…` property, `S…` schema.",
+            "example": "E2"
+          },
+          "from": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/RevisionMeta"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "to": {
+            "$ref": "#/components/schemas/RevisionMeta"
+          },
+          "changes": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/DiffChange"
+            }
+          },
+          "referenced_labels": {
+            "type": "object",
+            "additionalProperties": {
+              "$ref": "#/components/schemas/Label"
+            }
+          }
+        },
+        "required": [
+          "id",
+          "from",
+          "to",
+          "changes",
+          "referenced_labels"
+        ]
+      },
+      "History": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^[EPS][1-9][0-9]*$",
+            "description": "Entity ID: `E…` item, `P…` property, `S…` schema.",
+            "example": "E2"
+          },
+          "revisions": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/RevisionMeta"
+            }
+          }
+        },
+        "required": [
+          "id",
+          "revisions"
+        ],
+        "additionalProperties": false
+      },
+      "Revision": {
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/Entity"
+          },
+          {
+            "type": "object",
+            "properties": {
+              "revision": {
+                "$ref": "#/components/schemas/RevisionMeta"
+              }
+            },
+            "required": [
+              "revision"
+            ]
+          }
+        ]
+      },
+      "ModelProperty": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^[EPS][1-9][0-9]*$",
+            "description": "Entity ID: `E…` item, `P…` property, `S…` schema.",
+            "example": "E2"
+          },
+          "key": {
+            "type": "string"
+          },
+          "datatype": {
+            "$ref": "#/components/schemas/Datatype"
+          },
+          "label": {
+            "$ref": "#/components/schemas/Label"
+          }
+        },
+        "required": [
+          "id",
+          "datatype"
+        ]
+      },
+      "ModelSchema": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^[EPS][1-9][0-9]*$",
+            "description": "Entity ID: `E…` item, `P…` property, `S…` schema.",
+            "example": "E2"
+          },
+          "key": {
+            "type": "string"
+          },
+          "label": {
+            "$ref": "#/components/schemas/Label"
+          },
+          "applies_to": {
+            "$ref": "#/components/schemas/TypeFilter"
+          },
+          "fields": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SchemaField"
+            }
+          }
+        },
+        "required": [
+          "id",
+          "applies_to",
+          "fields"
+        ]
+      },
+      "DataModel": {
+        "type": "object",
+        "properties": {
+          "properties": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ModelProperty"
+            }
+          },
+          "schemas": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ModelSchema"
+            }
+          }
+        },
+        "required": [
+          "properties",
+          "schemas"
+        ],
+        "additionalProperties": false
+      },
+      "SignInProvider": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "kind": {
+            "type": "string",
+            "enum": [
+              "oidc",
+              "github"
+            ]
+          },
+          "flow": {
+            "type": "string",
+            "enum": [
+              "server",
+              "browser"
+            ]
+          },
+          "issuer": {
+            "type": "string"
+          },
+          "client_id": {
+            "type": "string"
+          },
+          "scopes": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "name",
+          "kind",
+          "flow",
+          "issuer",
+          "client_id",
+          "scopes"
+        ]
+      },
+      "AuthConfig": {
+        "type": "object",
+        "properties": {
+          "password_login": {
+            "type": "boolean"
+          },
+          "oidc": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SignInProvider"
+            }
+          }
+        },
+        "required": [
+          "password_login",
+          "oidc"
+        ],
+        "additionalProperties": false
+      },
+      "Session": {
+        "type": "object",
+        "properties": {
+          "token": {
+            "type": "string"
+          },
+          "expires_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "username": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "token",
+          "expires_at",
+          "username"
+        ],
+        "additionalProperties": false
+      },
+      "Identity": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "admin": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "id",
+          "name",
+          "admin"
+        ],
+        "additionalProperties": false
+      },
+      "ProviderList": {
+        "type": "object",
+        "properties": {
+          "providers": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Provider"
+            }
+          },
+          "callback_url": {
+            "type": "string",
+            "description": "The redirect URI to register for providers with `flow: server`."
+          },
+          "server_sign_in": {
+            "type": "boolean"
+          },
+          "secrets": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "providers",
+          "callback_url",
+          "server_sign_in",
+          "secrets"
         ],
         "additionalProperties": false
       }

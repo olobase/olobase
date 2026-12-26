@@ -6,6 +6,7 @@ mod common;
 use common::*;
 use reqwest::StatusCode;
 use serde_json::{Value, json};
+use sqlx::Connection;
 
 /// Checks `v` against a schema of the document (the subset it uses: `$ref`,
 /// `type`, `properties`, `required`, `additionalProperties`, `items`,
@@ -161,6 +162,17 @@ async fn responses_fit_the_document() {
     fits(&spec, "post", "/entities", s, &e);
     assert_eq!(s, StatusCode::CREATED, "{e}");
     let id = e["id"].as_str().unwrap().to_owned();
+    let (s, b) = app
+        .post(
+            "/entities",
+            json!({"kind":"schema","key":"person","labels":{"en":"Person"},
+                   "applies_to":{"instance_of":["E1"]},
+                   "fields":[{"property":"born","type":"time","required":true,"multiple":false,
+                              "qualifiers":[{"property":"place","type":"string"}]}]}),
+        )
+        .await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+    fits(&spec, "post", "/entities", s, &b);
 
     for (path, doc_path) in [
         (
@@ -211,6 +223,15 @@ async fn responses_fit_the_document() {
         .await;
     assert_eq!(s, StatusCode::OK, "merged: {b}");
     let (s, b) = app
+        .put(
+            &format!("/entities/{id}"),
+            json!({"base_rev":1,"kind":"item","labels":{"en":"Third"}}),
+        )
+        .await;
+    assert_eq!(s, StatusCode::CONFLICT, "{b}");
+    assert!(b["error"]["merged"].is_object(), "{b}");
+    fits(&spec, "put", "/entities/{id}", s, &b);
+    let (s, b) = app
         .post("/entities", json!({"kind":"item","labels":{"en":" x"}}))
         .await;
     fits(&spec, "post", "/entities", s, &b);
@@ -228,6 +249,37 @@ async fn responses_fit_the_document() {
         .await;
     fits(&spec, "post", "/auth/login", s, &b);
     let token = b["token"].as_str().unwrap().to_owned();
+    // So that the lists are not empty. Disabled: the issuer is not fetched.
+    for (path, body) in [
+        ("/admin/api-tokens", json!({"name":"bot"})),
+        (
+            "/admin/oidc-providers",
+            json!({"name":"Company account","issuer":"https://id.example.org","audience":"olobase",
+                   "client_id":"olobase","enabled":false}),
+        ),
+    ] {
+        let r = app
+            .http
+            .post(format!("{}{path}", app.url))
+            .bearer_auth(&token)
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        let s = r.status();
+        let b: Value = r.json().await.unwrap();
+        assert_eq!(s, StatusCode::CREATED, "{b}");
+        fits(&spec, "post", path, s, &b);
+    }
+    let mut db = sqlx::PgConnection::connect(&app.db_url).await.unwrap();
+    sqlx::query(
+        "INSERT INTO member (id, identity, display_name, status)
+         VALUES (gen_random_uuid(), 'oidc:id.example.org:1', 'Ada', 'pending')",
+    )
+    .execute(&mut db)
+    .await
+    .unwrap();
+    db.close().await.unwrap();
     for (path, doc_path) in [
         ("/auth/whoami", "/auth/whoami"),
         ("/admin/members", "/admin/members"),
@@ -244,18 +296,23 @@ async fn responses_fit_the_document() {
         let s = r.status();
         let b: Value = r.json().await.unwrap();
         fits(&spec, "get", doc_path, s, &b);
+        for list in ["members", "tokens", "providers"] {
+            assert_ne!(b[list], json!([]), "{path}: nothing to check");
+        }
     }
+
+    // Refused: another entity links to it.
     let r = app
         .http
-        .post(format!("{}/admin/api-tokens", app.url))
-        .bearer_auth(&token)
-        .json(&json!({"name":"bot"}))
+        .delete(format!("{}/entities/E1?base_rev=1", app.url))
+        .bearer_auth(TOKEN)
         .send()
         .await
         .unwrap();
     let s = r.status();
     let b: Value = r.json().await.unwrap();
-    fits(&spec, "post", "/admin/api-tokens", s, &b);
+    assert_eq!(s, StatusCode::CONFLICT, "{b}");
+    fits(&spec, "delete", "/entities/{id}", s, &b);
 
     // Delete, then read the deleted entity.
     let (_, cur) = app.get(&format!("/entities/{id}")).await;
