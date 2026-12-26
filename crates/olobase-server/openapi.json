@@ -2132,6 +2132,16 @@
                 }
               }
             }
+          },
+          "503": {
+            "description": "Error. `code`: `unavailable`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
           }
         },
         "security": []
@@ -2151,6 +2161,16 @@
           },
           "400": {
             "description": "Error. `code`: `bad_request`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Error. `code`: `unavailable`",
             "content": {
               "application/json": {
                 "schema": {

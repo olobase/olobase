@@ -1907,6 +1907,26 @@ async fn server_sign_in() {
             .unwrap();
     assert!(!sealed.windows(6).any(|w| w == b"s3cret"));
 
+    // With a secret that cannot be read (another OLOBASE_SECRET_KEY) the
+    // provider is not offered, and the admin sees that the secret is missing.
+    let store = "UPDATE oidc_provider SET client_secret = $2 WHERE id = $1::uuid";
+    for (secret, readable) in [(b"unreadable".to_vec(), false), (sealed, true)] {
+        sqlx::query(store)
+            .bind(&id)
+            .bind(secret)
+            .execute(&mut db)
+            .await
+            .unwrap();
+        let (_, config) = app.get("/auth/config").await;
+        assert_eq!(config["oidc"].as_array().unwrap().len(), readable as usize);
+        let r = as_admin(app.http.get(format!("{}/admin/oidc-providers", app.url)))
+            .send()
+            .await
+            .unwrap();
+        let list: Value = r.json().await.unwrap();
+        assert_eq!(list["providers"][0]["has_secret"], readable);
+    }
+
     let browser = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .build()

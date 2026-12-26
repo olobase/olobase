@@ -339,6 +339,8 @@ async fn auth_config(State(state): State<Arc<AppState>>) -> Result<Response, Api
             .await?;
     let oidc: Vec<_> = rows
         .iter()
+        // Offering a sign-in that can only fail helps nobody.
+        .filter(|p| state.can_sign_in(p))
         .map(|p| {
             json!({ "id": p.id, "name": p.name, "kind": p.kind, "flow": p.flow,
                     "issuer": p.issuer, "client_id": p.client_id, "scopes": p.scopes })
@@ -363,7 +365,7 @@ async fn list_providers(
         .into_iter()
         .map(|p| {
             let keys = p.enabled.then(|| status.get(&p.issuer).cloned()).flatten();
-            let has_secret = p.client_secret.is_some();
+            let has_secret = state.client_secret(&p).is_some();
             let mut v = json!(p);
             v["keys"] = json!(keys);
             v["has_secret"] = json!(has_secret);
@@ -590,7 +592,7 @@ async fn provider_json(state: &AppState, id: uuid::Uuid) -> Result<serde_json::V
         .bind(id)
         .fetch_one(&state.pool)
         .await?;
-    let has_secret = p.client_secret.is_some();
+    let has_secret = state.client_secret(&p).is_some();
     let mut v = json!(p);
     v["has_secret"] = json!(has_secret);
     Ok(v)
@@ -614,6 +616,8 @@ fn callback_url(state: &AppState, headers: &HeaderMap) -> String {
 }
 
 const LOGIN_COOKIE: &str = "olobase_login";
+const NO_SESSIONS: &str = "signing in through the server is not set up: it needs \
+    OLOBASE_ADMIN_PASSWORD_HASH and OLOBASE_SESSION_SECRET (./setup.sh admin-password)";
 
 #[derive(Deserialize)]
 struct StartParams {
@@ -632,7 +636,7 @@ async fn oidc_start(
     let sessions = state
         .sessions
         .clone()
-        .ok_or_else(|| ApiError::NotFound("signing in through the server is not set up".into()))?;
+        .ok_or_else(|| ApiError::Unavailable(NO_SESSIONS.into()))?;
     let return_to = reqwest::Url::parse(&params.return_to)
         .ok()
         .filter(|u| {
@@ -687,7 +691,7 @@ async fn oidc_callback(
     let sessions = state
         .sessions
         .clone()
-        .ok_or_else(|| ApiError::NotFound("signing in through the server is not set up".into()))?;
+        .ok_or_else(|| ApiError::Unavailable(NO_SESSIONS.into()))?;
     let login = headers
         .get_all(header::COOKIE)
         .iter()

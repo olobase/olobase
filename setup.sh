@@ -7,6 +7,9 @@
 # olobase image and starts olobase + PostgreSQL + QLever with docker compose.
 # Run it once per installation; afterwards use docker compose directly.
 #
+#   ./setup.sh admin-password        sets or changes the admin password
+#   ./setup.sh sign-out-everywhere   ends every session
+#
 # Non-interactive use: set the answers as environment variables
 # (OLOBASE_BASE_IRI, OLOBASE_PORT, OLOBASE_BIND, OLOBASE_LANGUAGES,
 # OLOBASE_FALLBACK, OLOBASE_CORS_ORIGINS, OLOBASE_ADMIN_PASSWORD, INSTALL_PANEL,
@@ -69,6 +72,51 @@ if [[ "${1:-}" == "sign-out-everywhere" ]]; then
   bold "New session key written to $ENV_FILE; restarting olobase"
   "${COMPOSE[@]}" up -d olobase
   info "Every admin session has ended. Sign in again."
+  exit 0
+fi
+
+# Asks for the admin password (unless OLOBASE_ADMIN_PASSWORD is set).
+ask_admin_password() {
+  local again
+  info "User name: admin. The password is stored only as a hash."
+  if [[ -z "${OLOBASE_ADMIN_PASSWORD:-}" ]]; then
+    $YES && fail "OLOBASE_ADMIN_PASSWORD is required with --yes."
+    while true; do
+      read -r -s -p "  Admin password (at least 12 characters): " OLOBASE_ADMIN_PASSWORD; echo
+      if (( ${#OLOBASE_ADMIN_PASSWORD} < 12 )); then info "Too short."; continue; fi
+      read -r -s -p "  Again: " again; echo
+      [[ "$again" == "$OLOBASE_ADMIN_PASSWORD" ]] && break
+      info "The passwords do not match."
+    done
+  fi
+  (( ${#OLOBASE_ADMIN_PASSWORD} >= 12 )) || fail "The admin password must be at least 12 characters."
+}
+
+# ./setup.sh admin-password: sets or changes the admin password of an
+# installation, and adds the session and encryption keys if they are missing.
+if [[ "${1:-}" == "admin-password" ]]; then
+  [[ -f "$ENV_FILE" ]] || fail "$ENV_FILE does not exist: run ./setup.sh first."
+  bold "Admin account"
+  ask_admin_password
+  HASH=$(printf '%s\n' "$OLOBASE_ADMIN_PASSWORD" \
+    | "${COMPOSE[@]}" run --rm --no-deps -T olobase admin-password)
+  unset OLOBASE_ADMIN_PASSWORD
+  [[ "$HASH" == '$argon2id$'* ]] || fail "Could not hash the password."
+  umask 077
+  tmp=$(mktemp "$DEPLOY/.env.XXXXXX")
+  # Empty settings count as missing.
+  grep -Ev '^OLOBASE_(ADMIN_PASSWORD_HASH=|SESSION_SECRET=$|SECRET_KEY=$)' "$ENV_FILE" > "$tmp" || true
+  if [[ -s "$tmp" && -n "$(tail -c 1 "$tmp")" ]]; then echo >> "$tmp"; fi
+  echo "OLOBASE_ADMIN_PASSWORD_HASH='$HASH'" >> "$tmp"
+  grep -q '^OLOBASE_SESSION_SECRET=' "$tmp" || echo "OLOBASE_SESSION_SECRET=$(secret 32)" >> "$tmp"
+  if ! grep -q '^OLOBASE_SECRET_KEY=' "$tmp"; then
+    echo "OLOBASE_SECRET_KEY=$(secret 32)" >> "$tmp"
+    info "New encryption key: client secrets of sign-in providers stored earlier have to be entered again."
+  fi
+  mv "$tmp" "$ENV_FILE"
+  bold "Written to $ENV_FILE; restarting olobase"
+  "${COMPOSE[@]}" up -d --no-deps olobase
+  info "Sign in as admin with the new password."
   exit 0
 fi
 
@@ -148,18 +196,7 @@ ask OLOBASE_TRUSTED_PROXIES "Trusted proxy addresses or networks, comma-separate
 echo
 
 bold "Admin account"
-info "User name: admin. The password is stored only as a hash."
-if [[ -z "${OLOBASE_ADMIN_PASSWORD:-}" ]]; then
-  $YES && fail "OLOBASE_ADMIN_PASSWORD is required with --yes."
-  while true; do
-    read -r -s -p "  Admin password (at least 12 characters): " OLOBASE_ADMIN_PASSWORD; echo
-    if (( ${#OLOBASE_ADMIN_PASSWORD} < 12 )); then info "Too short."; continue; fi
-    read -r -s -p "  Again: " again; echo
-    [[ "$again" == "$OLOBASE_ADMIN_PASSWORD" ]] && break
-    info "The passwords do not match."
-  done
-fi
-(( ${#OLOBASE_ADMIN_PASSWORD} >= 12 )) || fail "The admin password must be at least 12 characters."
+ask_admin_password
 echo
 
 bold "Login protection"
@@ -216,9 +253,7 @@ ${PANEL_SOURCE:+PANEL_SOURCE=$PANEL_SOURCE}
 ${POSTGRES_HOST_PORT:+POSTGRES_HOST_PORT=$POSTGRES_HOST_PORT}
 ${QLEVER_HOST_PORT:+QLEVER_HOST_PORT=$QLEVER_HOST_PORT}
 
-# Admin account. New password:
-#   docker compose -f deploy/docker-compose.yml run --rm --no-deps olobase admin-password
-# then replace the hash below and restart olobase.
+# Admin account. New password: ./setup.sh admin-password
 OLOBASE_ADMIN_PASSWORD_HASH='$HASH'
 OLOBASE_SESSION_SECRET=$(secret 32)
 # Encrypts the client secrets of sign-in providers in the database. Keep it:

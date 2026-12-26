@@ -87,6 +87,23 @@ pub struct AppState {
     pub cors_origins: Vec<String>,
 }
 
+impl AppState {
+    /// A provider's client secret, if there is one that can be read (not
+    /// after `OLOBASE_SECRET_KEY` changed).
+    fn client_secret(&self, p: &oidc::Provider) -> Option<String> {
+        let sealed = p.client_secret.as_ref()?;
+        self.secret_box.as_ref()?.open(sealed, p.id.as_bytes())
+    }
+
+    /// Whether a sign-in through this provider can work with the server's
+    /// settings.
+    fn can_sign_in(&self, p: &oidc::Provider) -> bool {
+        p.flow != "server"
+            || (self.sessions.is_some()
+                && (p.client_secret.is_none() || self.client_secret(p).is_some()))
+    }
+}
+
 /// Connects to PostgreSQL and applies migrations.
 pub async fn connect(config: &Config) -> Result<PgPool, Box<dyn std::error::Error>> {
     let pool = PgPoolOptions::new()
