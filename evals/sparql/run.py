@@ -20,8 +20,10 @@ import http.server
 import itertools
 import json
 import os
+import pwd
 import re
 import secrets
+import shutil
 import signal
 import subprocess
 import sys
@@ -358,11 +360,18 @@ def main():
     # `kill` too must remove the containers.
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(1))
 
+    if args.command == "ask" and not args.model:
+        parser.error("ask needs --model")
+    for program in ("cargo", "docker"):
+        if not shutil.which(program):
+            hint = ""
+            if os.geteuid() == 0 and (owner := (ROOT / "Cargo.toml").stat().st_uid):
+                hint = f" You are root; run this as {pwd.getpwuid(owner).pw_name}, who owns these files."
+            sys.exit(f"`{program}` is not installed for this user.{hint}")
+
     if args.command == "check":
         with Server() as server:
             sys.exit(0 if check(server, questions) else 1)
-    if not args.model:
-        parser.error("ask needs --model")
     key = os.environ.get("OLOBASE_EVAL_KEY")
     if key is None:
         key = getpass.getpass("API key (empty: none): ")
