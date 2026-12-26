@@ -3124,10 +3124,18 @@
                     },
                     "error": {
                       "type": "string"
+                    },
+                    "log": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/AiLogLine"
+                      },
+                      "description": "What happened, step by step; never the API key."
                     }
                   },
                   "required": [
-                    "ok"
+                    "ok",
+                    "log"
                   ],
                   "additionalProperties": false
                 }
@@ -3280,10 +3288,18 @@
                     },
                     "error": {
                       "type": "string"
+                    },
+                    "log": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/AiLogLine"
+                      },
+                      "description": "What happened, step by step; never the API key."
                     }
                   },
                   "required": [
-                    "ok"
+                    "ok",
+                    "log"
                   ],
                   "additionalProperties": false
                 }
@@ -5772,6 +5788,23 @@
           "check",
           "model",
           "usage"
+        ],
+        "additionalProperties": false
+      },
+      "AiLogLine": {
+        "type": "object",
+        "properties": {
+          "ms": {
+            "type": "integer",
+            "description": "Milliseconds since the start."
+          },
+          "text": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "ms",
+          "text"
         ],
         "additionalProperties": false
       }

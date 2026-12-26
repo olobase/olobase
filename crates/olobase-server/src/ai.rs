@@ -32,6 +32,8 @@ use crate::error::ApiError;
 
 /// How long a model may take for one answer.
 const MODEL_TIMEOUT: Duration = Duration::from_secs(120);
+/// How long to wait before asking a busy provider again.
+const BUSY_WAITS: [Duration; 2] = [Duration::from_secs(1), Duration::from_secs(4)];
 /// How long a provider may take to list its models.
 const LIST_TIMEOUT: Duration = Duration::from_secs(20);
 /// Room for the answer, including what a model thinks before it.
@@ -92,7 +94,7 @@ impl ModelError {
                 }
                 402 => "the account at the model provider has no credit left; tell an admin".into(),
                 404 => "the model provider does not know this model; tell an admin".into(),
-                429 | 529 => {
+                429 | 503 | 529 => {
                     "the model provider is busy or its limit is reached; try again later".into()
                 }
                 _ => format!("the model provider answered with an error ({status})"),
@@ -100,6 +102,33 @@ impl ModelError {
             other => other.to_string(),
         };
         ApiError::Model(message)
+    }
+}
+
+/// What happened while a provider was asked, for the admin who tries a model
+/// out. Never the key, and of answers only what the server reads from them.
+struct Log {
+    started: Instant,
+    lines: Mutex<Vec<Value>>,
+}
+
+impl Log {
+    fn new() -> Log {
+        Log {
+            started: Instant::now(),
+            lines: Mutex::default(),
+        }
+    }
+
+    fn add(&self, text: String) {
+        tracing::debug!("{text}");
+        let ms = self.started.elapsed().as_millis() as u64;
+        let line = json!({ "ms": ms, "text": text });
+        self.lines.lock().expect("log lock poisoned").push(line);
+    }
+
+    fn lines(self) -> Vec<Value> {
+        self.lines.into_inner().expect("log lock poisoned")
     }
 }
 
@@ -129,6 +158,7 @@ impl AiClient {
         key: Option<&str>,
         system: &str,
         turns: &[Turn],
+        log: &Log,
     ) -> Result<(String, Usage), ModelError> {
         let messages: Vec<Value> = turns
             .iter()
@@ -165,7 +195,7 @@ impl AiClient {
             }
             r
         };
-        let v = self.send(request, key).await?;
+        let v = self.send(request, key, log).await?;
         if m.api == "anthropic" {
             read_anthropic(&v)
         } else {
@@ -174,7 +204,12 @@ impl AiClient {
     }
 
     /// The names of the models the provider offers for this key.
-    async fn available(&self, m: &AiModel, key: Option<&str>) -> Result<Vec<String>, ModelError> {
+    async fn available(
+        &self,
+        m: &AiModel,
+        key: Option<&str>,
+        log: &Log,
+    ) -> Result<Vec<String>, ModelError> {
         let request = if m.api == "anthropic" {
             let r = self
                 .http
@@ -191,7 +226,7 @@ impl AiClient {
                 None => r,
             }
         };
-        let v = self.send(request.timeout(LIST_TIMEOUT), key).await?;
+        let v = self.send(request.timeout(LIST_TIMEOUT), key, log).await?;
         let mut names: Vec<String> = v["data"]
             .as_array()
             .into_iter()
@@ -207,9 +242,17 @@ impl AiClient {
 
     async fn send(
         &self,
-        request: reqwest::RequestBuilder,
+        mut request: reqwest::RequestBuilder,
         key: Option<&str>,
+        log: &Log,
     ) -> Result<Value, ModelError> {
+        if let Some(Ok(r)) = request.try_clone().map(|r| r.build()) {
+            log.add(format!("→ {} {}", r.method(), r.url()));
+        }
+        log.add(match key {
+            Some(k) => format!("  with an API key of {} characters", k.chars().count()),
+            None => "  without an API key".to_owned(),
+        });
         let unreachable = |e: reqwest::Error| {
             ModelError::Unreachable(if e.is_timeout() {
                 "no answer in time".to_owned()
@@ -217,9 +260,29 @@ impl AiClient {
                 source_message(&e)
             })
         };
-        let res = request.send().await.map_err(unreachable)?;
+        // Busy for a moment (503; Anthropic: 529): worth another try. Not
+        // 429: that is the account's own limit.
+        let mut waits = BUSY_WAITS.iter();
+        let res = loop {
+            let again = request.try_clone();
+            let res = request.send().await.map_err(unreachable)?;
+            log.add(format!("← {}", res.status()));
+            match (res.status().as_u16(), again, waits.next()) {
+                (503 | 529, Some(r), Some(wait)) => {
+                    log.add(format!(
+                        "  the provider is busy; trying again in {} s",
+                        wait.as_secs()
+                    ));
+                    tokio::time::sleep(*wait).await;
+                    log.add("→ the same request again".to_owned());
+                    request = r;
+                }
+                _ => break res,
+            }
+        };
         let status = res.status();
         let body = res.bytes().await.map_err(unreachable)?;
+        log.add(format!("  {} bytes received", body.len()));
         let v: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
         if !status.is_success() {
             let mut message = provider_message(&v)
@@ -651,16 +714,30 @@ pub async fn test_model(
         role: "user",
         text: "Answer with the word: ready".into(),
     }];
-    let started = Instant::now();
+    let log = Log::new();
+    log.add(format!("model {} ({} API)", m.model, m.api));
+    log.add(format!("question: {}", turns[0].text));
     let result = state
         .ai
-        .ask(&m, key.as_deref(), "You answer briefly.", &turns)
+        .ask(&m, key.as_deref(), "You answer briefly.", &turns, &log)
         .await;
-    Ok(Json(match result {
-        Ok(_) => json!({ "ok": true, "ms": started.elapsed().as_millis() as u64 }),
-        Err(e) => json!({ "ok": false, "error": e.to_string() }),
-    })
-    .into_response())
+    let ms = log.started.elapsed().as_millis() as u64;
+    let mut v = match result {
+        Ok((text, usage)) => {
+            log.add(format!("answer: {}", quoted(text.trim())));
+            log.add(format!(
+                "{} tokens in, {} tokens out",
+                usage.input_tokens, usage.output_tokens
+            ));
+            json!({ "ok": true, "ms": ms })
+        }
+        Err(e) => {
+            log.add(format!("failed: {e}"));
+            json!({ "ok": false, "error": e.to_string() })
+        }
+    };
+    v["log"] = json!(log.lines());
+    Ok(Json(v).into_response())
 }
 
 /// `POST /admin/ai-models/available`: the names of the models a provider
@@ -678,11 +755,19 @@ pub async fn available_models(
         o.insert("model".into(), json!("-"));
     }
     let (m, key) = unsaved(&state, v).await?;
-    Ok(Json(match state.ai.available(&m, key.as_deref()).await {
-        Ok(models) => json!({ "ok": true, "models": models }),
-        Err(e) => json!({ "ok": false, "error": e.to_string() }),
-    })
-    .into_response())
+    let log = Log::new();
+    let mut v = match state.ai.available(&m, key.as_deref(), &log).await {
+        Ok(models) => {
+            log.add(format!("{} models", models.len()));
+            json!({ "ok": true, "models": models })
+        }
+        Err(e) => {
+            log.add(format!("failed: {e}"));
+            json!({ "ok": false, "error": e.to_string() })
+        }
+    };
+    v["log"] = json!(log.lines());
+    Ok(Json(v).into_response())
 }
 
 /// Settings that are only tried out, with the key of the stored model `id`
@@ -1021,7 +1106,7 @@ impl Chat<'_> {
             let (text, usage) = self
                 .state
                 .ai
-                .ask(self.model, self.key, &self.system, &self.turns)
+                .ask(self.model, self.key, &self.system, &self.turns, &Log::new())
                 .await
                 .map_err(ChatError::Model)?;
             self.usage.input_tokens += usage.input_tokens;

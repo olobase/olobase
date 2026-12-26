@@ -313,7 +313,7 @@ async fn responses_fit_the_document() {
         ),
         (
             "/admin/ai-models",
-            json!({"name":"Local","api":"openai","base_url":model_url,"model":"m",
+            json!({"name":"Local","api":"openai","base_url":model_url.clone(),"model":"m",
                    "api_key":"sk-test-0123456789"}),
         ),
     ] {
@@ -362,6 +362,19 @@ async fn responses_fit_the_document() {
         }
     }
 
+    for path in ["/admin/ai-models/test", "/admin/ai-models/available"] {
+        let r = app
+            .http
+            .post(format!("{}{path}", app.url))
+            .bearer_auth(&token)
+            .json(&json!({"name":"x","api":"openai","base_url":model_url,"model":"m"}))
+            .send()
+            .await
+            .unwrap();
+        let s = r.status();
+        let b: Value = r.json().await.unwrap();
+        fits(&spec, "post", path, s, &b);
+    }
     for (body, status) in [
         (json!({"task":"write","question":"things"}), StatusCode::OK),
         (json!({"task":"explain","query":"ASK {}"}), StatusCode::OK),

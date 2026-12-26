@@ -167,6 +167,11 @@ async fn admins_set_models_up() {
     assert_eq!((s, &b["ok"]), (StatusCode::OK, &json!(true)), "{b}");
     let (asked_path, key, body) = provider.requests().remove(0);
     assert_eq!((asked_path.as_str(), key.as_str()), ("/v1/messages", KEY));
+    let log = b["log"].to_string();
+    for part in ["/v1/messages", "200 OK", "answer: 'ready'", "100 tokens in"] {
+        assert!(log.replace("\\\"", "'").contains(part), "{part}: {log}");
+    }
+    assert!(!log.contains(KEY));
     assert_eq!(body["model"], "claude-other");
 
     // But it never goes to another address, neither saved nor tested.
@@ -213,7 +218,7 @@ async fn admins_set_models_up() {
     provider.answers.lock().unwrap().push_back((400, refused));
     let (_, b) = call(&app, "POST", available, &token, ask.clone()).await;
     let expected = "the model provider answered 400: Please pass a valid API key";
-    assert_eq!(b, json!({ "ok": false, "error": expected }));
+    assert_eq!((&b["ok"], &b["error"]), (&json!(false), &json!(expected)));
     let (s, _) = call(&app, "POST", available, TOKEN, ask).await;
     assert_eq!(s, StatusCode::FORBIDDEN);
 
@@ -345,11 +350,15 @@ async fn corrects_explains_and_limits() {
     let asked = provider.requests().remove(0).2;
     assert!(last(&asked).contains("expected }") && last(&asked).contains(query));
 
+    // A provider that is busy for a moment is asked again.
+    let busy = json!([{ "error": { "code": 503, "message": "high demand" } }]);
+    provider.answers.lock().unwrap().push_back((503, busy));
     provider.will_say("Finds humans.");
     let explain = json!({ "task": "explain", "query": query });
     let (_, b) = app.post("/ai/sparql", explain.clone()).await;
     assert_eq!((&b["query"], &b["check"]), (&Value::Null, &Value::Null));
     assert_eq!(b["explanation"], "Finds humans.");
+    assert_eq!(provider.asked.lock().unwrap().len(), 2);
     let asked = provider.requests().remove(0).2;
     assert!(last(&asked).contains("E1 \"human\""), "names of the IDs");
 
