@@ -174,6 +174,42 @@ async fn admins_set_models_up() {
     assert!(!log.contains(KEY));
     assert_eq!(body["model"], "claude-other");
 
+    // The same as a stream: the log line by line, the result last.
+    let busy = json!({ "error": { "message": "high demand" } });
+    provider.answers.lock().unwrap().push_back((503, busy));
+    provider.will_say("ready");
+    let mut r = app
+        .http
+        .post(format!("{}/admin/ai-models/test", app.url))
+        .bearer_auth(&token)
+        .header("accept", "application/x-ndjson")
+        .header("accept-encoding", "gzip")
+        .json(&test)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.headers()["content-type"], "application/x-ndjson");
+    assert!(!r.headers().contains_key("content-encoding"));
+    let mut text = String::new();
+    while !text.contains("trying again") {
+        text += std::str::from_utf8(&r.chunk().await.unwrap().unwrap()).unwrap();
+    }
+    // Shown while the server still waits.
+    assert!(!text.contains("200 OK"), "{text}");
+    while let Some(c) = r.chunk().await.unwrap() {
+        text += std::str::from_utf8(&c).unwrap();
+    }
+    assert!(!text.contains(KEY));
+    let lines: Vec<Value> = text
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let (result, log) = lines.split_last().unwrap();
+    assert_eq!(result["ok"], true, "{text}");
+    assert!(log.iter().all(|l| l["text"].is_string()), "{text}");
+    assert_eq!(log.last().unwrap()["text"], "100 tokens in, 10 tokens out");
+    provider.requests();
+
     // But it never goes to another address, neither saved nor tested.
     let other = Provider::start().await;
     change["base_url"] = json!(other.url);

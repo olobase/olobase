@@ -3091,6 +3091,7 @@
           "Admin"
         ],
         "summary": "Try a language model without saving",
+        "description": "With `Accept: application/x-ndjson` the answer is a stream: each line of the log as soon as it is written, then the result (without `log`) as the last line. A slow model can take minutes.",
         "operationId": "testAiModel",
         "security": [
           {
@@ -3138,6 +3139,34 @@
                     "log"
                   ],
                   "additionalProperties": false
+                }
+              },
+              "application/x-ndjson": {
+                "schema": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/AiLogLine"
+                    },
+                    {
+                      "type": "object",
+                      "properties": {
+                        "ok": {
+                          "type": "boolean"
+                        },
+                        "ms": {
+                          "type": "integer",
+                          "description": "How long the answer took."
+                        },
+                        "error": {
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "ok"
+                      ],
+                      "additionalProperties": false
+                    }
+                  ]
                 }
               }
             }

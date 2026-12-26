@@ -273,9 +273,17 @@ pub async fn build_with_pool(pool: PgPool, config: &Config) -> Result<axum::Rout
 }
 
 /// Responses worth compressing (gzip or zstd, as the client accepts): not the
-/// small ones, where it saves nothing.
+/// small ones, where it saves nothing, nor those marked `no-transform`,
+/// whose lines must arrive one by one.
 fn compress_when() -> impl Predicate {
-    DefaultPredicate::new().and(SizeAbove::new(MIN_COMPRESSED))
+    use axum::http::{Extensions, HeaderMap, StatusCode, Version, header};
+    let may_transform = |_: StatusCode, _: Version, headers: &HeaderMap, _: &Extensions| {
+        let control = headers.get(header::CACHE_CONTROL);
+        !control.is_some_and(|c| c.as_bytes().ends_with(b"no-transform"))
+    };
+    DefaultPredicate::new()
+        .and(SizeAbove::new(MIN_COMPRESSED))
+        .and(may_transform)
 }
 
 /// Smallest response that is compressed, in bytes: about one network packet.

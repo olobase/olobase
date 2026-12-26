@@ -13,13 +13,14 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use axum::Json;
-use axum::body::Bytes;
+use axum::body::{Body, Bytes};
 use axum::extract::{Path, State};
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use olobase_core::{EntityId, LangTag, PropertyId, ValidationError};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use tokio::sync::mpsc;
 use uuid::Uuid;
 
 use crate::AppState;
@@ -31,7 +32,7 @@ use crate::error::ApiError;
 // ---------------------------------------------------------------------------
 
 /// How long a model may take for one answer.
-const MODEL_TIMEOUT: Duration = Duration::from_secs(120);
+const MODEL_TIMEOUT: Duration = Duration::from_secs(180);
 /// How long to wait before asking a busy provider again.
 const BUSY_WAITS: [Duration; 2] = [Duration::from_secs(1), Duration::from_secs(4)];
 /// How long a provider may take to list its models.
@@ -110,6 +111,8 @@ impl ModelError {
 struct Log {
     started: Instant,
     lines: Mutex<Vec<Value>>,
+    /// Gets each line at once, instead of `lines`.
+    live: Option<mpsc::UnboundedSender<Value>>,
 }
 
 impl Log {
@@ -117,6 +120,14 @@ impl Log {
         Log {
             started: Instant::now(),
             lines: Mutex::default(),
+            live: None,
+        }
+    }
+
+    fn live(to: mpsc::UnboundedSender<Value>) -> Log {
+        Log {
+            live: Some(to),
+            ..Log::new()
         }
     }
 
@@ -124,7 +135,11 @@ impl Log {
         tracing::debug!("{text}");
         let ms = self.started.elapsed().as_millis() as u64;
         let line = json!({ "ms": ms, "text": text });
-        self.lines.lock().expect("log lock poisoned").push(line);
+        match &self.live {
+            // Nobody listens any more: the request is about to be dropped.
+            Some(to) => drop(to.send(line)),
+            None => self.lines.lock().expect("log lock poisoned").push(line),
+        }
     }
 
     fn lines(self) -> Vec<Value> {
@@ -142,7 +157,6 @@ impl Default for AiClient {
         AiClient {
             http: reqwest::Client::builder()
                 .connect_timeout(Duration::from_secs(10))
-                .timeout(MODEL_TIMEOUT)
                 // A redirect must not carry the key to another address.
                 .redirect(reqwest::redirect::Policy::none())
                 .build()
@@ -195,7 +209,7 @@ impl AiClient {
             }
             r
         };
-        let v = self.send(request, key, log).await?;
+        let v = self.send(request, MODEL_TIMEOUT, key, log).await?;
         if m.api == "anthropic" {
             read_anthropic(&v)
         } else {
@@ -226,7 +240,7 @@ impl AiClient {
                 None => r,
             }
         };
-        let v = self.send(request.timeout(LIST_TIMEOUT), key, log).await?;
+        let v = self.send(request, LIST_TIMEOUT, key, log).await?;
         let mut names: Vec<String> = v["data"]
             .as_array()
             .into_iter()
@@ -242,10 +256,12 @@ impl AiClient {
 
     async fn send(
         &self,
-        mut request: reqwest::RequestBuilder,
+        request: reqwest::RequestBuilder,
+        timeout: Duration,
         key: Option<&str>,
         log: &Log,
     ) -> Result<Value, ModelError> {
+        let mut request = request.timeout(timeout);
         if let Some(Ok(r)) = request.try_clone().map(|r| r.build()) {
             log.add(format!("→ {} {}", r.method(), r.url()));
         }
@@ -253,9 +269,13 @@ impl AiClient {
             Some(k) => format!("  with an API key of {} characters", k.chars().count()),
             None => "  without an API key".to_owned(),
         });
+        log.add(format!(
+            "  waiting up to {} s for the answer",
+            timeout.as_secs()
+        ));
         let unreachable = |e: reqwest::Error| {
             ModelError::Unreachable(if e.is_timeout() {
-                "no answer in time".to_owned()
+                format!("no answer within {} s", timeout.as_secs())
             } else {
                 source_message(&e)
             })
@@ -703,6 +723,9 @@ pub async fn delete_model(
 
 /// `POST /admin/ai-models/test`: the settings of a model, with the `id` of a
 /// stored one to use its key. Asks the model for one word; saves nothing.
+///
+/// With `Accept: application/x-ndjson` each line of the log is sent when it
+/// is written, and the result last: a slow model can take minutes.
 pub async fn test_model(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -710,19 +733,68 @@ pub async fn test_model(
 ) -> Result<Response, ApiError> {
     require_admin(&state, &headers)?;
     let (m, key) = unsaved(&state, parse_json(&body)?).await?;
+    let live = headers
+        .get(header::ACCEPT)
+        .and_then(|a| a.to_str().ok())
+        .is_some_and(|a| a.contains(NDJSON));
+    if !live {
+        let log = Log::new();
+        let mut v = try_out(&state, &m, key.as_deref(), &log).await;
+        v["log"] = json!(log.lines());
+        return Ok(Json(v).into_response());
+    }
+
+    let (to, lines) = mpsc::unbounded_channel();
+    let result = Box::pin(async move {
+        let log = Log::live(to);
+        try_out(&state, &m, key.as_deref(), &log).await
+    });
+    // Not a task of its own: when the client goes away, the stream is
+    // dropped and with it the request to the provider.
+    let stream = futures_util::stream::unfold(Some((lines, result)), |running| async {
+        let (mut lines, mut result) = running?;
+        let (text, next) = tokio::select! {
+            biased;
+            Some(line) = lines.recv() => (format!("{line}\n"), Some((lines, result))),
+            v = &mut result => {
+                // Its last lines may still be waiting.
+                let mut text = String::new();
+                while let Ok(line) = lines.try_recv() {
+                    text += &format!("{line}\n");
+                }
+                (text + &format!("{v}\n"), None)
+            }
+        };
+        Some((Ok::<_, std::convert::Infallible>(text), next))
+    });
+    Ok((
+        [
+            (header::CONTENT_TYPE.as_str(), NDJSON),
+            // Compression or a proxy's buffer would hold the lines back.
+            (header::CACHE_CONTROL.as_str(), "no-cache, no-transform"),
+            ("x-accel-buffering", "no"),
+        ],
+        Body::from_stream(stream),
+    )
+        .into_response())
+}
+
+const NDJSON: &str = "application/x-ndjson";
+
+/// Asks the model one short question: `{ok, ms}` or `{ok, error}`.
+async fn try_out(state: &AppState, m: &AiModel, key: Option<&str>, log: &Log) -> Value {
     let turns = [Turn {
         role: "user",
         text: "Answer with the word: ready".into(),
     }];
-    let log = Log::new();
     log.add(format!("model {} ({} API)", m.model, m.api));
     log.add(format!("question: {}", turns[0].text));
     let result = state
         .ai
-        .ask(&m, key.as_deref(), "You answer briefly.", &turns, &log)
+        .ask(m, key, "You answer briefly.", &turns, log)
         .await;
     let ms = log.started.elapsed().as_millis() as u64;
-    let mut v = match result {
+    match result {
         Ok((text, usage)) => {
             log.add(format!("answer: {}", quoted(text.trim())));
             log.add(format!(
@@ -735,9 +807,7 @@ pub async fn test_model(
             log.add(format!("failed: {e}"));
             json!({ "ok": false, "error": e.to_string() })
         }
-    };
-    v["log"] = json!(log.lines());
-    Ok(Json(v).into_response())
+    }
 }
 
 /// `POST /admin/ai-models/available`: the names of the models a provider
