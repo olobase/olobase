@@ -95,7 +95,7 @@ impl ModelError {
             ModelError::Unreachable(_) => "the model provider cannot be reached".to_owned(),
             ModelError::Status { status, .. } => match status {
                 401 | 403 if own_key => {
-                    "the model provider refused your API key; check it in your profile".into()
+                    "the model provider refused your API key; check it in Settings".into()
                 }
                 401 | 403 => "the model provider asks for an API key; tell an admin".into(),
                 402 if own_key => "your account at the model provider has no credit left".into(),
@@ -867,7 +867,7 @@ async fn own_key(
     if opened.is_none() {
         tracing::error!(actor = %actor.id, "a user's API key cannot be read: OLOBASE_SECRET_KEY changed?");
         return Err(ApiError::AiKey(
-            "your stored API key cannot be read any more; enter it again in your profile".into(),
+            "your stored API key cannot be read any more; enter it again in Settings".into(),
         ));
     }
     Ok(opened)
@@ -885,7 +885,7 @@ async fn key_for(
     match own_key(state, actor, &m.base_url).await? {
         Some(k) => Ok(Some(k)),
         None => Err(ApiError::AiKey(format!(
-            "{} needs an API key of your own; add it in your profile",
+            "{} needs an API key of your own; add it in Settings",
             m.name
         ))),
     }
