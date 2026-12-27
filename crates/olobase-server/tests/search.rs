@@ -537,6 +537,29 @@ async fn index_commands(app: App) {
     let s = search_sync::status(&pool, indexer).await.unwrap();
     assert_eq!(s.documents, Some(1));
     assert_eq!(ids(&search(&app, "q=izmir").await), ["E3"]);
+
+    // The dump for the engine's own loader, if it has one: loaded into an
+    // empty instance it is a complete index at the position it names.
+    let mut dump = Vec::new();
+    let seq = search_sync::dump(&pool, indexer, "instance_of", &mut dump)
+        .await
+        .unwrap();
+    let SearchConfig::Qlever { url, key, .. } = &app.search else {
+        assert_eq!((seq, dump.len()), (None, 0));
+        return;
+    };
+    assert_eq!(seq, Some(6)); // five created, one deleted
+    let dump = String::from_utf8(dump).unwrap();
+    indexer.drop_index().await.unwrap();
+    olobase_server::qlever::Qlever::new(url, Some(key.clone()), Duration::from_secs(30))
+        .update(&format!("INSERT DATA {{ {dump} }}"))
+        .await
+        .unwrap();
+    search_sync::set_position(&pool, indexer, 6).await.unwrap();
+    indexer.prepare().await.unwrap(); // the version is right: nothing is reset
+    let s = search_sync::status(&pool, indexer).await.unwrap();
+    assert_eq!((s.documents, s.lag), (Some(4), Some(0)));
+    assert_eq!(ids(&search(&app, "q=smyrna").await), ["E2"]);
     pool.close().await;
 }
 

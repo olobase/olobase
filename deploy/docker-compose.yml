@@ -95,6 +95,9 @@ services:
   postgres:
     image: postgres:17
     restart: unless-stopped
+    # Parallel queries on large projects need more than Docker's 64 MB;
+    # a limit, not memory that is set aside.
+    shm_size: 1gb
     environment:
       POSTGRES_USER: olobase
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-olobase}

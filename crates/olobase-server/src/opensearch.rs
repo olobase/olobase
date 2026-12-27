@@ -154,11 +154,16 @@ impl OpenSearch {
         }
     }
 
-    /// Sends NDJSON bulk lines; waits until they are searchable.
-    async fn bulk(&self, lines: &[Value]) -> Result<(), ApiError> {
+    /// Sends NDJSON bulk lines; with `wait`, until they are searchable.
+    async fn bulk(&self, lines: &[Value], wait: bool) -> Result<(), ApiError> {
         if lines.is_empty() {
             return Ok(());
         }
+        let path = if wait {
+            "/_bulk?refresh=wait_for"
+        } else {
+            "/_bulk"
+        };
         let mut body = String::new();
         for l in lines {
             body.push_str(&l.to_string());
@@ -166,7 +171,7 @@ impl OpenSearch {
         }
         let res = self
             .send(
-                self.request(reqwest::Method::POST, "/_bulk?refresh=wait_for")
+                self.request(reqwest::Method::POST, path)
                     .header(reqwest::header::CONTENT_TYPE, "application/x-ndjson")
                     .body(body),
             )
@@ -353,7 +358,9 @@ impl SearchIndexer for OpenSearch {
                         ApiError::Unavailable(format!("cannot serialize {}: {e}", d.id))
                     })?);
                 }
-                self.bulk(&lines).await?;
+                // Waiting takes up to a second. A full batch comes from a worker
+                // with a lot to catch up on: only its last, smaller one waits.
+                self.bulk(&lines, chunk.len() < BATCH).await?;
             }
             Ok(())
         })
@@ -366,7 +373,7 @@ impl SearchIndexer for OpenSearch {
                     .iter()
                     .map(|id| json!({ "delete": { "_index": self.index, "_id": id.to_string() } }))
                     .collect();
-                self.bulk(&lines).await?;
+                self.bulk(&lines, true).await?;
             }
             Ok(())
         })
@@ -387,6 +394,10 @@ impl SearchIndexer for OpenSearch {
             if !self.exists().await? {
                 return Ok(None);
             }
+            // What was written without waiting counts too.
+            let refresh = format!("/{}/_refresh", self.index);
+            self.send(self.request(reqwest::Method::POST, &refresh))
+                .await?;
             let body = self
                 .send(self.request(reqwest::Method::GET, &format!("/{}/_count", self.index)))
                 .await?;

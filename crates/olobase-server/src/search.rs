@@ -178,6 +178,11 @@ pub trait SearchIndexer: Send + Sync {
     fn reset(&self) -> BoxFuture<'_, Result<(), ApiError>>;
     /// Deletes the index; nothing if it does not exist.
     fn drop_index(&self) -> BoxFuture<'_, Result<(), ApiError>>;
+    /// The documents as text for the engine's own bulk loader, if it has one
+    /// that is much faster than [`upsert`](SearchIndexer::upsert).
+    fn bulk_text(&self, _: &[SearchDoc]) -> Option<Result<String, ApiError>> {
+        None
+    }
     /// Documents in the index; `None` if it does not exist.
     fn count(&self) -> BoxFuture<'_, Result<Option<u64>, ApiError>>;
     /// The engine and index, for messages: `opensearch index olobase`.

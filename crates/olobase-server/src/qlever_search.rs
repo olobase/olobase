@@ -142,14 +142,19 @@ impl QleverSearch {
         self.run_update(&ops.join(" ;\n")).await
     }
 
-    async fn create(&self) -> Result<(), ApiError> {
-        self.run_update(&format!(
-            "INSERT DATA {{ {} {} \"{}\" }}",
+    /// Says that the index exists, and which version it is.
+    fn version_triple(&self) -> String {
+        format!(
+            "{} {} \"{}\" .\n",
             self.iri("index"),
             self.iri("version"),
             version()
-        ))
-        .await
+        )
+    }
+
+    async fn create(&self) -> Result<(), ApiError> {
+        self.run_update(&format!("INSERT DATA {{ {} }}", self.version_triple()))
+            .await
     }
 
     /// Deletes every triple of the entities.
@@ -603,6 +608,19 @@ impl SearchIndexer for QleverSearch {
 
     fn drop_index(&self) -> BoxFuture<'_, Result<(), ApiError>> {
         Box::pin(self.remove_all())
+    }
+
+    /// Turtle for `qlever-index`. The version is in every part: the same
+    /// triple again changes nothing.
+    fn bulk_text(&self, docs: &[SearchDoc]) -> Option<Result<String, ApiError>> {
+        let mut text = self.version_triple();
+        for d in docs {
+            match self.triples(d) {
+                Ok(t) => text.push_str(&t),
+                Err(e) => return Some(Err(e)),
+            }
+        }
+        Some(Ok(text))
     }
 
     fn count(&self) -> BoxFuture<'_, Result<Option<u64>, ApiError>> {

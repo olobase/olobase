@@ -24,6 +24,8 @@ const BATCH_ROWS: i64 = 1000;
 pub enum SearchSyncError {
     #[error(transparent)]
     Db(#[from] sqlx::Error),
+    #[error("cannot write the file: {0}")]
+    Io(#[from] std::io::Error),
     #[error(transparent)]
     Engine(#[from] ApiError),
     #[error(transparent)]
@@ -257,13 +259,7 @@ pub async fn reindex(
     mut progress: impl FnMut(usize),
 ) -> Result<(), SearchSyncError> {
     indexer.reset().await?;
-    sqlx::query(
-        "INSERT INTO sync_state (consumer, last_seq) VALUES ($1, 0)
-         ON CONFLICT (consumer) DO UPDATE SET last_seq = 0",
-    )
-    .bind(indexer.consumer())
-    .execute(pool)
-    .await?;
+    set_position(pool, indexer, 0).await?;
     let mut done = 0;
     loop {
         match pass(pool, indexer, type_key).await? {
@@ -281,6 +277,69 @@ pub async fn reindex(
             }
         }
     }
+}
+
+/// Writes the whole index as a file for the engine's bulk loader, from one
+/// consistent snapshot. Returns the `change_log` position it corresponds to
+/// (for [`set_position`]); `None` if the engine has no such loader.
+pub async fn dump(
+    pool: &PgPool,
+    indexer: &dyn SearchIndexer,
+    type_key: &str,
+    out: &mut impl std::io::Write,
+) -> Result<Option<i64>, SearchSyncError> {
+    let Some(start) = indexer.bulk_text(&[]) else {
+        return Ok(None);
+    };
+    out.write_all(start?.as_bytes())?;
+    let mut tx = pool.begin().await?;
+    sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+        .execute(&mut *tx)
+        .await?;
+    let (seq,): (i64,) = sqlx::query_as("SELECT COALESCE(MAX(seq), 0) FROM change_log")
+        .fetch_one(&mut *tx)
+        .await?;
+    let type_property = type_property(&mut tx, type_key).await?;
+    let mut after = String::new();
+    loop {
+        let ids: Vec<String> = sqlx::query_scalar(
+            "SELECT id FROM entity WHERE id > $1 AND NOT deleted ORDER BY id LIMIT 1000",
+        )
+        .bind(&after)
+        .fetch_all(&mut *tx)
+        .await?;
+        let Some(last) = ids.last() else {
+            break;
+        };
+        after = last.clone();
+        let docs: Vec<SearchDoc> = load_entities(&mut tx, &ids)
+            .await?
+            .values()
+            .map(|e| search_doc(e, type_property))
+            .collect();
+        if let Some(text) = indexer.bulk_text(&docs) {
+            out.write_all(text?.as_bytes())?;
+        }
+    }
+    tx.commit().await?;
+    Ok(Some(seq))
+}
+
+/// Sets the worker's position, e.g. to the one of a [`dump`].
+pub async fn set_position(
+    pool: &PgPool,
+    indexer: &dyn SearchIndexer,
+    seq: i64,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO sync_state (consumer, last_seq) VALUES ($1, $2)
+         ON CONFLICT (consumer) DO UPDATE SET last_seq = EXCLUDED.last_seq",
+    )
+    .bind(indexer.consumer())
+    .bind(seq)
+    .execute(pool)
+    .await?;
+    Ok(())
 }
 
 /// Deletes the index and the worker's position. Running servers stop

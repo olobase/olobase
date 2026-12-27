@@ -15,6 +15,8 @@
 //!     olobase search create    create the search index and its settings (if missing)
 //!     olobase search reindex   empty the search index and fill it again from PostgreSQL
 //!     olobase search reindex <id>…  index only these entities again (deleted ones are removed)
+//!     olobase search dump      the whole index as a file for QLever's own indexer (on stdout)
+//!     olobase search sync-reset <seq>  set the search worker's position, after loading a dump
 //!     olobase search drop      delete the search index and the search worker's position
 //!     olobase import <file>    loads many entities from an NDJSON file (`-`: standard input);
 //!                              --dry-run only checks it, --online never locks out a server
@@ -28,7 +30,7 @@ use olobase_server::config::Config;
 use olobase_server::import::{ImportError, Options};
 use tracing_subscriber::EnvFilter;
 
-const USAGE: &str = "usage: olobase [sync | sync-reset <seq> | search status|create|reindex [<id>…]|drop | import [--dry-run] [--online] [--comment <text>] <file>|- | dump | admin-password | new-token <name>]";
+const USAGE: &str = "usage: olobase [sync | sync-reset <seq> | search status|create|reindex [<id>…]|dump|sync-reset <seq>|drop | import [--dry-run] [--online] [--comment <text>] <file>|- | dump | admin-password | new-token <name>]";
 
 #[tokio::main]
 async fn main() -> ExitCode {
@@ -75,8 +77,12 @@ async fn main() -> ExitCode {
                 return ExitCode::FAILURE;
             }
         },
-        ["search", cmd @ ("status" | "create" | "reindex" | "drop")] => {
-            search(config, cmd, &[]).await
+        [
+            "search",
+            cmd @ ("status" | "create" | "reindex" | "dump" | "drop"),
+        ] => search(config, cmd, &[]).await,
+        ["search", "sync-reset", seq] if seq.parse::<i64>().is_ok_and(|n| n >= 0) => {
+            search_sync_reset(config, seq.parse().unwrap_or(0)).await
         }
         ["search", "reindex", ids @ ..] => search(config, "reindex", ids).await,
         ["import", rest @ ..] => match import_options(rest) {
@@ -117,6 +123,16 @@ async fn sync_reset(config: Config, seq: i64) -> Res {
     let pool = olobase_server::connect(&config).await?;
     olobase_server::sync::reset(&pool, seq).await?;
     eprintln!("QLever sync position set to {seq}");
+    Ok(())
+}
+
+async fn search_sync_reset(config: Config, seq: i64) -> Res {
+    let pool = olobase_server::connect(&config).await?;
+    let (_, Some(indexer)) = olobase_server::search_engine(&pool, &config) else {
+        return Err("OLOBASE_SEARCH is `postgres`: there is no separate index".into());
+    };
+    olobase_server::search_sync::set_position(&pool, indexer.as_ref(), seq).await?;
+    eprintln!("position of the search worker set to {seq}");
     Ok(())
 }
 
@@ -199,6 +215,20 @@ async fn search(config: Config, cmd: &str, ids: &[&str]) -> Res {
                 "done: {} documents, {} entities",
                 s.documents.unwrap_or(0),
                 s.entities
+            );
+        }
+        "dump" => {
+            let mut out = std::io::BufWriter::new(std::io::stdout().lock());
+            let seq = search_sync::dump(&pool, indexer, &config.type_property, &mut out).await?;
+            std::io::Write::flush(&mut out)?;
+            let Some(seq) = seq else {
+                let engine = config.search.engine();
+                return Err(
+                    format!("{engine} has no bulk loader; use `olobase search reindex`").into(),
+                );
+            };
+            eprintln!(
+                "dump corresponds to change_log seq {seq}; after indexing it run: olobase search sync-reset {seq}"
             );
         }
         "drop" => {

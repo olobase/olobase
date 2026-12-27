@@ -195,21 +195,24 @@ cat <<'EOF'
                               1) postgres     2) qlever       3) opensearch
                                  (default)       experimental
   --------------------------  --------------  --------------  --------------
-  Entities in your project    up to 500,000   1 million       millions
+  Entities in your project    up to 500,000   millions        millions
   Extra container             none            one             one
-  Extra memory                none            up to 2 GB      about 2 GB
-  New entries can be found    at once         after ~1 s      after ~1 s
+  Extra memory                none            0.3 to 2 GB     about 2 GB
+  New entries can be found    at once         after ~1 s      after 1 to 5 s
+  Finds a rare word *         0.1 s           0.2 to 0.4 s    2 s
+  Finds a common word *       3 to 15+ s      0.6 to 3.5 s    2 to 2.5 s
 
   Words in any order          no              yes             yes
   Inside a word               yes             no              yes
     (tanbul: Istanbul)
   Accents left out            yes             yes             partly
-    (guvenc: Güvenç)
+    (zurich: Zürich)
   Finds words with typos      no              no              yes
   Completes words as you type no              yes             no
   "Did you mean ...?"         yes             yes             yes
 
   The number of entities is a guide, not a limit.
+  * Measured with 4 million entities on a laptop.
 
 EOF
 while true; do
