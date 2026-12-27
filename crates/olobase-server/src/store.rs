@@ -7,7 +7,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use chrono::{DateTime, Utc};
-use olobase_core::lang::normalize;
+use olobase_core::lang::{fold_accents, normalize};
 use olobase_core::{
     Datatype, Entity, EntityDoc, EntityId, EntityKind, ItemId, LangTag, PropertyId, Rank, Resolved,
     Statement, StatementId, ValidationConfig, ValidationError, Value, referenced_ids, schema,
@@ -1613,8 +1613,8 @@ pub(crate) async fn write_all_derived(
 
     // term
     let (mut owners, mut owner_kinds) = (Vec::new(), Vec::new());
-    let (mut langs, mut kinds, mut values, mut norms) =
-        (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    let (mut langs, mut kinds, mut values) = (Vec::new(), Vec::new(), Vec::new());
+    let (mut norms, mut folds) = (Vec::new(), Vec::new());
     for (e, id) in entities.iter().zip(&ids) {
         let mut push = |lang: &LangTag, kind: &'static str, value: &str| {
             owners.push(id.as_str());
@@ -1622,7 +1622,9 @@ pub(crate) async fn write_all_derived(
             langs.push(lang.to_string());
             kinds.push(kind);
             values.push(value.to_owned());
-            norms.push(normalize(value, lang));
+            let norm = normalize(value, lang);
+            folds.push(fold_accents(&norm));
+            norms.push(norm);
         };
         for (l, v) in &e.doc.labels {
             push(l, "label", v);
@@ -1635,8 +1637,8 @@ pub(crate) async fn write_all_derived(
         }
     }
     sqlx::query(
-        "INSERT INTO term (entity_id, entity_kind, lang, kind, value, norm)
-         SELECT * FROM UNNEST($1::text[], $2::text[], $3::text[], $4::text[], $5::text[], $6::text[])",
+        "INSERT INTO term (entity_id, entity_kind, lang, kind, value, norm, fold)
+         SELECT * FROM UNNEST($1::text[], $2::text[], $3::text[], $4::text[], $5::text[], $6::text[], $7::text[])",
     )
     .bind(&owners)
     .bind(&owner_kinds)
@@ -1644,6 +1646,7 @@ pub(crate) async fn write_all_derived(
     .bind(&kinds)
     .bind(&values)
     .bind(&norms)
+    .bind(&folds)
     .execute(&mut **tx)
     .await
     .map_err(map_constraint)?;
@@ -1702,13 +1705,14 @@ async fn insert_search_values<'e, 'd>(
     docs: impl Iterator<Item = (&'d str, &'d EntityDoc)>,
 ) -> Result<(), sqlx::Error> {
     let (mut ids, mut props, mut langs) = (Vec::new(), Vec::new(), Vec::new());
-    let (mut texts, mut norms) = (Vec::new(), Vec::new());
+    let (mut texts, mut norms, mut folds) = (Vec::new(), Vec::new(), Vec::new());
     for (id, doc) in docs {
         for v in olobase_core::search_values(doc) {
             ids.push(id);
             props.push(v.property.to_string());
             langs.push(v.lang.as_ref().map(ToString::to_string));
             texts.push(v.text.to_string());
+            folds.push(fold_accents(&v.norm));
             norms.push(v.norm.to_string());
         }
     }
@@ -1716,23 +1720,86 @@ async fn insert_search_values<'e, 'd>(
         return Ok(());
     }
     sqlx::query(
-        "INSERT INTO search_value (entity_id, property, lang, value, norm)
-         SELECT * FROM UNNEST($1::text[], $2::text[], $3::text[], $4::text[], $5::text[])",
+        "INSERT INTO search_value (entity_id, property, lang, value, norm, fold)
+         SELECT * FROM UNNEST($1::text[], $2::text[], $3::text[], $4::text[], $5::text[], $6::text[])",
     )
     .bind(&ids)
     .bind(&props)
     .bind(&langs)
     .bind(&texts)
     .bind(&norms)
+    .bind(&folds)
     .execute(db)
     .await?;
     Ok(())
 }
 
-/// Runs the one-off jobs migrations left in `pending_job`: fills
-/// `search_value` for entities written before it existed. Safe with several
-/// servers starting at once (the job row is locked until done).
+/// Runs the one-off jobs migrations left in `pending_job`. Safe with several
+/// servers starting at once (a job's row is locked until it is done).
 pub async fn run_pending_jobs(pool: &PgPool) -> Result<(), sqlx::Error> {
+    fill_search_values(pool).await?;
+    fold_search_texts(pool).await
+}
+
+/// Job `search_fold`: `fold` of the texts written before the column existed.
+/// The migration copied `norm`, which is right for ASCII texts.
+async fn fold_search_texts(pool: &PgPool) -> Result<(), sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    let job: Option<(String,)> = sqlx::query_as(
+        "SELECT name FROM pending_job WHERE name = 'search_fold' FOR UPDATE SKIP LOCKED",
+    )
+    .fetch_optional(&mut *tx)
+    .await?;
+    if job.is_none() {
+        return Ok(());
+    }
+    let mut changed = 0;
+    for table in ["term", "search_value"] {
+        // In table order (the text column must not be called `ctid`, or it
+        // would be sorted as text and rows skipped). An updated row moves, but no longer has
+        // `fold = norm`, so it is not read again.
+        let mut after = "(0,0)".to_owned();
+        loop {
+            let rows: Vec<(String, String)> = sqlx::query_as(&format!(
+                "SELECT ctid::text AS at, norm FROM {table}
+                  WHERE ctid > $1::tid AND fold = norm AND octet_length(norm) > char_length(norm)
+                  ORDER BY ctid LIMIT 10000"
+            ))
+            .bind(&after)
+            .fetch_all(&mut *tx)
+            .await?;
+            let Some((last, _)) = rows.last() else {
+                break;
+            };
+            after = last.clone();
+            let (at, folds): (Vec<&str>, Vec<String>) = rows
+                .iter()
+                .map(|(at, norm)| (at.as_str(), norm, fold_accents(norm)))
+                .filter(|(_, norm, fold)| *norm != fold)
+                .map(|(at, _, fold)| (at, fold))
+                .unzip();
+            sqlx::query(&format!(
+                "UPDATE {table} t SET fold = x.fold
+                   FROM UNNEST($1::text[], $2::text[]) AS x(at, fold) WHERE t.ctid = x.at::tid"
+            ))
+            .bind(&at)
+            .bind(&folds)
+            .execute(&mut *tx)
+            .await?;
+            changed += at.len();
+        }
+    }
+    sqlx::query("DELETE FROM pending_job WHERE name = 'search_fold'")
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    tracing::info!(texts = changed, "accent-free search texts filled");
+    Ok(())
+}
+
+/// Job `search_value`: fills the table for entities written before it
+/// existed.
+async fn fill_search_values(pool: &PgPool) -> Result<(), sqlx::Error> {
     let mut tx = pool.begin().await?;
     let job: Option<(String,)> = sqlx::query_as(
         "SELECT name FROM pending_job WHERE name = 'search_value' FOR UPDATE SKIP LOCKED",

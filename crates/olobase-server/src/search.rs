@@ -16,7 +16,7 @@
 use std::future::Future;
 use std::pin::Pin;
 
-use olobase_core::lang::normalize;
+use olobase_core::lang::{fold_accents, normalize};
 use olobase_core::{EntityId, EntityKind, LangTag, SearchDoc};
 use serde::Serialize;
 use sqlx::PgPool;
@@ -187,11 +187,11 @@ macro_rules! types_of_e_5 {
     };
 }
 
-/// [`types_of_e_5`] with the type property in `$7`.
-macro_rules! types_of_e_7 {
+/// [`types_of_e_5`] with the type property in `$9`.
+macro_rules! types_of_e_9 {
     () => {
         "coalesce((SELECT array_agg(DISTINCT s->'value'->>'value')
-            FROM jsonb_array_elements(coalesce(e.doc->'statements'->$7, '[]')) s
+            FROM jsonb_array_elements(coalesce(e.doc->'statements'->$9, '[]')) s
            WHERE s->'value'->>'type' = 'item'
              AND coalesce(s->>'rank', 'normal') <> 'deprecated'), '{}')"
     };
@@ -323,8 +323,9 @@ impl SearchIndex for PgSearch {
 /// Ranking, best first: an exact label or alias (1), a label or alias that
 /// starts with the text (2), one that contains it (3), then the same for
 /// statement values (4, 5, 6).
-/// Labels come before aliases, then shorter texts, then the entity ID. Each
-/// entity appears once, with its best match.
+/// Accents do not matter, but within a group texts that match as spelled come
+/// first. Then labels before aliases, shorter texts, the entity ID. Each
+/// entity appears once, with its best match (the same order as [`crate::rank`]).
 async fn pg_search(pool: &PgPool, q: &SearchQuery) -> Result<SearchResults, ApiError> {
     let text = q.text.trim();
     if text.is_empty() {
@@ -343,34 +344,49 @@ async fn pg_search(pool: &PgPool, q: &SearchQuery) -> Result<SearchResults, ApiE
     norms.push(normalize(text, &en));
     norms.sort();
     norms.dedup();
-    let patterns: Vec<String> = norms.iter().map(|n| like_escape(n)).collect();
+    let patterns: Vec<String> = norms.iter().map(|n| contains_pattern(n)).collect();
+    let mut folds: Vec<String> = norms.iter().map(|n| fold_accents(n)).collect();
+    folds.sort();
+    folds.dedup();
+    let fold_patterns: Vec<String> = folds.iter().map(|n| contains_pattern(n)).collect();
     let exclude: Vec<String> = q.exclude.iter().map(|id| id.to_string()).collect();
     let kind = q.kind.map(kind_str).unwrap_or_default();
     let (type_prop, type_list) = (type_property(q), type_ids(q));
 
-    // $1 exclude, $2 kind, $3/$4 type filter, $5 norms, $6 patterns.
+    // $1 exclude, $2 kind, $3/$4 type filter, $5 norms, $6 their patterns,
+    // $7 the norms without accents, $8 their patterns. `fold` finds, `norm`
+    // tells whether it matches as spelled. The patterns are bound ready-made:
+    // built in SQL (`'%' || p || '%'`), PostgreSQL would not use the index.
     macro_rules! best {
         () => {
             concat!(
                 "WITH hits AS (
                    SELECT t.entity_id AS id,
                           CASE WHEN t.norm = ANY($5) THEN 1
-                               WHEN t.norm LIKE ANY(SELECT p || '%' FROM unnest($6::text[]) p) THEN 2
+                               WHEN t.norm LIKE ANY(SELECT substr(p, 2) FROM unnest($6::text[]) p) THEN 2
+                               WHEN t.norm LIKE ANY($6::text[]) THEN 3
+                               WHEN t.fold = ANY($7) THEN 1
+                               WHEN t.fold LIKE ANY(SELECT substr(p, 2) FROM unnest($8::text[]) p) THEN 2
                                ELSE 3 END AS rank,
-                          CASE t.kind WHEN 'label' THEN 0 ELSE 1 END AS field_rank,
+                          CASE t.kind WHEN 'label' THEN 0 ELSE 1 END
+                            + CASE WHEN t.norm LIKE ANY($6::text[]) THEN 0 ELSE 3 END AS field_rank,
                           t.kind AS field, t.lang, t.value AS text, NULL AS property
                      FROM term t
                     WHERE t.kind IN ('label', 'alias')
-                      AND t.norm LIKE ANY(SELECT '%' || p || '%' FROM unnest($6::text[]) p)
+                      AND t.fold LIKE ANY($8::text[])
                       AND t.entity_id <> ALL($1)
                    UNION ALL
                    SELECT v.entity_id,
                           CASE WHEN v.norm = ANY($5) THEN 4
-                               WHEN v.norm LIKE ANY(SELECT p || '%' FROM unnest($6::text[]) p) THEN 5
+                               WHEN v.norm LIKE ANY(SELECT substr(p, 2) FROM unnest($6::text[]) p) THEN 5
+                               WHEN v.norm LIKE ANY($6::text[]) THEN 6
+                               WHEN v.fold = ANY($7) THEN 4
+                               WHEN v.fold LIKE ANY(SELECT substr(p, 2) FROM unnest($8::text[]) p) THEN 5
                                ELSE 6 END,
-                          2, 'value', v.lang, v.value, v.property
+                          2 + CASE WHEN v.norm LIKE ANY($6::text[]) THEN 0 ELSE 3 END,
+                          'value', v.lang, v.value, v.property
                      FROM search_value v
-                    WHERE v.norm LIKE ANY(SELECT '%' || p || '%' FROM unnest($6::text[]) p)
+                    WHERE v.fold LIKE ANY($8::text[])
                       AND v.entity_id <> ALL($1)
                  ),
                  best AS (
@@ -390,7 +406,7 @@ async fn pg_search(pool: &PgPool, q: &SearchQuery) -> Result<SearchResults, ApiE
         best!(),
         "SELECT id, field, lang, text, property FROM best
          ORDER BY rank, field_rank, length(text), id
-         LIMIT $7 OFFSET $8"
+         LIMIT $9 OFFSET $10"
     ))
     .bind(&exclude)
     .bind(kind)
@@ -398,6 +414,8 @@ async fn pg_search(pool: &PgPool, q: &SearchQuery) -> Result<SearchResults, ApiE
     .bind(&type_list)
     .bind(&norms)
     .bind(&patterns)
+    .bind(&folds)
+    .bind(&fold_patterns)
     .bind(q.limit)
     .bind(q.offset)
     .fetch_all(pool)
@@ -422,6 +440,8 @@ async fn pg_search(pool: &PgPool, q: &SearchQuery) -> Result<SearchResults, ApiE
         .bind(&type_list)
         .bind(&norms)
         .bind(&patterns)
+        .bind(&folds)
+        .bind(&fold_patterns)
         .fetch_one(pool)
         .await?;
 
@@ -437,6 +457,8 @@ async fn pg_search(pool: &PgPool, q: &SearchQuery) -> Result<SearchResults, ApiE
         .bind(&type_list)
         .bind(&norms)
         .bind(&patterns)
+        .bind(&folds)
+        .bind(&fold_patterns)
         .fetch_all(pool)
         .await?;
         facets.kind = Some(top(rows.into_iter().map(|(k, n)| (k, n as u64)).collect()));
@@ -449,9 +471,9 @@ async fn pg_search(pool: &PgPool, q: &SearchQuery) -> Result<SearchResults, ApiE
                     best!(),
                     "SELECT t, count(*) FROM best b JOIN entity e ON e.id = b.id,
                             unnest(",
-                    types_of_e_7!(),
+                    types_of_e_9!(),
                     ") t
-                     GROUP BY t ORDER BY count(*) DESC, t LIMIT $8"
+                     GROUP BY t ORDER BY count(*) DESC, t LIMIT $10"
                 ))
                 .bind(&exclude)
                 .bind(kind)
@@ -459,6 +481,8 @@ async fn pg_search(pool: &PgPool, q: &SearchQuery) -> Result<SearchResults, ApiE
                 .bind(&type_list)
                 .bind(&norms)
                 .bind(&patterns)
+                .bind(&folds)
+                .bind(&fold_patterns)
                 .bind(tp)
                 .bind(FACET_SIZE as i64)
                 .fetch_all(pool)
@@ -477,15 +501,18 @@ async fn pg_search(pool: &PgPool, q: &SearchQuery) -> Result<SearchResults, ApiE
     })
 }
 
-/// Escapes `%`, `_` and `\` for a `LIKE` pattern.
-fn like_escape(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
+/// The `LIKE` pattern for texts that contain `s`, with `%`, `_` and `\` in it
+/// taken literally. Without its first character: texts that start with `s`.
+fn contains_pattern(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('%');
     for c in s.chars() {
         if matches!(c, '%' | '_' | '\\') {
             out.push('\\');
         }
         out.push(c);
     }
+    out.push('%');
     out
 }
 

@@ -11,7 +11,7 @@
 //! case, exact ID / key matches first, filters, pages, following edits and
 //! deletions. Not shared: matches inside a word (`0%` in `100%`: PostgreSQL
 //! and OpenSearch), typos (Meilisearch and OpenSearch), accents
-//! ignored (QLever).
+//! ignored (PostgreSQL and QLever).
 
 mod common;
 
@@ -579,29 +579,84 @@ async fn qlever_index_commands() {
     }
 }
 
-/// Accents may be left out or added; the exact spelling comes first. Words
-/// match in any order; quotes and backslashes are literal.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn qlever_ignores_accents() {
-    let Some(app) = app_qlever_search().await else {
-        return;
-    };
-    let plain = create(&app, json!({"kind":"item","labels":{"en":"Guvenc"}})).await;
-    let accents = create(&app, json!({"kind":"item","labels":{"tr":"Güvenç"}})).await;
-    let longer = create(&app, json!({"kind":"item","labels":{"tr":"Güvenç Ailesi"}})).await;
-    let street = create(&app, json!({"kind":"item","labels":{"de":"Große Straße"}})).await;
-    let hindi = create(&app, json!({"kind":"item","labels":{"hi":"हिन्दी भाषा"}})).await;
+/// Accents may be left out or added; within a group the exact spelling
+/// comes first.
+async fn ignores_accents(app: &App) {
+    app.seed().await; // P1, E1
+    create(
+        app,
+        json!({"kind":"property","datatype":"string","labels":{"en":"motto"}}),
+    )
+    .await; // P2
+    let plain = create(app, json!({"kind":"item","labels":{"en":"Guvenc"}})).await;
+    let accents = create(app, json!({"kind":"item","labels":{"tr":"Güvenç"}})).await;
+    let longer = create(app, json!({"kind":"item","labels":{"tr":"Güvenç Ailesi"}})).await;
+    let street = create(app, json!({"kind":"item","labels":{"de":"Große Straße"}})).await;
+    let hindi = create(app, json!({"kind":"item","labels":{"hi":"हिन्दी भाषा"}})).await;
     let quote = create(
-        &app,
+        app,
         json!({"kind":"item","labels":{"en":"a \"b\\c\" d> . }"}}),
     )
     .await;
-    settle(&app).await;
-    let q = async |q: &str| ids(&search(&app, q).await);
+    let value = create(
+        app,
+        json!({"kind":"item","labels":{"en":"Ada"},
+        "statements":{"P2":[{"value":{"type":"string","value":"Çok yaşa"}}]}}),
+    )
+    .await;
+    settle(app).await;
+    let q = async |q: &str| ids(&search(app, q).await);
     assert_eq!(q("q=guvenc").await, [&*plain, &*accents, &*longer]);
     assert_eq!(q("q=güvenç&lang=tr").await, [&*accents, &*plain, &*longer]);
-    assert_eq!(q("q=ailesi guv").await, [&*longer]);
     assert_eq!(q("q=strasse").await, [&*street]);
     assert_eq!(q("q=हिन्दी").await, [&*hindi]);
     assert_eq!(q("q=%22b%5Cc%22").await, [&*quote]);
+    assert_eq!(q("q=cok yasa").await, [&*value]);
+    let b = search(app, "q=guvenc&facets=kind").await;
+    assert_eq!(b["total"]["value"], 3);
+    assert_eq!(b["facets"]["kind"][0]["count"], 3);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn qlever_ignores_accents() {
+    if let Some(app) = app_qlever_search().await {
+        ignores_accents(&app).await;
+        // Words in any order.
+        assert_eq!(ids(&search(&app, "q=ailesi guv").await).len(), 1);
+    }
+}
+
+/// Also for texts written before the column existed: as the migration
+/// leaves them, then the start-up job.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn postgres_ignores_accents() {
+    let Some(app) = app().await else { return };
+    ignores_accents(&app).await;
+    let pool = sqlx::PgPool::connect(&app.db_url).await.unwrap();
+    for sql in [
+        // More than one batch of the job.
+        "INSERT INTO term (entity_id, entity_kind, lang, kind, value, norm)
+         SELECT 'E1', 'item', 'tr', 'alias', 'ş' || i, 'ş' || i FROM generate_series(1, 25000) i",
+        "UPDATE term SET fold = norm",
+        "UPDATE search_value SET fold = norm",
+        "INSERT INTO pending_job (name) VALUES ('search_fold')",
+    ] {
+        sqlx::query(sql).execute(&pool).await.unwrap();
+    }
+    assert_eq!(ids(&search(&app, "q=guvenc").await).len(), 1);
+    assert!(ids(&search(&app, "q=cok yasa").await).is_empty());
+    olobase_server::store::run_pending_jobs(&pool)
+        .await
+        .unwrap();
+    assert_eq!(ids(&search(&app, "q=guvenc").await).len(), 3);
+    assert_eq!(ids(&search(&app, "q=cok yasa").await).len(), 1);
+    let (left,): (i64,) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM pending_job)
+              + (SELECT count(*) FROM term WHERE norm LIKE 'ş%' AND fold = norm)",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(left, 0);
+    pool.close().await;
 }
