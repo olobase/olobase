@@ -148,7 +148,8 @@ async fn admins_set_models_up() {
     assert_eq!(b["error"]["violations"][0]["code"], "duplicate_name");
 
     // Everything wrong is reported at once.
-    let bad = json!({ "name": " ", "api": "x", "base_url": "ftp://x", "model": "" });
+    let bad = json!({ "name": " ", "api": "x", "base_url": "ftp://x", "model": "",
+                      "needs_key": false });
     let (s, b) = call(&app, "POST", "/admin/ai-providers", &token, bad).await;
     assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY);
     assert_eq!(b["error"]["violations"].as_array().unwrap().len(), 3, "{b}");
@@ -712,4 +713,44 @@ async fn users_choose_the_model() {
     let (s, b) = call(&app, "PUT", &path, &admin, input).await;
     assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY);
     assert_eq!(b["error"]["violations"][0]["path"], "models");
+
+    // Without a default model: enough to add a key and see the list.
+    let mut input = json!({ "name": "Claude", "api": "anthropic", "base_url": provider.url });
+    let (s, b) = call(&app, "PUT", &path, &admin, input.clone()).await;
+    assert_eq!((s, &b["model"]), (StatusCode::OK, &json!("")), "{b}");
+    provider.requests();
+    let list = json!({ "data": [{ "id": "claude-big" }] });
+    for _ in 0..2 {
+        provider
+            .answers
+            .lock()
+            .unwrap()
+            .push_back((200, list.clone()));
+    }
+    let (_, b) = app.post("/ai/keys/test", json!({ "provider": id })).await;
+    assert_eq!(b["ok"], true, "{b}");
+    let (_, b) = call(&app, "GET", &models, TOKEN, json!(null)).await;
+    assert_eq!(b, json!({ "models": ["claude-big"], "default": "" }));
+    provider.requests();
+    let (s, b) = app
+        .post(
+            "/ai/sparql",
+            json!({ "task": "explain", "query": "ASK {}" }),
+        )
+        .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{b}");
+    let (s, _) = call(
+        &app,
+        "POST",
+        "/admin/ai-providers/test",
+        &admin,
+        input.clone(),
+    )
+    .await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(provider.requests().is_empty());
+    // A server of one's own needs to name one.
+    input["needs_key"] = json!(false);
+    let (s, _) = call(&app, "PUT", &path, &admin, input).await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY);
 }

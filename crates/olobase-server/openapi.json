@@ -2243,7 +2243,7 @@
           "AI"
         ],
         "summary": "Try your API key",
-        "description": "Asks the provider's default model one short question with your stored key. Counts as a request.",
+        "description": "Asks the provider's default model one short question with your stored key; without a default model, asks for the list of models. Counts as a request.",
         "operationId": "testAiKey",
         "security": [
           {
@@ -6191,7 +6191,7 @@
           },
           "model": {
             "type": "string",
-            "description": "The default model: its name at the provider."
+            "description": "The default model: its name at the provider. Empty: none, people have to choose one; only with `needs_key`."
           },
           "models": {
             "type": [
@@ -6247,7 +6247,7 @@
           },
           "model": {
             "type": "string",
-            "description": "The default model: its name at the provider."
+            "description": "The default model: its name at the provider. Empty: none, people have to choose one; only with `needs_key`."
           },
           "models": {
             "type": [
@@ -6275,8 +6275,7 @@
         },
         "required": [
           "name",
-          "api",
-          "model"
+          "api"
         ],
         "additionalProperties": false
       },
@@ -6373,7 +6372,7 @@
           },
           "model": {
             "type": "string",
-            "description": "The default model: its name at the provider."
+            "description": "The default model: its name at the provider. Empty: none, people have to choose one; only with `needs_key`."
           }
         },
         "required": [

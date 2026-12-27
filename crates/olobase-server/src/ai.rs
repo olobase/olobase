@@ -49,7 +49,7 @@ pub struct AiProvider {
     pub name: String,
     pub api: String,
     pub base_url: String,
-    /// The one used unless the user picks another.
+    /// The one used unless the user picks another; empty: they have to.
     pub model: String,
     /// The models users may choose, `model` among them; `None`: all.
     pub models: Option<Vec<String>>,
@@ -460,6 +460,9 @@ struct ProviderInput {
     /// Empty or absent: the provider's own address.
     #[serde(default)]
     base_url: String,
+    /// May be missing where people use their own keys: the names are only
+    /// listed for those who have one.
+    #[serde(default)]
     model: String,
     /// Absent: all the provider offers.
     #[serde(default)]
@@ -529,12 +532,15 @@ fn checked(id: Uuid, input: ProviderInput) -> Result<AiProvider, ApiError> {
         ));
     }
     let model = input.model.trim().to_owned();
-    if !model_name_ok(&model) {
+    if !model_name_ok(&model) && !(model.is_empty() && input.needs_key) {
         errors.push(("model", "the model's name at the provider".to_owned()));
     }
     let models = input.models.map(|list| {
         // The default one is always among them, and first.
-        let mut models = vec![model.clone()];
+        let mut models: Vec<String> = Some(model.clone())
+            .filter(|m| !m.is_empty())
+            .into_iter()
+            .collect();
         for m in list.iter().map(|m| m.trim()).filter(|m| !m.is_empty()) {
             if !models.iter().any(|x| x == m) {
                 models.push(m.to_owned());
@@ -543,9 +549,11 @@ fn checked(id: Uuid, input: ProviderInput) -> Result<AiProvider, ApiError> {
         models
     });
     if let Some(list) = &models
-        && (list.len() > 200 || !list[1..].iter().all(|m| model_name_ok(m)))
+        && (list.is_empty()
+            || list.len() > 200
+            || !list.iter().all(|m| m == &model || model_name_ok(m)))
     {
-        errors.push(("models", "at most 200 names of models".to_owned()));
+        errors.push(("models", "1 to 200 names of models".to_owned()));
     }
 
     if !errors.is_empty() {
@@ -679,6 +687,9 @@ pub async fn test_provider(
 ) -> Result<Response, ApiError> {
     let actor = require_admin(&state, &headers)?;
     let (m, key) = unsaved(&state, &actor, parse_json(&body)?).await?;
+    if m.model.is_empty() {
+        return Err(invalid(vec![("model", "name a model to test".to_owned())]));
+    }
     let live = headers
         .get(header::ACCEPT)
         .and_then(|a| a.to_str().ok())
@@ -1045,7 +1056,16 @@ pub async fn test_key(
         .map_err(ApiError::TooManyRequests)?;
     // The provider's words are about the user's own account: they may see
     // them. The log is for admins, who set the provider up.
-    let v = try_out(&state, &m, key.as_deref(), &Log::new()).await;
+    let log = Log::new();
+    let v = if m.model.is_empty() {
+        // Without a default model: does the provider take the key at all?
+        match state.ai.available(&m, key.as_deref(), &log).await {
+            Ok(_) => json!({ "ok": true, "ms": log.started.elapsed().as_millis() as u64 }),
+            Err(e) => json!({ "ok": false, "error": e.to_string() }),
+        }
+    } else {
+        try_out(&state, &m, key.as_deref(), &log).await
+    };
     Ok(Json(v).into_response())
 }
 
@@ -1190,6 +1210,12 @@ pub async fn sparql(
             )));
         }
         provider.model = m;
+    }
+    if provider.model.is_empty() {
+        return Err(ApiError::BadRequest(format!(
+            "{} has no default model: choose one",
+            provider.name
+        )));
     }
     let key = key_for(&state, &actor, &provider).await?;
     state
