@@ -136,9 +136,28 @@ pub struct SearchResults {
     pub facets: FacetCounts,
 }
 
+/// A word that completes the last, unfinished word of a text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Completion {
+    /// Normalized (lower case), with its accents.
+    pub word: String,
+    /// Entities that have it, together with the words before it.
+    pub count: u64,
+}
+
 /// Text search in labels and aliases. Implemented by every engine.
 pub trait SearchIndex: Send + Sync {
     fn search<'a>(&'a self, q: &'a SearchQuery) -> BoxFuture<'a, Result<SearchResults, ApiError>>;
+
+    /// Words of labels and aliases that complete the last word of the text,
+    /// the most used first; `offset` and `facets` are ignored. Optional: an
+    /// engine without it has no completions.
+    fn complete<'a>(
+        &'a self,
+        _: &'a SearchQuery,
+    ) -> BoxFuture<'a, Result<Vec<Completion>, ApiError>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
 }
 
 /// Keeps an external engine's index up to date. Fed from `change_log` by a

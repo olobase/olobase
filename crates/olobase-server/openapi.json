@@ -1453,6 +1453,85 @@
         "security": []
       }
     },
+    "/search/complete": {
+      "get": {
+        "tags": [
+          "Search"
+        ],
+        "summary": "Complete the last word of a text",
+        "operationId": "completeSearch",
+        "description": "Words of labels and aliases that complete the last, unfinished word of `q`, the most used first. Words before it are taken into account. Only with the QLever search engine; empty with the others.",
+        "parameters": [
+          {
+            "name": "q",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "maxLength": 250
+            },
+            "required": true
+          },
+          {
+            "$ref": "#/components/parameters/kind"
+          },
+          {
+            "name": "type",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            },
+            "description": "Comma-separated item types.",
+            "example": "E4,E5"
+          },
+          {
+            "$ref": "#/components/parameters/lang"
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 50,
+              "default": 10
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Completions"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Error. `code`: `bad_request`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Error. `code`: `unavailable`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "security": []
+      }
+    },
     "/validate": {
       "post": {
         "tags": [
@@ -5145,6 +5224,41 @@
           "results",
           "next_offset",
           "total"
+        ],
+        "additionalProperties": false
+      },
+      "Completions": {
+        "type": "object",
+        "properties": {
+          "completions": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "text": {
+                  "type": "string",
+                  "description": "`q` with its last word completed."
+                },
+                "word": {
+                  "type": "string",
+                  "description": "The word, in lower case."
+                },
+                "count": {
+                  "type": "integer",
+                  "description": "Entities that have it, together with the words before it."
+                }
+              },
+              "required": [
+                "text",
+                "word",
+                "count"
+              ],
+              "additionalProperties": false
+            }
+          }
+        },
+        "required": [
+          "completions"
         ],
         "additionalProperties": false
       },

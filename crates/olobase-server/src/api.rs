@@ -84,6 +84,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/entities/{id}/links", get(links))
         .route("/recent-changes", get(recent_changes))
         .route("/search", get(search))
+        .route("/search/complete", get(complete))
         .route("/validate", post(validate))
         .route("/sparql", get(sparql_get).post(sparql_post))
         .route("/sparql/prefixes", get(sparql_prefixes))
@@ -2129,15 +2130,12 @@ struct SearchParams {
 
 const SEARCH_LIMIT: i64 = 20;
 const SEARCH_MAX: i64 = 100;
+const COMPLETE_LIMIT: i64 = 10;
+const COMPLETE_MAX: i64 = 50;
 
-/// `GET /search?q=…`: entities by label, alias, ID or key, best first, each
-/// with one label and description.
-async fn search(
-    State(state): State<Arc<AppState>>,
-    Query(params): Query<SearchParams>,
-) -> Result<Response, ApiError> {
-    let text = params
-        .q
+/// The required `q` parameter.
+fn search_text(q: Option<String>) -> Result<String, ApiError> {
+    let text = q
         .filter(|q| !q.trim().is_empty())
         .ok_or_else(|| ApiError::BadRequest("expected `?q=` with the text to search".into()))?;
     if text.chars().count() > 250 {
@@ -2145,6 +2143,83 @@ async fn search(
             "`q` is longer than 250 characters".into(),
         ));
     }
+    Ok(text)
+}
+
+/// The `type` parameter: `E4,E5`.
+fn item_ids(list: &str) -> Result<Vec<String>, ApiError> {
+    list.split(',')
+        .map(|t| {
+            t.trim()
+                .parse::<olobase_core::ItemId>()
+                .map(|i| i.to_string())
+        })
+        .collect::<Result<_, _>>()
+        .map_err(|e| ApiError::BadRequest(format!("`type`: {e}")))
+}
+
+#[derive(Deserialize)]
+struct CompleteParams {
+    q: Option<String>,
+    kind: Option<String>,
+    #[serde(rename = "type")]
+    type_ids: Option<String>,
+    lang: Option<String>,
+    limit: Option<i64>,
+}
+
+/// `GET /search/complete?q=…`: texts that complete the last word of `q`, the
+/// most used first. Empty with search engines that cannot do it.
+async fn complete(
+    State(state): State<Arc<AppState>>,
+    Query(params): Query<CompleteParams>,
+) -> Result<Response, ApiError> {
+    let text = search_text(params.q)?;
+    let limit = params.limit.unwrap_or(COMPLETE_LIMIT);
+    if !(1..=COMPLETE_MAX).contains(&limit) {
+        return Err(ApiError::BadRequest(format!(
+            "`limit` must be 1 to {COMPLETE_MAX}"
+        )));
+    }
+    let ids = params.type_ids.as_deref().map(item_ids).transpose()?;
+    let type_property = state.catalog.type_property().map(|p| p.to_string());
+    let query = crate::search::SearchQuery {
+        kind: parse_kind(params.kind.as_deref())?,
+        langs: lang_chain(&state, &params.lang)?,
+        limit,
+        offset: 0,
+        types: match (ids, &type_property) {
+            (None, _) => None,
+            (Some(ids), Some(p)) => Some((p.clone(), ids)),
+            // No type property yet: nothing has a type.
+            (Some(_), None) => return Ok(Json(json!({ "completions": [] })).into_response()),
+        },
+        exclude: Vec::new(),
+        type_property,
+        facets: Vec::new(),
+        text,
+    };
+    // What was typed stays as it is, up to the unfinished word.
+    let typed = query
+        .text
+        .trim_end_matches(olobase_core::lang::is_word_char);
+    let completions: Vec<_> = state
+        .search
+        .complete(&query)
+        .await?
+        .into_iter()
+        .map(|c| json!({ "text": format!("{typed}{}", c.word), "word": c.word, "count": c.count }))
+        .collect();
+    Ok(Json(json!({ "completions": completions })).into_response())
+}
+
+/// `GET /search?q=…`: entities by label, alias, ID or key, best first, each
+/// with one label and description.
+async fn search(
+    State(state): State<Arc<AppState>>,
+    Query(params): Query<SearchParams>,
+) -> Result<Response, ApiError> {
+    let text = search_text(params.q)?;
     let limit = params.limit.unwrap_or(SEARCH_LIMIT);
     if !(1..=SEARCH_MAX).contains(&limit) {
         return Err(ApiError::BadRequest(format!(
@@ -2158,15 +2233,7 @@ async fn search(
     let types = match params.type_ids.as_deref() {
         None => None,
         Some(list) => {
-            let ids = list
-                .split(',')
-                .map(|t| {
-                    t.trim()
-                        .parse::<olobase_core::ItemId>()
-                        .map(|i| i.to_string())
-                })
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(|e| ApiError::BadRequest(format!("`type`: {e}")))?;
+            let ids = item_ids(list)?;
             match state.catalog.type_property() {
                 Some(p) => Some((p.to_string(), ids)),
                 // No type property yet: nothing has a type.

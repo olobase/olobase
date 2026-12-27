@@ -719,3 +719,85 @@ async fn qlever_did_you_mean() {
         did_you_mean(&app).await;
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn qlever_completes_words() {
+    let Some(app) = app_qlever_search().await else {
+        return;
+    };
+    app.seed().await; // P1 "instance of" / "örneği", E1 human / insan
+    for doc in [
+        json!({"kind":"item","labels":{"tr":"Güneş Sistemi"}}),
+        json!({"kind":"item","labels":{"tr":"Güneş"},"aliases":{"tr":["Güneş yıldızı"]}}),
+        json!({"kind":"item","labels":{"tr":"Güvenç"}}),
+        json!({"kind":"item","labels":{"en":"Gunesh"}}),
+        json!({"kind":"item","labels":{"tr":"İstanbul Üniversitesi"},
+               "statements":{"P1":[{"value":{"type":"item","value":"E1"}}]}}),
+        json!({"kind":"item","labels":{"tr":"İstanbul Güneşi"}}),
+    ] {
+        create(&app, doc).await;
+    }
+    settle(&app).await;
+    let get = async |q: &str| {
+        let (s, b) = app.get(&format!("/search/complete?{q}")).await;
+        assert_eq!(s, StatusCode::OK, "{q}: {b}");
+        b["completions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| {
+                (
+                    c["text"].as_str().unwrap().to_owned(),
+                    c["count"].as_u64().unwrap(),
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    let list = |l: &[(&str, u64)]| {
+        l.iter()
+            .map(|(t, n)| ((*t).to_owned(), *n))
+            .collect::<Vec<_>>()
+    };
+    // Spelled as typed first, then by the number of entities (not of labels).
+    let all = list(&[("güneş", 2), ("güneşi", 1), ("güvenç", 1), ("gunesh", 1)]);
+    assert_eq!(get("q=gü&lang=tr").await, all);
+    // Without accents.
+    let plain = list(&[("gunesh", 1), ("güneş", 2), ("güneşi", 1), ("güvenç", 1)]);
+    assert_eq!(get("q=GU").await, plain);
+    assert_eq!(get("q=gu&limit=1").await, plain[..1]);
+    // The words before it count, and stay as typed.
+    assert_eq!(
+        get("q=İstanbul g&lang=tr").await,
+        list(&[("İstanbul güneşi", 1)])
+    );
+    // The word itself, a finished word, signs, nothing.
+    for q in [
+        "q=güvenç",
+        "q=istanbul%20",
+        "q=%25",
+        "q=zzz",
+        "q=istanbul ist",
+    ] {
+        assert_eq!(get(q).await, [], "{q}");
+    }
+    // Filters.
+    assert_eq!(
+        get("q=i&kind=property&lang=en").await,
+        list(&[("instance", 1)])
+    );
+    assert_eq!(get("q=i&type=E1&lang=tr").await, list(&[("istanbul", 1)]));
+    for q in ["", "?q=a&limit=51", "?q=a&type=P1", "?q=a&kind=x"] {
+        let (s, _) = app.get(&format!("/search/complete{q}")).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{q}");
+    }
+}
+
+/// Engines without completion answer with an empty list.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn postgres_has_no_completions() {
+    if let Some(app) = app().await {
+        app.seed().await;
+        let (s, b) = app.get("/search/complete?q=hum").await;
+        assert_eq!((s, b), (StatusCode::OK, json!({ "completions": [] })));
+    }
+}

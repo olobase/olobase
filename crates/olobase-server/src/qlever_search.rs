@@ -11,6 +11,7 @@
 //! | `kind`, `type` | for filters and facets |
 //! | `term`, `value` | whole labels / aliases and statement values |
 //! | `word`, `vword` | their words |
+//! | `spelled` | `word`, a space and the word with its accents, for completion |
 //! | `length` | of the shortest label or alias, to order candidates |
 //!
 //! Terms and words are normalized in core and without accents
@@ -34,7 +35,7 @@ use serde_json::Value;
 use crate::error::ApiError;
 use crate::qlever::{Qlever, QleverError};
 use crate::search::{
-    BoxFuture, DOC_VERSION, FACET_SIZE, Facet, FacetCounts, SearchIndex, SearchIndexer,
+    BoxFuture, Completion, DOC_VERSION, FACET_SIZE, Facet, FacetCounts, SearchIndex, SearchIndexer,
     SearchQuery, SearchResults, Total, top,
 };
 
@@ -44,10 +45,15 @@ pub const WINDOW: i64 = 1000;
 const MIN_WINDOW: i64 = 100;
 /// Entities per update request.
 const BATCH: usize = 1000;
+/// Version of the triples made from a document. A change makes the server
+/// build the index again, like a new [`DOC_VERSION`].
+const LAYOUT: u32 = 1;
+/// Completions read from QLever, before those spelled as typed move up.
+const COMPLETIONS: usize = 100;
 /// Longest word indexed (characters).
 const MAX_WORD: usize = 100;
-const PREDICATES: [&str; 8] = [
-    "doc", "kind", "type", "term", "value", "word", "vword", "length",
+const PREDICATES: [&str; 9] = [
+    "doc", "kind", "type", "term", "value", "word", "vword", "spelled", "length",
 ];
 
 #[derive(Clone)]
@@ -68,7 +74,7 @@ impl QleverSearch {
             update: Qlever::new(url, Some(key.to_owned()), Duration::from_secs(120)),
             url: url.trim_end_matches('/').to_owned(),
             index: index.to_owned(),
-            consumer: format!("search:qlever:{index}:v{DOC_VERSION}"),
+            consumer: format!("search:qlever:{index}:v{}", version()),
         }
     }
 
@@ -114,8 +120,8 @@ impl QleverSearch {
         self.update.update(update).await.map_err(failed)
     }
 
-    /// The document version the index was made for; `None`: no index.
-    async fn version(&self) -> Result<Option<u32>, ApiError> {
+    /// The [`version`] the index was made for; `None`: no index.
+    async fn version(&self) -> Result<Option<String>, ApiError> {
         let rows = self
             .select(&format!(
                 "SELECT ?v {{ {} {} ?v }}",
@@ -123,7 +129,7 @@ impl QleverSearch {
                 self.iri("version")
             ))
             .await?;
-        Ok(rows.first().map(|r| r[0].parse().unwrap_or(0)))
+        Ok(rows.into_iter().next().map(|mut r| r.swap_remove(0)))
     }
 
     async fn remove_all(&self) -> Result<(), ApiError> {
@@ -138,9 +144,10 @@ impl QleverSearch {
 
     async fn create(&self) -> Result<(), ApiError> {
         self.run_update(&format!(
-            "INSERT DATA {{ {} {} \"{DOC_VERSION}\" }}",
+            "INSERT DATA {{ {} {} \"{}\" }}",
             self.iri("index"),
-            self.iri("version")
+            self.iri("version"),
+            version()
         ))
         .await
     }
@@ -180,6 +187,16 @@ impl QleverSearch {
             for w in all {
                 parts.push(format!("{} {}", self.iri(word), literal(&w)));
             }
+        }
+        let spelled: BTreeSet<String> = d
+            .labels
+            .iter()
+            .chain(&d.aliases)
+            .flat_map(|t| words(&t.norm))
+            .map(|w| format!("{} {w}", fold_accents(&w)))
+            .collect();
+        for s in spelled {
+            parts.push(format!("{} {}", self.iri("spelled"), literal(&s)));
         }
         let length = terms.iter().map(|t| t.chars().count()).min().unwrap_or(0);
         parts.push(format!("{} {length}", self.iri("length")));
@@ -361,6 +378,11 @@ impl QleverSearch {
     }
 }
 
+/// What an index must have been made with.
+fn version() -> String {
+    format!("{DOC_VERSION}.{LAYOUT}")
+}
+
 fn failed(e: QleverError) -> ApiError {
     ApiError::Unavailable(format!("QLever search failed: {e}"))
 }
@@ -460,6 +482,71 @@ impl SearchIndex for QleverSearch {
             })
         })
     }
+
+    fn complete<'a>(
+        &'a self,
+        q: &'a SearchQuery,
+    ) -> BoxFuture<'a, Result<Vec<Completion>, ApiError>> {
+        Box::pin(async move {
+            // After a space or a sign there is no unfinished word.
+            if !q.text.ends_with(olobase_core::lang::is_word_char) {
+                return Ok(Vec::new());
+            }
+            let (_, queries) = crate::rank::queries(&q.text, &q.langs);
+            let typed: Vec<Vec<String>> = queries.iter().map(|t| words(t)).collect();
+            let folded: BTreeSet<Vec<String>> = queries
+                .iter()
+                .map(|t| words(&fold_accents(t)))
+                .filter(|w| !w.is_empty())
+                .collect();
+            if folded.is_empty() {
+                return Ok(Vec::new());
+            }
+            let (word, spelled) = (self.iri("word"), self.iri("spelled"));
+            let patterns: Vec<String> = folded
+                .iter()
+                .map(|words| {
+                    let (last, before) = words.split_last().expect("not empty");
+                    let before: String = before
+                        .iter()
+                        .map(|w| format!("?e {word} {} . ", literal(w)))
+                        .collect();
+                    format!(
+                        "{{ {before}?e {spelled} ?s . FILTER(STRSTARTS(?s, {})) }}",
+                        literal(last)
+                    )
+                })
+                .collect();
+            let rows = self
+                .select(&format!(
+                    "SELECT ?s (COUNT(?e) AS ?n) {{ {}{} }} \
+                     GROUP BY ?s ORDER BY DESC(?n) ?s LIMIT {COMPLETIONS}",
+                    patterns.join(" UNION "),
+                    self.filters(q)
+                ))
+                .await?;
+            let mut list: Vec<Completion> = rows
+                .iter()
+                .filter_map(|r| {
+                    Some(Completion {
+                        word: r[0].split_once(' ')?.1.to_owned(),
+                        count: r[1].parse().ok()?,
+                    })
+                })
+                // Not a word that is already there.
+                .filter(|c| !typed.iter().any(|t| t.contains(&c.word)))
+                .collect();
+            // Stable: otherwise the most used first.
+            list.sort_by_key(|c| {
+                !typed
+                    .iter()
+                    .filter_map(|t| t.last())
+                    .any(|t| c.word.starts_with(t.as_str()))
+            });
+            list.truncate(usize::try_from(q.limit).unwrap_or(0));
+            Ok(list)
+        })
+    }
 }
 
 impl SearchIndexer for QleverSearch {
@@ -470,9 +557,9 @@ impl SearchIndexer for QleverSearch {
     fn prepare(&self) -> BoxFuture<'_, Result<(), ApiError>> {
         Box::pin(async move {
             match self.version().await? {
-                Some(DOC_VERSION) => Ok(()),
+                Some(v) if v == version() => Ok(()),
                 Some(_) => {
-                    tracing::info!(index = %self.index, "search index is for an older document version; recreating it");
+                    tracing::info!(index = %self.index, "search index was made by another version; recreating it");
                     self.reset().await
                 }
                 None => self.create().await,
