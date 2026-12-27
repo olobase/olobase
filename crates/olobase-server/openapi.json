@@ -5135,6 +5135,10 @@
               }
             },
             "additionalProperties": false
+          },
+          "suggestion": {
+            "type": "string",
+            "description": "Did you mean: a corrected text, only if nothing was found. Searching for it with the same filters finds something."
           }
         },
         "required": [

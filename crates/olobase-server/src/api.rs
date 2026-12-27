@@ -2197,22 +2197,25 @@ async fn search(
         }
     }
     let chain = lang_chain(&state, &params.lang)?;
-    let found = crate::search::search(
-        &state.pool,
-        state.search.as_ref(),
-        crate::search::SearchQuery {
-            text,
+    let query = || -> Result<_, ApiError> {
+        Ok(crate::search::SearchQuery {
+            text: text.clone(),
             kind: parse_kind(params.kind.as_deref())?,
             langs: chain.clone(),
             limit,
             offset,
-            types,
+            types: types.clone(),
             exclude: Vec::new(),
             type_property: state.catalog.type_property().map(|p| p.to_string()),
-            facets,
-        },
-    )
-    .await?;
+            facets: facets.clone(),
+        })
+    };
+    let found = crate::search::search(&state.pool, state.search.as_ref(), query()?).await?;
+    let suggestion = if found.hits.is_empty() && offset == 0 {
+        crate::suggest::suggest(&state.pool, state.search.as_ref(), &query()?).await?
+    } else {
+        None
+    };
     let hits = &found.hits;
     let mut ids: Vec<String> = hits.iter().map(|h| h.id.to_string()).collect();
     let type_ids: Vec<String> = found
@@ -2281,6 +2284,9 @@ async fn search(
     }
     if !facet_body.is_empty() {
         body["facets"] = serde_json::Value::Object(facet_body);
+    }
+    if let Some(s) = suggestion {
+        body["suggestion"] = json!(s);
     }
     Ok(Json(body).into_response())
 }

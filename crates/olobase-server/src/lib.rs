@@ -26,6 +26,7 @@ pub mod search_sync;
 pub mod secret_box;
 pub mod sparql;
 pub mod store;
+pub mod suggest;
 pub mod sync;
 
 use std::sync::Arc;
@@ -183,6 +184,12 @@ pub async fn build_with_pool(pool: PgPool, config: &Config) -> Result<axum::Rout
             config.type_property.clone(),
         ));
     }
+    // The words for "did you mean", whatever the engine.
+    tokio::spawn(search_sync::run(
+        pool.clone(),
+        Arc::new(suggest::WordIndex { pool: pool.clone() }),
+        config.type_property.clone(),
+    ));
     let catalog = Arc::new(Catalog::new(&config.type_property));
     catalog.reload(&pool).await?;
 

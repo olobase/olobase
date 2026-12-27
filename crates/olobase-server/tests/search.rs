@@ -660,3 +660,62 @@ async fn postgres_ignores_accents() {
     assert_eq!(left, 0);
     pool.close().await;
 }
+
+/// "Did you mean": only when nothing is found, and only a text that finds
+/// something with the same filters.
+async fn did_you_mean(app: &App) {
+    app.seed().await; // P1 "instance of" / "örneği", E1 human / insan
+    for doc in [
+        json!({"kind":"item","labels":{"tr":"İstanbul Üniversitesi"}}),
+        json!({"kind":"item","labels":{"tr":"Güvenç"},"aliases":{"en":["Constantinople"]}}),
+        json!({"kind":"item","labels":{"en":"Smyrna"}}),
+    ] {
+        create(app, doc).await;
+    }
+    settle(app).await;
+    let suggestion = async |q: &str| search(app, q).await["suggestion"].clone();
+    // The words arrive a moment after the write, by a worker.
+    let start = Instant::now();
+    while suggestion("q=smyrma").await != "smyrna" {
+        assert!(start.elapsed() < Duration::from_secs(10), "no words");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    // Missing, swapped and wrong letters; accents as in the data.
+    assert_eq!(suggestion("q=istnbul&lang=tr").await, "istanbul");
+    assert_eq!(suggestion("q=guvnec").await, "güvenç");
+    assert_eq!(suggestion("q=constantinipel").await, "constantinople");
+    // Only the wrong word changes; the last one may be unfinished.
+    assert_eq!(suggestion("q=istnbul üniv&lang=tr").await, "istanbul üniv");
+    // Nothing close, short words, codes; results: no suggestion.
+    for q in ["q=zzzzzz", "q=xq", "q=Q1234", "q=smyrna", "q=%25"] {
+        assert_eq!(suggestion(q).await, Value::Null, "{q}");
+    }
+    // The filters apply: no property is called that.
+    assert_eq!(suggestion("q=smyrma&kind=property").await, Value::Null);
+
+    // A deleted entity's word is not suggested.
+    let r = app
+        .http
+        .delete(format!("{}/entities/E4?base_rev=1", app.url))
+        .bearer_auth(TOKEN)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    settle(app).await;
+    assert_eq!(suggestion("q=smyrma").await, Value::Null);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn postgres_did_you_mean() {
+    if let Some(app) = app().await {
+        did_you_mean(&app).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn qlever_did_you_mean() {
+    if let Some(app) = app_qlever_search().await {
+        did_you_mean(&app).await;
+    }
+}
