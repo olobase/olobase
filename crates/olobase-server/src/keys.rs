@@ -208,23 +208,53 @@ pub async fn resolve_all(
     on_unknown: OnUnknown,
     prefix: impl Fn(usize) -> String,
 ) -> Result<(Vec<WrittenKeys>, Vec<NewProperty>), ApiError> {
-    // 1. Collect every name that is not an ID.
-    let mut wanted: BTreeMap<String, Usage> = BTreeMap::new();
+    let at = |n: usize, mut e: ValidationError| {
+        e.path = format!("{}{}", prefix(n), e.path);
+        e
+    };
+    let mut wanted = Wanted::default();
     for (n, doc) in docs.iter_mut().enumerate() {
+        wanted.collect(n, doc);
+    }
+    let mut plan = plan(pool, catalog, wanted, declared, on_unknown).await?;
+    let mut errors: Vec<ValidationError> = plan.errors.into_iter().map(|(n, e)| at(n, e)).collect();
+    for p in &mut plan.new {
+        p.path = format!("{}{}", prefix(p.used_by), p.path);
+    }
+    let mut all_written = Vec::with_capacity(docs.len());
+    for (n, doc) in docs.iter_mut().enumerate() {
+        let (written, duplicates) = rewrite(doc, &plan.resolved);
+        errors.extend(duplicates.into_iter().map(|e| at(n, e)));
+        all_written.push(written);
+    }
+    if errors.is_empty() {
+        Ok((all_written, plan.new))
+    } else {
+        Err(ApiError::Validation(errors))
+    }
+}
+
+/// Step 1: the property names of a write that are not IDs.
+#[derive(Default)]
+pub(crate) struct Wanted(BTreeMap<String, Usage>);
+
+impl Wanted {
+    /// Adds the names in a document; `n` tells the documents apart.
+    pub(crate) fn collect(&mut self, n: usize, doc: &mut Map<String, Value>) {
         let mut want = |path: &dyn Fn() -> String, name: &str, datatype: Option<Datatype>| {
             if is_id(name) {
                 return;
             }
-            if let Some(usage) = wanted.get_mut(name) {
+            if let Some(usage) = self.0.get_mut(name) {
                 usage.datatype = usage.datatype.or(datatype);
                 return;
             }
             let usage = Usage {
-                path: format!("{}{}", prefix(n), path()),
+                path: path(),
                 doc: n,
                 datatype,
             };
-            wanted.insert(name.to_owned(), usage);
+            self.0.insert(name.to_owned(), usage);
         };
         visit_property_maps(doc, &mut |at, map| {
             for (name, list) in map.iter() {
@@ -236,16 +266,44 @@ pub async fn resolve_all(
         });
     }
 
-    // 2. Resolve them: the cache first, then one query for the rest (a key
-    //    created on another server may not have reached this cache yet).
+    /// Adds the names of later documents.
+    pub(crate) fn merge(&mut self, later: Wanted) {
+        for (name, usage) in later.0 {
+            match self.0.get_mut(&name) {
+                Some(first) => first.datatype = first.datatype.or(usage.datatype),
+                None => {
+                    self.0.insert(name, usage);
+                }
+            }
+        }
+    }
+}
+
+/// What [`plan`] found for the names of a write.
+pub(crate) struct Plan {
+    /// Every name that has (or gets) a property.
+    pub resolved: HashMap<String, PropertyId>,
+    /// Sorted by key.
+    pub new: Vec<NewProperty>,
+    /// Each with the document that first used the name.
+    pub errors: Vec<(usize, ValidationError)>,
+}
+
+/// Step 2: finds the properties behind the names, and plans one for each key
+/// nobody has yet.
+pub(crate) async fn plan(
+    pool: &PgPool,
+    catalog: &Catalog,
+    wanted: Wanted,
+    declared: &HashMap<String, PropertyId>,
+    on_unknown: OnUnknown,
+) -> Result<Plan, ApiError> {
+    // The cache first, then one query for the rest (a key created on another
+    // server may not have reached this cache yet).
     let mut resolved: HashMap<String, PropertyId> = HashMap::new();
     let mut missing = Vec::new();
-    for k in wanted.keys() {
-        if let Some(id) = declared.get(k) {
-            resolved.insert(k.clone(), *id);
-            continue;
-        }
-        match catalog.resolve_key(k) {
+    for k in wanted.0.keys() {
+        match declared.get(k).copied().or_else(|| catalog.resolve_key(k)) {
             Some(id) => {
                 resolved.insert(k.clone(), id);
             }
@@ -265,27 +323,32 @@ pub async fn resolve_all(
         }
     }
 
-    // 3. Plan a property for each remaining key, or report it.
     let mut errors = Vec::new();
     let mut planned: Vec<(String, Usage, Datatype)> = Vec::new();
-    for (key, usage) in wanted {
+    for (key, usage) in wanted.0 {
         if resolved.contains_key(&key) {
             continue;
         }
-        if on_unknown == OnUnknown::Reject {
-            let message = format!("no property has the key `{key}`");
-            errors.push(violation(usage.path, "property_not_found", message));
+        let (code, message) = if on_unknown == OnUnknown::Reject {
+            (
+                "property_not_found",
+                format!("no property has the key `{key}`"),
+            )
         } else if !is_valid_key(&key) {
-            let message = format!("`{key}` is neither a property ID nor a valid key");
-            errors.push(violation(usage.path, "invalid_key", message));
+            (
+                "invalid_key",
+                format!("`{key}` is neither a property ID nor a valid key"),
+            )
         } else if let Some(datatype) = usage.datatype {
             planned.push((key, usage, datatype));
+            continue;
         } else {
             let message = format!(
                 "no property has the key `{key}`, and it cannot be created without a value that shows its datatype"
             );
-            errors.push(violation(usage.path, "unknown_datatype", message));
-        }
+            ("unknown_datatype", message)
+        };
+        errors.push((usage.doc, violation(usage.path, code, message)));
     }
     // IDs are taken from the sequence only if the request can still succeed.
     let ids = if errors.is_empty() {
@@ -305,48 +368,52 @@ pub async fn resolve_all(
         })
         .collect();
     resolved.extend(new.iter().map(|p| (p.key.clone(), p.id)));
+    Ok(Plan {
+        resolved,
+        new,
+        errors,
+    })
+}
 
-    // 4. Rewrite.
-    let mut all_written = Vec::with_capacity(docs.len());
-    for (n, doc) in docs.iter_mut().enumerate() {
-        let mut written = WrittenKeys::default();
-        visit_property_maps(doc, &mut |at, map| {
-            let old = std::mem::take(map);
-            let mut seen: HashMap<String, String> = HashMap::new();
-            for (name, value) in old {
-                let id = if is_id(&name) {
-                    name.clone()
-                } else if let Some(id) = resolved.get(&name) {
-                    written.0.insert(*id, name.clone());
-                    id.to_string()
-                } else {
-                    continue; // reported in step 3
-                };
-                if let Some(first) = seen.get(&id) {
-                    errors.push(violation(
-                        format!("{}{at}.{name}", prefix(n)),
-                        "duplicate_property",
-                        format!("`{name}` and `{first}` name the same property ({id})"),
-                    ));
-                    continue;
-                }
-                seen.insert(id.clone(), name);
-                map.insert(id, value);
-            }
-        });
-        visit_schema_names(doc, &mut |_, name, _| {
-            if let Some(id) = resolved.get(name.as_str()) {
+/// Step 3: puts the IDs into a document. Names that [`plan`] did not resolve
+/// (and reported) are dropped; a property named twice in one map is an error.
+pub(crate) fn rewrite(
+    doc: &mut Map<String, Value>,
+    resolved: &HashMap<String, PropertyId>,
+) -> (WrittenKeys, Vec<ValidationError>) {
+    let mut errors = Vec::new();
+    let mut written = WrittenKeys::default();
+    visit_property_maps(doc, &mut |at, map| {
+        let old = std::mem::take(map);
+        let mut seen: HashMap<String, String> = HashMap::new();
+        for (name, value) in old {
+            let id = if is_id(&name) {
+                name.clone()
+            } else if let Some(id) = resolved.get(&name) {
                 written.0.insert(*id, name.clone());
-                *name = id.to_string();
+                id.to_string()
+            } else {
+                continue;
+            };
+            if let Some(first) = seen.get(&id) {
+                errors.push(violation(
+                    format!("{at}.{name}"),
+                    "duplicate_property",
+                    format!("`{name}` and `{first}` name the same property ({id})"),
+                ));
+                continue;
             }
-        });
-        all_written.push(written);
-    }
-    if errors.is_empty() {
-        Ok((all_written, new))
-    } else {
-        Err(ApiError::Validation(errors))
-    }
+            seen.insert(id.clone(), name);
+            map.insert(id, value);
+        }
+    });
+    visit_schema_names(doc, &mut |_, name, _| {
+        if let Some(id) = resolved.get(name.as_str()) {
+            written.0.insert(*id, name.clone());
+            *name = id.to_string();
+        }
+    });
+    (written, errors)
 }
 
 async fn allocate(

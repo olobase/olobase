@@ -14,7 +14,7 @@ use olobase_core::{
     validate,
 };
 use serde::Serialize;
-use sqlx::{PgPool, Postgres, Transaction};
+use sqlx::{PgConnection, PgPool, Postgres, Transaction};
 use uuid::Uuid;
 
 use crate::auth::Actor;
@@ -1290,7 +1290,7 @@ async fn term_uniqueness(
     doc: &EntityDoc,
     self_id: Option<EntityId>,
 ) -> Result<Vec<ValidationError>, ApiError> {
-    let errors = all_term_uniqueness(tx, &[(self_id, doc)]).await?;
+    let errors = all_term_uniqueness(tx, &[(self_id, doc)], |_| "this entity".into()).await?;
     Ok(errors.into_iter().map(|(_, e)| e).collect())
 }
 
@@ -1299,10 +1299,12 @@ async fn term_uniqueness(
 /// key names one property (or schema) for good. Several documents of one
 /// write are checked against the database and against each other: what the
 /// database holds for them is replaced by the write, so it does not count.
-/// Each error comes with the index of its document.
+/// Each error comes with the index of its document; `place` says where in
+/// the write a document is.
 pub(crate) async fn all_term_uniqueness(
     tx: &mut Transaction<'_, Postgres>,
     docs: &[(Option<EntityId>, &EntityDoc)],
+    place: impl Fn(usize) -> String,
 ) -> Result<Vec<(usize, ValidationError)>, ApiError> {
     let ids: Vec<String> = docs
         .iter()
@@ -1311,12 +1313,12 @@ pub(crate) async fn all_term_uniqueness(
     let own: HashSet<&str> = ids.iter().map(String::as_str).collect();
     // Another document of the same write, for messages and `params`.
     let name = |n: usize| match docs[n].0 {
-        Some(id) => format!("{id} (entities[{n}])"),
-        None => format!("entities[{n}]"),
+        Some(id) => format!("{id} ({})", place(n)),
+        None => place(n),
     };
     let entity = |n: usize| match docs[n].0 {
         Some(id) => id.to_string(),
-        None => format!("entities[{n}]"),
+        None => place(n),
     };
     let mut errors = Vec::new();
 
@@ -1377,16 +1379,11 @@ pub(crate) async fn all_term_uniqueness(
     let (mut at, mut langs, mut labels, mut descriptions) =
         (Vec::new(), Vec::new(), Vec::new(), Vec::new());
     for (n, (_, doc)) in docs.iter().enumerate() {
-        if doc.kind != EntityKind::Item {
-            continue;
-        }
-        for (lang, label) in &doc.labels {
-            if let Some(desc) = doc.descriptions.get(lang) {
-                at.push(n);
-                langs.push(lang.to_string());
-                labels.push(normalize(label, lang));
-                descriptions.push(normalize(desc, lang));
-            }
+        for (lang, label, description) in label_description_pairs(doc) {
+            at.push(n);
+            langs.push(lang.to_string());
+            labels.push(label);
+            descriptions.push(description);
         }
     }
     if !at.is_empty() {
@@ -1484,6 +1481,64 @@ pub(crate) async fn all_term_uniqueness(
         }
     }
     Ok(errors)
+}
+
+/// An item's label and description in each language that has both,
+/// normalized: a pair no other item may have.
+pub(crate) fn label_description_pairs(
+    doc: &EntityDoc,
+) -> impl Iterator<Item = (&LangTag, String, String)> {
+    let labels = (doc.kind == EntityKind::Item).then_some(&doc.labels);
+    labels.into_iter().flatten().filter_map(|(lang, label)| {
+        let description = doc.descriptions.get(lang)?;
+        Some((lang, normalize(label, lang), normalize(description, lang)))
+    })
+}
+
+/// A row of `term`, without the entity.
+pub(crate) struct TermRow<'a> {
+    pub lang: &'a LangTag,
+    pub kind: &'static str,
+    pub value: &'a str,
+    pub norm: String,
+    pub fold: String,
+}
+
+/// The `term` rows of a document.
+pub(crate) fn term_rows(doc: &EntityDoc) -> impl Iterator<Item = TermRow<'_>> {
+    let labels = doc.labels.iter().map(|(l, v)| (l, "label", v));
+    let descriptions = doc.descriptions.iter().map(|(l, v)| (l, "description", v));
+    let aliases = doc
+        .aliases
+        .iter()
+        .flat_map(|(l, vs)| vs.iter().map(move |v| (l, "alias", v)));
+    labels
+        .chain(descriptions)
+        .chain(aliases)
+        .map(|(lang, kind, value)| {
+            let norm = normalize(value, lang);
+            TermRow {
+                lang,
+                kind,
+                value,
+                fold: fold_accents(&norm),
+                norm,
+            }
+        })
+}
+
+/// The `external_id` rows of a document: the main values of its statements
+/// that are not deprecated, each once.
+pub(crate) fn external_ids(doc: &EntityDoc) -> BTreeSet<(PropertyId, &str)> {
+    let mut rows = BTreeSet::new();
+    for (property, statements) in &doc.statements {
+        for s in statements.iter().filter(|s| s.rank != Rank::Deprecated) {
+            if let Some(Value::ExternalId { value }) = s.value.value() {
+                rows.insert((*property, value.as_str()));
+            }
+        }
+    }
+    rows
 }
 
 /// An entity whose row the transaction has just written.
@@ -1616,24 +1671,14 @@ pub(crate) async fn write_all_derived(
     let (mut langs, mut kinds, mut values) = (Vec::new(), Vec::new(), Vec::new());
     let (mut norms, mut folds) = (Vec::new(), Vec::new());
     for (e, id) in entities.iter().zip(&ids) {
-        let mut push = |lang: &LangTag, kind: &'static str, value: &str| {
+        for t in term_rows(e.doc) {
             owners.push(id.as_str());
             owner_kinds.push(kind_str(e.doc.kind));
-            langs.push(lang.to_string());
-            kinds.push(kind);
-            values.push(value.to_owned());
-            let norm = normalize(value, lang);
-            folds.push(fold_accents(&norm));
-            norms.push(norm);
-        };
-        for (l, v) in &e.doc.labels {
-            push(l, "label", v);
-        }
-        for (l, v) in &e.doc.descriptions {
-            push(l, "description", v);
-        }
-        for (l, vs) in &e.doc.aliases {
-            vs.iter().for_each(|v| push(l, "alias", v));
+            langs.push(t.lang.to_string());
+            kinds.push(t.kind);
+            values.push(t.value);
+            norms.push(t.norm);
+            folds.push(t.fold);
         }
     }
     sqlx::query(
@@ -1668,22 +1713,17 @@ pub(crate) async fn write_all_derived(
     .await
     .map_err(map_constraint)?;
 
-    // external_id: main values of non-deprecated statements.
     let (mut owners, mut props, mut ext_values) = (Vec::new(), Vec::new(), Vec::new());
     for (e, id) in entities.iter().zip(&ids) {
-        for (property, statements) in &e.doc.statements {
-            for s in statements.iter().filter(|s| s.rank != Rank::Deprecated) {
-                if let Some(Value::ExternalId { value }) = s.value.value() {
-                    owners.push(id.as_str());
-                    props.push(property.to_string());
-                    ext_values.push(value.as_str());
-                }
-            }
+        for (property, value) in external_ids(e.doc) {
+            owners.push(id.as_str());
+            props.push(property.to_string());
+            ext_values.push(value);
         }
     }
     sqlx::query(
         "INSERT INTO external_id (entity_id, property, value)
-         SELECT DISTINCT * FROM UNNEST($1::text[], $2::text[], $3::text[])",
+         SELECT * FROM UNNEST($1::text[], $2::text[], $3::text[])",
     )
     .bind(&owners)
     .bind(&props)
@@ -1842,12 +1882,8 @@ pub(crate) async fn append_outbox(
 ) -> Result<(), ApiError> {
     let ids: Vec<String> = written.iter().map(|(id, _)| id.to_string()).collect();
     let revs: Vec<i64> = written.iter().map(|(_, rev)| *rev as i64).collect();
-    // Properties and schemas are cached by every server copy.
     let cached = written.iter().any(|(id, _)| id.kind() != EntityKind::Item);
-    sqlx::query("SELECT pg_advisory_xact_lock($1)")
-        .bind(OUTBOX_LOCK)
-        .execute(&mut **tx)
-        .await?;
+    lock_outbox(tx).await?;
     sqlx::query(
         "INSERT INTO change_log (entity_id, rev)
          SELECT id, rev FROM UNNEST($1::text[], $2::bigint[]) WITH ORDINALITY AS x(id, rev, n) ORDER BY n",
@@ -1856,12 +1892,27 @@ pub(crate) async fn append_outbox(
     .bind(&revs)
     .execute(&mut **tx)
     .await?;
-    // One notification per channel, however many entities: it only says that
-    // there is something new.
+    announce(tx, cached).await?;
+    Ok(())
+}
+
+/// The lock described at [`append_outbox`].
+pub(crate) async fn lock_outbox(conn: &mut PgConnection) -> Result<(), sqlx::Error> {
+    sqlx::query("SELECT pg_advisory_xact_lock($1)")
+        .bind(OUTBOX_LOCK)
+        .execute(conn)
+        .await?;
+    Ok(())
+}
+
+/// Tells the workers, and the property caches if properties or schemas were
+/// written (`cached`), when the transaction commits. One notification per
+/// channel, however many entities: it only says that there is something new.
+pub(crate) async fn announce(conn: &mut PgConnection, cached: bool) -> Result<(), sqlx::Error> {
     for channel in std::iter::once(crate::sync::CHANNEL).chain(cached.then_some(CHANNEL)) {
         sqlx::query("SELECT pg_notify($1, '')")
             .bind(channel)
-            .execute(&mut **tx)
+            .execute(&mut *conn)
             .await?;
     }
     Ok(())
@@ -1892,6 +1943,11 @@ pub(crate) fn check_comment(comment: &Option<String>) -> Result<(), ApiError> {
             "comment",
             "text_too_long",
             format!("comment is longer than {MAX_COMMENT_LEN} characters"),
+        )),
+        Some(c) if c.contains('\0') => Err(ApiError::violation(
+            "comment",
+            "control_character",
+            "comment must not contain the NUL character",
         )),
         _ => Ok(()),
     }
@@ -1964,7 +2020,7 @@ pub(crate) fn kind_str(kind: EntityKind) -> &'static str {
     }
 }
 
-fn datatype_str(dt: Datatype) -> String {
+pub(crate) fn datatype_str(dt: Datatype) -> String {
     serde_json::to_value(dt)
         .ok()
         .and_then(|v| v.as_str().map(str::to_owned))

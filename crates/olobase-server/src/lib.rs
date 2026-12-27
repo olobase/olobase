@@ -11,6 +11,7 @@ pub mod batch;
 pub mod catalog;
 pub mod config;
 pub mod error;
+pub mod import;
 pub mod keys;
 pub mod members;
 pub mod notify;

@@ -13,7 +13,8 @@ use axum::{Json, Router};
 use olobase_core::lang::{fallback_chain, pick};
 use olobase_core::rdf::{RdfContext, entity_triples, to_jsonld, to_ntriples, to_rdfxml, to_turtle};
 use olobase_core::{
-    Entity, EntityDoc, EntityId, EntityKind, LangTag, PropertyId, ValidationError, referenced_ids,
+    Entity, EntityDoc, EntityId, EntityKind, LangTag, PropertyId, ValidationConfig,
+    ValidationError, referenced_ids,
 };
 use serde::Deserialize;
 use serde_json::json;
@@ -223,10 +224,9 @@ async fn parse_write(
 
 /// The language of labels made from keys: the first fallback language the
 /// installation accepts.
-pub(crate) fn key_label_lang(state: &AppState) -> LangTag {
-    let accepted = &state.validation.languages;
-    state
-        .fallback
+pub(crate) fn key_label_lang(validation: &ValidationConfig, fallback: &[LangTag]) -> LangTag {
+    let accepted = &validation.languages;
+    fallback
         .iter()
         .find(|l| accepted.is_empty() || accepted.contains(l))
         .or_else(|| accepted.iter().next())
@@ -1217,7 +1217,7 @@ async fn try_write(
     body: &Bytes,
 ) -> Result<Written, ApiError> {
     let (req, resolved) = parse_write(state, body, OnUnknown::Create).await?;
-    let lang = key_label_lang(state);
+    let lang = key_label_lang(&state.validation, &state.fallback);
     let input = WriteInput {
         doc: req.doc,
         comment: req.comment,
@@ -2399,7 +2399,7 @@ async fn validate(
         existing,
         NewProperties {
             list: &resolved.new,
-            lang: &key_label_lang(&state),
+            lang: &key_label_lang(&state.validation, &state.fallback),
         },
     )
     .await

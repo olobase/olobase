@@ -124,24 +124,26 @@ pub async fn pass(pool: &PgPool, qlever: &Qlever, base_iri: &str) -> Result<Pass
         return Ok(Pass::Busy);
     };
 
-    let rows: Vec<(i64, String)> = sqlx::query_as(
-        "SELECT seq, entity_id FROM change_log WHERE seq > $1 ORDER BY seq LIMIT $2",
+    let rows: Vec<(i64, String, i64)> = sqlx::query_as(
+        "SELECT seq, entity_id, rev FROM change_log WHERE seq > $1 ORDER BY seq LIMIT $2",
     )
     .bind(last_seq)
     .bind(BATCH_ROWS)
     .fetch_all(&mut *tx)
     .await?;
-    let Some(&(new_last, _)) = rows.last() else {
+    let Some(&(new_last, ..)) = rows.last() else {
         return Ok(Pass::Idle);
     };
 
-    let mut ids: BTreeSet<String> = rows.iter().map(|(_, id)| id.clone()).collect();
+    let mut ids: BTreeSet<String> = rows.iter().map(|(_, id, _)| id.clone()).collect();
     // A property's `equivalent_iri` shapes the `owl:sameAs` triples of every
-    // entity that has a value for it, so those graphs change too.
-    let props: Vec<String> = ids
+    // entity that has a value for it, so those graphs change too. Not for a
+    // new property: whatever uses it was written with it or later, and has a
+    // change row of its own (after an import that can be every entity).
+    let props: Vec<String> = rows
         .iter()
-        .filter(|id| id.starts_with('P'))
-        .cloned()
+        .filter(|(_, id, rev)| id.starts_with('P') && *rev > 1)
+        .map(|(_, id, _)| id.clone())
         .collect();
     if !props.is_empty() {
         let users: Vec<(String,)> =

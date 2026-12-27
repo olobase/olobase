@@ -19,7 +19,7 @@ use olobase_core::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
-use sqlx::{Postgres, Transaction};
+use sqlx::{PgPool, Postgres, Transaction};
 
 use crate::AppState;
 use crate::api::{self, Envelope};
@@ -34,7 +34,7 @@ pub const MAX_ENTITIES: usize = 10_000;
 pub const MAX_BODY: usize = 64 * 1024 * 1024;
 
 /// Starts a local ID.
-const LOCAL: &str = "_:";
+pub(crate) const LOCAL: &str = "_:";
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -153,7 +153,8 @@ async fn try_write(
         .collect();
     let mut errors = Vec::new();
     for (n, doc) in docs.iter_mut().enumerate() {
-        replace_local_ids(doc, &locals, &mut |path, message| {
+        let find = |name: &str| locals.get(name).copied();
+        replace_local_ids(doc, "batch", find, &mut |path, message| {
             errors.push(violation(n, &path, "unknown_local_id", message));
         });
     }
@@ -218,7 +219,7 @@ async fn try_write(
 
     // 3. Validate. The properties the batch creates because it uses their
     //    keys are documents like the others, after them.
-    let lang = api::key_label_lang(state);
+    let lang = api::key_label_lang(&state.validation, &state.fallback);
     let new_properties = NewProperties {
         list: &new,
         lang: &lang,
@@ -257,7 +258,7 @@ async fn try_write(
         .map(|(e, d)| (e.base_rev.map(|_| e.id), d))
         .collect();
     unique.extend(auto_docs.iter().map(|d| (None, d)));
-    for (n, mut e) in store::all_term_uniqueness(&mut tx, &unique).await? {
+    for (n, mut e) in store::all_term_uniqueness(&mut tx, &unique, entry_name).await? {
         if n < docs.len() {
             errors.push(at_entry(n, e, &written_keys[n]));
             continue;
@@ -481,7 +482,7 @@ async fn read_entries(
             .filter(|((_, k), _)| **k == kind)
             .map(|((doc, _), id)| (doc, id.is_none()))
             .collect();
-        suggest_keys(state, kind, of_kind).await?;
+        suggest_keys(&state.pool, kind, of_kind).await?;
     }
 
     let mut entries = Vec::with_capacity(docs.len());
@@ -555,8 +556,8 @@ async fn new_ids(
 /// Gives the new properties (or schemas) without a key one made from their
 /// labels, free in the database and in the batch: `part_of`, `part_of_2`, ….
 /// Done before keys are resolved, so that the batch can use these keys.
-async fn suggest_keys(
-    state: &AppState,
+pub(crate) async fn suggest_keys(
+    pool: &PgPool,
     kind: EntityKind,
     docs: Vec<(&mut Map<String, Value>, bool)>,
 ) -> Result<(), ApiError> {
@@ -592,7 +593,7 @@ async fn suggest_keys(
         let rows: Vec<String> =
             sqlx::query_scalar(&format!("SELECT key FROM {table} WHERE key = ANY($1)"))
                 .bind(&wanted)
-                .fetch_all(&state.pool)
+                .fetch_all(pool)
                 .await?;
         taken.extend(rows);
         let mut rest = Vec::new();
@@ -612,49 +613,49 @@ async fn suggest_keys(
     Ok(())
 }
 
-/// Replaces local IDs by real ones wherever a document holds an entity ID:
-/// item and property values, units, globes and the types a schema lists.
-/// Property names are not among them: a property is named by its key.
-fn replace_local_ids(
+/// Replaces local IDs by real ones wherever a document holds an entity ID.
+/// `whole` is what the local IDs belong to, for messages.
+pub(crate) fn replace_local_ids(
     doc: &mut Map<String, Value>,
-    locals: &HashMap<String, EntityId>,
+    whole: &str,
+    find: impl Fn(&str) -> Option<EntityId>,
     fail: &mut impl FnMut(String, String),
 ) {
-    fn replace(
-        value: &mut Value,
-        kind: EntityKind,
-        path: impl Fn() -> String,
-        locals: &HashMap<String, EntityId>,
-        fail: &mut impl FnMut(String, String),
-    ) {
-        let Value::String(name) = value else { return };
+    visit_entity_ids(doc, &mut |name, kind, path| {
         if !name.starts_with(LOCAL) {
             return;
         }
-        let kind_name = store::kind_str(kind);
-        match locals.get(name.as_str()) {
+        match find(name) {
             None => fail(
                 path(),
-                format!("no new entity of this batch has the id `{name}`"),
+                format!("no new entity of this {whole} has the id `{name}`"),
             ),
             Some(id) if id.kind() != kind => {
-                let found = store::kind_str(id.kind());
-                fail(path(), format!("`{name}` is a {found}, not a {kind_name}"));
+                let (found, wanted) = (store::kind_str(id.kind()), store::kind_str(kind));
+                fail(path(), format!("`{name}` is a {found}, not a {wanted}"));
             }
-            Some(id) => *value = Value::String(id.to_string()),
+            Some(id) => *name = id.to_string(),
         }
-    }
+    });
+}
+
+/// Calls `f(id, kind, path)` for every entity ID a document holds: item and
+/// property values, units, globes and the types a schema lists. Property
+/// names are not among them: a property is named by its key.
+pub(crate) fn visit_entity_ids(
+    doc: &mut Map<String, Value>,
+    f: &mut impl FnMut(&mut String, EntityKind, &dyn Fn() -> String),
+) {
     /// Values, wherever they are: statements, qualifiers and references.
     fn values(
         value: &mut Value,
         path: &str,
-        locals: &HashMap<String, EntityId>,
-        fail: &mut impl FnMut(String, String),
+        f: &mut impl FnMut(&mut String, EntityKind, &dyn Fn() -> String),
     ) {
         match value {
             Value::Array(list) => {
                 for (i, v) in list.iter_mut().enumerate() {
-                    values(v, &format!("{path}[{i}]"), locals, fail);
+                    values(v, &format!("{path}[{i}]"), f);
                 }
             }
             Value::Object(map) => {
@@ -666,15 +667,15 @@ fn replace_local_ids(
                     Some(_) => None,
                     None => {
                         for (name, v) in map.iter_mut() {
-                            values(v, &format!("{path}.{name}"), locals, fail);
+                            values(v, &format!("{path}.{name}"), f);
                         }
                         None
                     }
                 };
                 if let Some((name, kind)) = field
-                    && let Some(v) = map.get_mut(name)
+                    && let Some(Value::String(id)) = map.get_mut(name)
                 {
-                    replace(v, kind, || path.to_owned(), locals, fail);
+                    f(id, kind, &|| path.to_owned());
                 }
             }
             _ => {}
@@ -684,8 +685,7 @@ fn replace_local_ids(
     fn filter(
         value: Option<&mut Value>,
         path: &str,
-        locals: &HashMap<String, EntityId>,
-        fail: &mut impl FnMut(String, String),
+        f: &mut impl FnMut(&mut String, EntityKind, &dyn Fn() -> String),
     ) {
         let Some(Value::Object(map)) = value else {
             return;
@@ -693,16 +693,16 @@ fn replace_local_ids(
         for (name, list) in map.iter_mut() {
             let Value::Array(list) = list else { continue };
             for (i, v) in list.iter_mut().enumerate() {
-                let path = || format!("{path}.{name}[{i}]");
-                replace(v, EntityKind::Item, path, locals, fail);
+                if let Value::String(id) = v {
+                    f(id, EntityKind::Item, &|| format!("{path}.{name}[{i}]"));
+                }
             }
         }
     }
     fn fields(
         value: Option<&mut Value>,
         path: &str,
-        locals: &HashMap<String, EntityId>,
-        fail: &mut impl FnMut(String, String),
+        f: &mut impl FnMut(&mut String, EntityKind, &dyn Fn() -> String),
     ) {
         let Some(Value::Array(list)) = value else {
             return;
@@ -712,21 +712,16 @@ fn replace_local_ids(
                 continue;
             };
             let path = format!("{path}[{i}]");
-            filter(
-                field.get_mut("target"),
-                &format!("{path}.target"),
-                locals,
-                fail,
-            );
+            filter(field.get_mut("target"), &format!("{path}.target"), f);
             let qualifiers = field.get_mut("qualifiers");
-            fields(qualifiers, &format!("{path}.qualifiers"), locals, fail);
+            fields(qualifiers, &format!("{path}.qualifiers"), f);
         }
     }
     if let Some(statements) = doc.get_mut("statements") {
-        values(statements, "statements", locals, fail);
+        values(statements, "statements", f);
     }
-    filter(doc.get_mut("applies_to"), "applies_to", locals, fail);
-    fields(doc.get_mut("fields"), "fields", locals, fail);
+    filter(doc.get_mut("applies_to"), "applies_to", f);
+    fields(doc.get_mut("fields"), "fields", f);
 }
 
 /// Locks the entities to update and reads them. In ID order, so that two
@@ -921,6 +916,11 @@ async fn update_entities(
     .execute(&mut **tx)
     .await?;
     Ok(())
+}
+
+/// How messages call an entity of the batch.
+fn entry_name(n: usize) -> String {
+    format!("entities[{n}]")
 }
 
 /// An error of one document, with the names the client wrote and its place

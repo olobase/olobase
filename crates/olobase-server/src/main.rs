@@ -16,6 +16,8 @@
 //!     olobase search reindex   empty the search index and fill it again from PostgreSQL
 //!     olobase search reindex <id>…  index only these entities again (deleted ones are removed)
 //!     olobase search drop      delete the search index and the search worker's position
+//!     olobase import <file>    loads many entities from an NDJSON file (`-`: standard input);
+//!                              --dry-run only checks it, --online never locks out a server
 //!     olobase dump             all entities as N-Quads on stdout, for a full rebuild
 //!     olobase admin-password   reads a password, prints its hash for OLOBASE_ADMIN_PASSWORD_HASH
 //!     olobase new-token <name> prints a new static token and its OLOBASE_TOKENS entry
@@ -23,9 +25,10 @@
 use std::process::ExitCode;
 
 use olobase_server::config::Config;
+use olobase_server::import::{ImportError, Options};
 use tracing_subscriber::EnvFilter;
 
-const USAGE: &str = "usage: olobase [sync | sync-reset <seq> | search status|create|reindex [<id>…]|drop | dump | admin-password | new-token <name>]";
+const USAGE: &str = "usage: olobase [sync | sync-reset <seq> | search status|create|reindex [<id>…]|drop | import [--dry-run] [--online] [--comment <text>] <file>|- | dump | admin-password | new-token <name>]";
 
 #[tokio::main]
 async fn main() -> ExitCode {
@@ -76,6 +79,13 @@ async fn main() -> ExitCode {
             search(config, cmd, &[]).await
         }
         ["search", "reindex", ids @ ..] => search(config, "reindex", ids).await,
+        ["import", rest @ ..] => match import_options(rest) {
+            Some((path, options)) => import(config, path, options).await,
+            None => {
+                eprintln!("{USAGE}");
+                return ExitCode::FAILURE;
+            }
+        },
         ["dump"] => dump(config).await,
         _ => {
             eprintln!("{USAGE}");
@@ -199,6 +209,55 @@ async fn search(config: Config, cmd: &str, ids: &[&str]) -> Res {
             );
         }
         _ => unreachable!("matched above"),
+    }
+    Ok(())
+}
+
+/// The file and the options of `olobase import`.
+fn import_options<'a>(args: &[&'a str]) -> Option<(&'a str, Options)> {
+    let mut options = Options::default();
+    let mut path = None;
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
+        match *arg {
+            "--dry-run" => options.dry_run = true,
+            "--online" => options.online = true,
+            "--comment" => options.comment = Some((*args.next()?).to_owned()),
+            file if path.is_none() && (file == "-" || !file.starts_with('-')) => path = Some(file),
+            _ => return None,
+        }
+    }
+    Some((path?, options))
+}
+
+async fn import(config: Config, path: &str, options: Options) -> Res {
+    let file = olobase_server::import::open(path).map_err(|e| format!("{path}: {e}"))?;
+    let pool = olobase_server::connect(&config).await?;
+    let started = std::time::Instant::now();
+    let mut progress = |line: String| eprintln!("{line}");
+    let done = olobase_server::import::run(&pool, &config, &file, &options, &mut progress).await;
+    let s = match done {
+        Ok(summary) => summary,
+        Err(ImportError::Invalid(problems)) => {
+            eprintln!("{problems}");
+            return Err("the file has problems".into());
+        }
+        Err(e) => return Err(e.into()),
+    };
+    if !s.created_properties.is_empty() {
+        let keys = s.created_properties.join(", ");
+        eprintln!("properties created for new keys: {keys}");
+    }
+    let verb = if options.dry_run { "valid" } else { "imported" };
+    eprintln!(
+        "{verb}: {} items, {} properties, {} schemas ({:.1} s)",
+        s.items,
+        s.properties,
+        s.schemas,
+        started.elapsed().as_secs_f64()
+    );
+    if !options.dry_run {
+        eprintln!("SPARQL and the search index follow while a server is running");
     }
     Ok(())
 }

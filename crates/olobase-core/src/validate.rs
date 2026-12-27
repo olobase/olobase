@@ -399,6 +399,14 @@ impl Checker<'_> {
                 "value must not start or end with whitespace",
             );
         }
+        // PostgreSQL cannot store it.
+        if value.contains('\0') {
+            self.error(
+                path,
+                "control_character",
+                "value must not contain the NUL character",
+            );
+        }
         let len = value.chars().count();
         if len > MAX_STRING_LEN {
             self.error_with(
