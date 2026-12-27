@@ -133,10 +133,15 @@ class Server:
 
     def use_model(self, api, base_url, model, key):
         _, session = self.call("POST", "/auth/login", {"username": "admin", "password": self.password})
-        body = {"name": model[:100], "api": api, "base_url": base_url, "model": model, "api_key": key, "is_default": True}
+        body = {"name": model[:100], "api": api, "base_url": base_url, "model": model, "needs_key": bool(key), "is_default": True}
         status, r = self.call("POST", "/admin/ai-models", body, session["token"])
         if status != 201:
             raise SystemExit(f"the model was refused: {json.dumps(r)}")
+        if key:
+            # The questions are asked with this user's own key.
+            status, r = self.call("PUT", "/ai/keys", {"base_url": r["base_url"], "api_key": key})
+            if status != 204:
+                raise SystemExit(f"the API key was refused: {json.dumps(r)}")
 
     def with_ids(self, query):
         """`obe:@solen` -> `obe:E33`."""
@@ -166,7 +171,8 @@ class Server:
 def send(request):
     try:
         with urllib.request.urlopen(request, timeout=1800) as r:
-            return r.status, json.loads(r.read())
+            text = r.read()
+            return r.status, json.loads(text) if text else None
     except urllib.error.HTTPError as e:
         text = e.read().decode(errors="replace")
         try:

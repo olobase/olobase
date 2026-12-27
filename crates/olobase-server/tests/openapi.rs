@@ -255,6 +255,13 @@ async fn responses_fit_the_document() {
         .await;
     fits(&spec, "post", "/validate", s, &b);
 
+    let (s, b) = app.get("/ai/models").await;
+    fits(&spec, "get", "/ai/models", s, &b);
+    let key = json!({ "base_url": "http://x", "api_key": "k" });
+    let (s, b) = app.put("/ai/keys", key).await;
+    assert_eq!(s, StatusCode::NOT_FOUND, "{b}");
+    fits(&spec, "put", "/ai/keys", s, &b);
+
     // A batch: dry run, written, refused, in conflict.
     let batch = json!({"comment":"import","entities":[
         {"id":"_:babbage","kind":"item","labels":{"en":"Babbage"},
@@ -333,8 +340,7 @@ async fn responses_fit_the_document() {
         ),
         (
             "/admin/ai-models",
-            json!({"name":"Local","api":"openai","base_url":model_url.clone(),"model":"m",
-                   "api_key":"sk-test-0123456789"}),
+            json!({"name":"Local","api":"openai","base_url":model_url.clone(),"model":"m"}),
         ),
     ] {
         let r = app
@@ -364,6 +370,7 @@ async fn responses_fit_the_document() {
         ("/admin/members", "/admin/members"),
         ("/admin/ai-models", "/admin/ai-models"),
         ("/ai/models", "/ai/models"),
+        ("/ai/keys", "/ai/keys"),
         ("/admin/api-tokens", "/admin/api-tokens"),
         ("/admin/oidc-providers", "/admin/oidc-providers"),
     ] {
@@ -377,7 +384,7 @@ async fn responses_fit_the_document() {
         let s = r.status();
         let b: Value = r.json().await.unwrap();
         fits(&spec, "get", doc_path, s, &b);
-        for list in ["members", "tokens", "providers", "models"] {
+        for list in ["members", "tokens", "providers", "models", "keys"] {
             assert_ne!(b[list], json!([]), "{path}: nothing to check");
         }
     }
@@ -395,6 +402,19 @@ async fn responses_fit_the_document() {
         let b: Value = r.json().await.unwrap();
         fits(&spec, "post", path, s, &b);
     }
+    let ask = json!({"task":"write","question":"things"});
+    let (s, b) = app.post("/ai/sparql", ask).await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "{b}");
+    fits(&spec, "post", "/ai/sparql", s, &b);
+    let key = json!({ "base_url": model_url, "api_key": "sk-test-0123456789" });
+    let (s, b) = app.put("/ai/keys", key).await;
+    assert_eq!(s, StatusCode::NO_CONTENT, "{b}");
+    let (_, b) = app.get("/ai/models").await;
+    let (s, b) = app
+        .post("/ai/keys/test", json!({ "model": b["models"][0]["id"] }))
+        .await;
+    assert_eq!(b["ok"], true, "{b}");
+    fits(&spec, "post", "/ai/keys/test", s, &b);
     for (body, status) in [
         (json!({"task":"write","question":"things"}), StatusCode::OK),
         (json!({"task":"explain","query":"ASK {}"}), StatusCode::OK),

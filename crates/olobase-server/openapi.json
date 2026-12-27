@@ -1908,13 +1908,362 @@
         }
       }
     },
+    "/ai/keys": {
+      "get": {
+        "tags": [
+          "AI"
+        ],
+        "summary": "Your API keys for language models",
+        "description": "The addresses of the models that need a key, and whether you stored one.",
+        "operationId": "aiKeys",
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "keys": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/AiKey"
+                      }
+                    },
+                    "secrets": {
+                      "type": "boolean",
+                      "description": "Whether the server can store keys (`OLOBASE_SECRET_KEY`)."
+                    }
+                  },
+                  "required": [
+                    "keys",
+                    "secrets"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Error. `code`: `unauthorized`, `invalid_credentials`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Error. `code`: `membership_pending`, `member_suspended`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      },
+      "put": {
+        "tags": [
+          "AI"
+        ],
+        "summary": "Store your API key for an address",
+        "description": "Encrypted; used only for your own requests.",
+        "operationId": "putAiKey",
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "base_url": {
+                    "type": "string",
+                    "description": "An address from `GET /ai/keys`."
+                  },
+                  "api_key": {
+                    "type": "string",
+                    "maxLength": 1000
+                  }
+                },
+                "required": [
+                  "base_url",
+                  "api_key"
+                ],
+                "additionalProperties": false
+              }
+            }
+          }
+        },
+        "responses": {
+          "204": {
+            "description": "Done; no body."
+          },
+          "400": {
+            "description": "Error. `code`: `bad_request`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Error. `code`: `unauthorized`, `invalid_credentials`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Error. `code`: `membership_pending`, `member_suspended`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Error. `code`: `not_found`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation failed. `code`: `validation_failed`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ValidationError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Error. `code`: `unavailable`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "tags": [
+          "AI"
+        ],
+        "summary": "Delete your API key for an address",
+        "operationId": "deleteAiKey",
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "base_url",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "description": "An address from `GET /ai/keys`."
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Done; no body."
+          },
+          "400": {
+            "description": "Error. `code`: `bad_request`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Error. `code`: `unauthorized`, `invalid_credentials`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Error. `code`: `membership_pending`, `member_suspended`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Error. `code`: `not_found`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/ai/keys/test": {
+      "post": {
+        "tags": [
+          "AI"
+        ],
+        "summary": "Try your API key",
+        "description": "Asks the model one short question with your stored key. Counts as a request.",
+        "operationId": "testAiKey",
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "model": {
+                    "type": "string",
+                    "format": "uuid"
+                  }
+                },
+                "required": [
+                  "model"
+                ],
+                "additionalProperties": false
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "ok": {
+                      "type": "boolean"
+                    },
+                    "ms": {
+                      "type": "integer",
+                      "description": "How long the answer took."
+                    },
+                    "error": {
+                      "type": "string",
+                      "description": "What the provider says."
+                    }
+                  },
+                  "required": [
+                    "ok"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Error. `code`: `bad_request`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Error. `code`: `unauthorized`, `invalid_credentials`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Error. `code`: `ai_key_required`, `membership_pending`, `member_suspended`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Error. `code`: `not_found`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Error. `code`: `too_many_requests`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/ai/sparql": {
       "post": {
         "tags": [
           "AI"
         ],
         "summary": "Write, correct or explain a query",
-        "description": "The query is not run for the user, only checked. May take a minute or more.",
+        "description": "The query is not run for the user, only checked. Models that need an API key are used with your own (`/ai/keys`). May take a minute or more.",
         "operationId": "aiSparql",
         "security": [
           {
@@ -1963,7 +2312,7 @@
             }
           },
           "403": {
-            "description": "Error. `code`: `membership_pending`, `member_suspended`",
+            "description": "Error. `code`: `ai_key_required`, `membership_pending`, `member_suspended`",
             "content": {
               "application/json": {
                 "schema": {
@@ -3372,17 +3721,7 @@
             }
           },
           "403": {
-            "description": "Error. `code`: `admin_only`, `membership_pending`, `member_suspended`",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
-          },
-          "404": {
-            "description": "Error. `code`: `not_found`",
+            "description": "Error. `code`: `admin_only`, `ai_key_required`, `membership_pending`, `member_suspended`",
             "content": {
               "application/json": {
                 "schema": {
@@ -3397,16 +3736,6 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/ValidationError"
-                }
-              }
-            }
-          },
-          "503": {
-            "description": "Error. `code`: `unavailable`",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
                 }
               }
             }
@@ -3433,11 +3762,6 @@
               "schema": {
                 "type": "object",
                 "properties": {
-                  "id": {
-                    "type": "string",
-                    "format": "uuid",
-                    "description": "A stored model, to use its API key."
-                  },
                   "name": {
                     "type": "string"
                   },
@@ -3458,7 +3782,12 @@
                   },
                   "api_key": {
                     "type": "string",
-                    "description": "Absent: keep the stored one; empty: remove it. Required again when `base_url` changes."
+                    "description": "For this request only; not stored. Absent: your own key for this address, if you have one."
+                  },
+                  "needs_key": {
+                    "type": "boolean",
+                    "description": "Everyone needs an API key of their own to use it (`/ai/keys`).",
+                    "default": true
                   },
                   "enabled": {
                     "type": "boolean",
@@ -3536,17 +3865,7 @@
             }
           },
           "403": {
-            "description": "Error. `code`: `admin_only`, `membership_pending`, `member_suspended`",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
-          },
-          "404": {
-            "description": "Error. `code`: `not_found`",
+            "description": "Error. `code`: `admin_only`, `ai_key_required`, `membership_pending`, `member_suspended`",
             "content": {
               "application/json": {
                 "schema": {
@@ -3561,16 +3880,6 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/ValidationError"
-                }
-              }
-            }
-          },
-          "503": {
-            "description": "Error. `code`: `unavailable`",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
                 }
               }
             }
@@ -5779,22 +6088,15 @@
             "type": "string",
             "description": "The model's name at the provider."
           },
-          "key_hint": {
-            "type": [
-              "string",
-              "null"
-            ],
-            "description": "The last four characters of the API key."
+          "needs_key": {
+            "type": "boolean",
+            "description": "Everyone needs an API key of their own to use it (`/ai/keys`)."
           },
           "enabled": {
             "type": "boolean"
           },
           "is_default": {
             "type": "boolean"
-          },
-          "has_key": {
-            "type": "boolean",
-            "description": "Whether an API key is stored. The key itself is never returned."
           }
         },
         "required": [
@@ -5803,10 +6105,9 @@
           "api",
           "base_url",
           "model",
-          "key_hint",
+          "needs_key",
           "enabled",
-          "is_default",
-          "has_key"
+          "is_default"
         ],
         "additionalProperties": false
       },
@@ -5831,9 +6132,10 @@
           "model": {
             "type": "string"
           },
-          "api_key": {
-            "type": "string",
-            "description": "Absent: keep the stored one; empty: remove it. Required again when `base_url` changes."
+          "needs_key": {
+            "type": "boolean",
+            "description": "Everyone needs an API key of their own to use it (`/ai/keys`).",
+            "default": true
           },
           "enabled": {
             "type": "boolean",
@@ -5854,11 +6156,6 @@
       "AiModelTest": {
         "type": "object",
         "properties": {
-          "id": {
-            "type": "string",
-            "format": "uuid",
-            "description": "A stored model, to use its API key."
-          },
           "name": {
             "type": "string"
           },
@@ -5879,7 +6176,12 @@
           },
           "api_key": {
             "type": "string",
-            "description": "Absent: keep the stored one; empty: remove it. Required again when `base_url` changes."
+            "description": "For this request only; not stored. Absent: your own key for this address, if you have one."
+          },
+          "needs_key": {
+            "type": "boolean",
+            "description": "Everyone needs an API key of their own to use it (`/ai/keys`).",
+            "default": true
           },
           "enabled": {
             "type": "boolean",
@@ -5908,7 +6210,7 @@
           },
           "secrets": {
             "type": "boolean",
-            "description": "Whether the server can store API keys (`OLOBASE_SECRET_KEY`)."
+            "description": "Whether the server can store the users' API keys (`OLOBASE_SECRET_KEY`)."
           }
         },
         "required": [
@@ -5926,11 +6228,64 @@
           },
           "name": {
             "type": "string"
+          },
+          "needs_key": {
+            "type": "boolean",
+            "description": "Everyone needs an API key of their own to use it (`/ai/keys`)."
           }
         },
         "required": [
           "id",
-          "name"
+          "name",
+          "needs_key"
+        ],
+        "additionalProperties": false
+      },
+      "AiKey": {
+        "type": "object",
+        "properties": {
+          "base_url": {
+            "type": "string",
+            "description": "Where the key is sent, and nowhere else."
+          },
+          "models": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "id": {
+                  "type": "string",
+                  "format": "uuid"
+                },
+                "name": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "id",
+                "name"
+              ],
+              "additionalProperties": false
+            },
+            "description": "The models there; empty: none uses this address any more."
+          },
+          "has_key": {
+            "type": "boolean",
+            "description": "Whether you stored a key. The key itself is never returned."
+          },
+          "key_hint": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The last four characters of the key."
+          }
+        },
+        "required": [
+          "base_url",
+          "models",
+          "has_key",
+          "key_hint"
         ],
         "additionalProperties": false
       },
@@ -6011,7 +6366,21 @@
             "description": "Whether the query engine accepts the query; `null`: not known."
           },
           "model": {
-            "$ref": "#/components/schemas/AiChoice"
+            "type": "object",
+            "properties": {
+              "id": {
+                "type": "string",
+                "format": "uuid"
+              },
+              "name": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "id",
+              "name"
+            ],
+            "additionalProperties": false
           },
           "usage": {
             "type": "object",

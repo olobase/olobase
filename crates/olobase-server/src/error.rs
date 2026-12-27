@@ -29,6 +29,10 @@ pub enum ApiError {
     /// 502: the language model failed.
     #[error("{0}")]
     Model(String),
+    /// 403: this model needs an API key of the user's own, and there is none
+    /// (that can be read).
+    #[error("{0}")]
+    AiKey(String),
     /// 403: signed in, but this needs the built-in admin.
     #[error("only an admin may do this")]
     AdminOnly,
@@ -173,6 +177,10 @@ impl IntoResponse for ApiError {
             ApiError::Model(_) => (
                 StatusCode::BAD_GATEWAY,
                 json!({ "code": "model_error", "message": message }),
+            ),
+            ApiError::AiKey(_) => (
+                StatusCode::FORBIDDEN,
+                json!({ "code": "ai_key_required", "message": message }),
             ),
             ApiError::NoPassword => (
                 StatusCode::FORBIDDEN,

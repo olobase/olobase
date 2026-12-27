@@ -1,8 +1,8 @@
 //! Help with SPARQL from a language model: writes a query from a question,
 //! corrects one, or explains it (API reference: ai).
 //!
-//! The admin sets the models up; their API keys are encrypted in the
-//! database and never leave the server again. The model gets the RDF
+//! The admin chooses the models; everyone uses them with an API key of their
+//! own, encrypted in the database and never given back. The model gets the RDF
 //! vocabulary, the properties and schemas, and the entities it asks for by
 //! name, not the data. What it writes is only text for the user to look at:
 //! `/sparql` stays read-only and nothing is run on the user's behalf except
@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 
 use axum::Json;
 use axum::body::{Body, Bytes};
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use olobase_core::{EntityId, LangTag, PropertyId, ValidationError};
@@ -25,6 +25,7 @@ use uuid::Uuid;
 
 use crate::AppState;
 use crate::api::{labels_in, lang_chain, parse_json, require_actor, require_admin};
+use crate::auth::Actor;
 use crate::error::ApiError;
 
 // ---------------------------------------------------------------------------
@@ -49,9 +50,8 @@ pub struct AiModel {
     pub api: String,
     pub base_url: String,
     pub model: String,
-    #[serde(skip)]
-    pub api_key: Option<Vec<u8>>,
-    pub key_hint: Option<String>,
+    /// Everyone needs an API key of their own to use it.
+    pub needs_key: bool,
     pub enabled: bool,
     pub is_default: bool,
 }
@@ -84,16 +84,22 @@ enum ModelError {
 }
 
 impl ModelError {
-    /// For users who are not admins: what they can do, without the
-    /// provider's own words (they may be about the account or the key).
-    fn public(&self) -> ApiError {
+    /// For users: what they can do, without the provider's own words (they
+    /// may be about the account or the key). `own_key`: the request used the
+    /// user's API key.
+    fn public(&self, own_key: bool) -> ApiError {
         let message = match self {
             ModelError::Unreachable(_) => "the model provider cannot be reached".to_owned(),
             ModelError::Status { status, .. } => match status {
-                401 | 403 => {
-                    "the model provider refused this server's API key; tell an admin".into()
+                401 | 403 if own_key => {
+                    "the model provider refused your API key; check it in your profile".into()
                 }
+                401 | 403 => "the model provider asks for an API key; tell an admin".into(),
+                402 if own_key => "your account at the model provider has no credit left".into(),
                 402 => "the account at the model provider has no credit left; tell an admin".into(),
+                429 if own_key => {
+                    "the model provider is busy, or the limit of your API key is reached; try again later".into()
+                }
                 404 => "the model provider does not know this model; tell an admin".into(),
                 429 | 503 | 529 => {
                     "the model provider is busy or its limit is reached; try again later".into()
@@ -396,7 +402,8 @@ fn finished(text: String, usage: Usage) -> Result<(String, Usage), ModelError> {
 // Limit per user
 // ---------------------------------------------------------------------------
 
-/// Counts each user's requests of the last hour: every one costs money.
+/// Counts each user's requests of the last hour: every one costs money or
+/// computing time.
 /// Per server process, like the login throttle.
 pub struct AiLimit {
     per_hour: usize,
@@ -439,7 +446,7 @@ impl AiLimit {
 // Setting up models (admins)
 // ---------------------------------------------------------------------------
 
-const COLUMNS: &str = "id, name, api, base_url, model, api_key, key_hint, enabled, is_default";
+const COLUMNS: &str = "id, name, api, base_url, model, needs_key, enabled, is_default";
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -450,8 +457,8 @@ struct ModelInput {
     #[serde(default)]
     base_url: String,
     model: String,
-    /// Absent: keep the stored one; empty: remove it.
-    api_key: Option<String>,
+    #[serde(default = "yes")]
+    needs_key: bool,
     #[serde(default = "yes")]
     enabled: bool,
     #[serde(default)]
@@ -477,14 +484,8 @@ fn invalid(errors: Vec<(&'static str, String)>) -> ApiError {
     )
 }
 
-/// Checks the input against the stored model (`None`: a new one) and gives
-/// the model with its key as it would be stored, and the key in plain text.
-fn checked(
-    state: &AppState,
-    id: Uuid,
-    input: ModelInput,
-    stored: Option<&AiModel>,
-) -> Result<(AiModel, Option<String>), ApiError> {
+/// The model as it would be stored, or everything that is wrong with it.
+fn checked(id: Uuid, input: ModelInput) -> Result<AiModel, ApiError> {
     let mut errors = Vec::new();
     let name = input.name.trim().to_owned();
     if name.is_empty() || name.chars().count() > 100 {
@@ -521,102 +522,23 @@ fn checked(
         errors.push(("model", "the model's name at the provider".to_owned()));
     }
 
-    let given = input.api_key.map(|k| k.trim().to_owned());
-    let (sealed, hint, plain) = match given {
-        Some(k) if k.is_empty() => (None, None, None),
-        Some(k) => {
-            if !k.chars().all(|c| c.is_ascii_graphic()) {
-                errors.push((
-                    "api_key",
-                    "the key has characters that no key has".to_owned(),
-                ));
-            }
-            match &state.secret_box {
-                Some(b) => {
-                    let hint = (k.len() >= 12 && k.is_ascii()).then(|| k[k.len() - 4..].to_owned());
-                    (Some(b.seal(&k, id.as_bytes())), hint, Some(k))
-                }
-                None => {
-                    errors.push((
-                        "api_key",
-                        "the server cannot store API keys: set OLOBASE_SECRET_KEY".to_owned(),
-                    ));
-                    (None, None, None)
-                }
-            }
-        }
-        None => match stored {
-            Some(s) if s.api_key.is_some() => {
-                // Otherwise a new address would be sent a key that nobody
-                // may read back.
-                if s.base_url != base_url {
-                    errors.push((
-                        "api_key",
-                        "the address changed: enter the API key again".to_owned(),
-                    ));
-                }
-                (
-                    s.api_key.clone(),
-                    s.key_hint.clone(),
-                    plain_key(state, s).ok().flatten(),
-                )
-            }
-            _ => (None, None, None),
-        },
-    };
     if !errors.is_empty() {
         return Err(invalid(errors));
     }
-    Ok((
-        AiModel {
-            id,
-            name,
-            api: input.api,
-            base_url,
-            model,
-            api_key: sealed,
-            key_hint: hint,
-            enabled: input.enabled,
-            is_default: input.is_default,
-        },
-        plain,
-    ))
+    Ok(AiModel {
+        id,
+        name,
+        api: input.api,
+        base_url,
+        model,
+        needs_key: input.needs_key,
+        enabled: input.enabled,
+        is_default: input.is_default,
+    })
 }
 
-fn plain_key(state: &AppState, m: &AiModel) -> Result<Option<String>, ApiError> {
-    let Some(sealed) = &m.api_key else {
-        return Ok(None);
-    };
-    let opened = state
-        .secret_box
-        .as_ref()
-        .and_then(|b| b.open(sealed, m.id.as_bytes()));
-    match opened {
-        Some(k) => Ok(Some(k)),
-        None => {
-            tracing::error!(model = %m.name, "the model's API key cannot be read: OLOBASE_SECRET_KEY changed?");
-            Err(ApiError::Unavailable(
-                "the model's API key cannot be read; an admin must enter it again".into(),
-            ))
-        }
-    }
-}
-
-fn admin_json(m: &AiModel) -> Value {
-    let mut v = json!(m);
-    v["has_key"] = json!(m.api_key.is_some());
-    v
-}
-
-async fn stored_model(state: &AppState, id: Uuid) -> Result<AiModel, ApiError> {
-    sqlx::query_as(&format!("SELECT {COLUMNS} FROM ai_model WHERE id = $1"))
-        .bind(id)
-        .fetch_optional(&state.pool)
-        .await?
-        .ok_or_else(|| ApiError::NotFound(format!("model {id}")))
-}
-
-/// `GET /admin/ai-models`: every model, never the keys.
+/// `GET /admin/ai-models`: every model. Whose keys are stored is
+/// nobody else's business, so it is not told here.
 pub async fn list_models(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -626,8 +548,7 @@ pub async fn list_models(
         sqlx::query_as(&format!("SELECT {COLUMNS} FROM ai_model ORDER BY name"))
             .fetch_all(&state.pool)
             .await?;
-    let list: Vec<_> = rows.iter().map(admin_json).collect();
-    Ok(Json(json!({ "models": list, "secrets": state.secret_box.is_some() })).into_response())
+    Ok(Json(json!({ "models": rows, "secrets": state.secret_box.is_some() })).into_response())
 }
 
 /// `POST /admin/ai-models`.
@@ -637,9 +558,9 @@ pub async fn create_model(
     body: Bytes,
 ) -> Result<Response, ApiError> {
     require_admin(&state, &headers)?;
-    let (m, _) = checked(&state, Uuid::new_v4(), parse_json(&body)?, None)?;
+    let m = checked(Uuid::new_v4(), parse_json(&body)?)?;
     save_model(&state, &m, true).await?;
-    Ok((StatusCode::CREATED, Json(admin_json(&m))).into_response())
+    Ok((StatusCode::CREATED, Json(json!(m))).into_response())
 }
 
 /// `PUT /admin/ai-models/{id}`.
@@ -650,11 +571,9 @@ pub async fn update_model(
     body: Bytes,
 ) -> Result<Response, ApiError> {
     require_admin(&state, &headers)?;
-    let input = parse_json(&body)?;
-    let stored = stored_model(&state, id).await?;
-    let (m, _) = checked(&state, id, input, Some(&stored))?;
+    let m = checked(id, parse_json(&body)?)?;
     save_model(&state, &m, false).await?;
-    Ok(Json(admin_json(&m)).into_response())
+    Ok(Json(json!(m)).into_response())
 }
 
 async fn save_model(state: &AppState, m: &AiModel, insert: bool) -> Result<(), ApiError> {
@@ -666,11 +585,11 @@ async fn save_model(state: &AppState, m: &AiModel, insert: bool) -> Result<(), A
             .await?;
     }
     let sql = if insert {
-        "INSERT INTO ai_model (id, name, api, base_url, model, api_key, key_hint, enabled, is_default)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)"
+        "INSERT INTO ai_model (id, name, api, base_url, model, needs_key, enabled, is_default)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8)"
     } else {
-        "UPDATE ai_model SET name = $2, api = $3, base_url = $4, model = $5, api_key = $6,
-           key_hint = $7, enabled = $8, is_default = $9, updated_at = now()
+        "UPDATE ai_model SET name = $2, api = $3, base_url = $4, model = $5, needs_key = $6,
+           enabled = $7, is_default = $8, updated_at = now()
          WHERE id = $1"
     };
     let done = sqlx::query(sql)
@@ -679,8 +598,7 @@ async fn save_model(state: &AppState, m: &AiModel, insert: bool) -> Result<(), A
         .bind(&m.api)
         .bind(&m.base_url)
         .bind(&m.model)
-        .bind(&m.api_key)
-        .bind(&m.key_hint)
+        .bind(m.needs_key)
         .bind(m.enabled)
         .bind(m.is_default)
         .execute(&mut *tx)
@@ -703,7 +621,7 @@ async fn save_model(state: &AppState, m: &AiModel, insert: bool) -> Result<(), A
     Ok(())
 }
 
-/// `DELETE /admin/ai-models/{id}`: also deletes its key.
+/// `DELETE /admin/ai-models/{id}`. The users' keys stay theirs to delete.
 pub async fn delete_model(
     State(state): State<Arc<AppState>>,
     Path(id): Path<Uuid>,
@@ -721,8 +639,8 @@ pub async fn delete_model(
     Ok(StatusCode::NO_CONTENT.into_response())
 }
 
-/// `POST /admin/ai-models/test`: the settings of a model, with the `id` of a
-/// stored one to use its key. Asks the model for one word; saves nothing.
+/// `POST /admin/ai-models/test`: the settings of a model, and optionally an
+/// `api_key` for this one request. Asks the model for one word; saves nothing.
 ///
 /// With `Accept: application/x-ndjson` each line of the log is sent when it
 /// is written, and the result last: a slow model can take minutes.
@@ -731,8 +649,8 @@ pub async fn test_model(
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<Response, ApiError> {
-    require_admin(&state, &headers)?;
-    let (m, key) = unsaved(&state, parse_json(&body)?).await?;
+    let actor = require_admin(&state, &headers)?;
+    let (m, key) = unsaved(&state, &actor, parse_json(&body)?).await?;
     let live = headers
         .get(header::ACCEPT)
         .and_then(|a| a.to_str().ok())
@@ -817,14 +735,14 @@ pub async fn available_models(
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<Response, ApiError> {
-    require_admin(&state, &headers)?;
+    let actor = require_admin(&state, &headers)?;
     let mut v: Value = parse_json(&body)?;
     if let Some(o) = v.as_object_mut() {
         // Not needed to ask for the list, so not an error here.
         o.insert("name".into(), json!("-"));
         o.insert("model".into(), json!("-"));
     }
-    let (m, key) = unsaved(&state, v).await?;
+    let (m, key) = unsaved(&state, &actor, v).await?;
     let log = Log::new();
     let mut v = match state.ai.available(&m, key.as_deref(), &log).await {
         Ok(models) => {
@@ -840,28 +758,258 @@ pub async fn available_models(
     Ok(Json(v).into_response())
 }
 
-/// Settings that are only tried out, with the key of the stored model `id`
-/// if they name one.
-async fn unsaved(state: &AppState, mut v: Value) -> Result<(AiModel, Option<String>), ApiError> {
-    let id: Option<Uuid> = match v.as_object_mut().and_then(|o| o.remove("id")) {
-        None => None,
-        Some(id) => Some(
-            serde_json::from_value(id)
-                .map_err(|_| ApiError::BadRequest("`id` is not a model ID".into()))?,
-        ),
+/// Settings that are only tried out, with the key in them, or else the
+/// admin's own one for this address.
+async fn unsaved(
+    state: &AppState,
+    actor: &Actor,
+    mut v: Value,
+) -> Result<(AiModel, Option<String>), ApiError> {
+    let typed = match v.as_object_mut().and_then(|o| o.remove("api_key")) {
+        None | Some(Value::Null) => None,
+        Some(Value::String(k)) => Some(k.trim().to_owned()).filter(|k| !k.is_empty()),
+        Some(_) => return Err(ApiError::BadRequest("`api_key` is not a text".into())),
     };
     let input: ModelInput = serde_json::from_value(v)
         .map_err(|e| ApiError::BadRequest(format!("invalid request body: {e}")))?;
-    let stored = match id {
-        Some(id) => Some(stored_model(state, id).await?),
-        None => None,
+    let m = checked(Uuid::new_v4(), input)?;
+    let key = match typed {
+        _ if !m.needs_key => None,
+        Some(k) => {
+            check_key(&k)?;
+            Some(k)
+        }
+        None => own_key(state, actor, &m.base_url).await?,
     };
-    checked(
-        state,
-        id.unwrap_or_else(Uuid::new_v4),
-        input,
-        stored.as_ref(),
+    Ok((m, key))
+}
+
+// ---------------------------------------------------------------------------
+// Everyone's own keys
+// ---------------------------------------------------------------------------
+
+/// Bound to the ciphertext: a key works for this user and address only.
+fn key_context(actor: &str, base_url: &str) -> Vec<u8> {
+    format!("ai_key\0{actor}\0{base_url}").into_bytes()
+}
+
+fn check_key(k: &str) -> Result<(), ApiError> {
+    let problem = if k.is_empty() {
+        "enter the API key"
+    } else if k.len() > 1_000 {
+        "the key is too long"
+    } else if !k.chars().all(|c| c.is_ascii_graphic()) {
+        "the key has characters that no key has"
+    } else {
+        return Ok(());
+    };
+    Err(invalid(vec![("api_key", problem.to_owned())]))
+}
+
+/// The user's key for an address, in plain text; `None`: they have none.
+async fn own_key(
+    state: &AppState,
+    actor: &Actor,
+    base_url: &str,
+) -> Result<Option<String>, ApiError> {
+    let sealed: Option<Vec<u8>> =
+        sqlx::query_scalar("SELECT api_key FROM ai_key WHERE actor = $1 AND base_url = $2")
+            .bind(&actor.id)
+            .bind(base_url)
+            .fetch_optional(&state.pool)
+            .await?;
+    let Some(sealed) = sealed else {
+        return Ok(None);
+    };
+    let opened = state
+        .secret_box
+        .as_ref()
+        .and_then(|b| b.open(&sealed, &key_context(&actor.id, base_url)));
+    if opened.is_none() {
+        tracing::error!(actor = %actor.id, "a user's API key cannot be read: OLOBASE_SECRET_KEY changed?");
+        return Err(ApiError::AiKey(
+            "your stored API key cannot be read any more; enter it again in your profile".into(),
+        ));
+    }
+    Ok(opened)
+}
+
+/// The key to use `m` with: the user's own, never anybody else's.
+async fn key_for(state: &AppState, actor: &Actor, m: &AiModel) -> Result<Option<String>, ApiError> {
+    if !m.needs_key {
+        return Ok(None);
+    }
+    match own_key(state, actor, &m.base_url).await? {
+        Some(k) => Ok(Some(k)),
+        None => Err(ApiError::AiKey(format!(
+            "{} needs an API key of your own; add it in your profile",
+            m.name
+        ))),
+    }
+}
+
+/// Forgets the keys of a user who is being deleted.
+pub(crate) async fn forget_keys(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    actor: &str,
+) -> Result<(), ApiError> {
+    sqlx::query("DELETE FROM ai_key WHERE actor = $1")
+        .bind(actor)
+        .execute(&mut **tx)
+        .await?;
+    Ok(())
+}
+
+/// `GET /ai/keys`: the addresses that take a key, with the models there and
+/// whether the user has stored one. Never the keys.
+pub async fn list_keys(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    let actor = require_actor(&state, &headers)?;
+    let models: Vec<(String, Uuid, String)> = sqlx::query_as(
+        "SELECT base_url, id, name FROM ai_model WHERE enabled AND needs_key
+         ORDER BY is_default DESC, name",
     )
+    .fetch_all(&state.pool)
+    .await?;
+    let keys: Vec<(String, Option<String>)> =
+        sqlx::query_as("SELECT base_url, key_hint FROM ai_key WHERE actor = $1 ORDER BY base_url")
+            .bind(&actor.id)
+            .fetch_all(&state.pool)
+            .await?;
+    let mut list: Vec<Value> = Vec::new();
+    let empty =
+        |url: &str| json!({ "base_url": url, "models": [], "has_key": false, "key_hint": null });
+    for (url, id, name) in &models {
+        let at = list.iter().position(|e| e["base_url"] == **url);
+        let at = at.unwrap_or_else(|| {
+            list.push(empty(url));
+            list.len() - 1
+        });
+        let models = list[at]["models"].as_array_mut().expect("an array");
+        models.push(json!({ "id": id, "name": name }));
+    }
+    for (url, hint) in &keys {
+        // Also those no model uses any more: the user may want them gone.
+        let at = list.iter().position(|e| e["base_url"] == **url);
+        let at = at.unwrap_or_else(|| {
+            list.push(empty(url));
+            list.len() - 1
+        });
+        list[at]["has_key"] = json!(true);
+        list[at]["key_hint"] = json!(hint);
+    }
+    Ok(Json(json!({ "keys": list, "secrets": state.secret_box.is_some() })).into_response())
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct KeyInput {
+    base_url: String,
+    api_key: String,
+}
+
+/// `PUT /ai/keys`: stores the user's key for an address. Only for addresses
+/// an admin chose: the server sends requests there. The address and not a
+/// model is named, so the key goes where the user saw it would go.
+pub async fn put_key(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Response, ApiError> {
+    let actor = require_actor(&state, &headers)?;
+    let input: KeyInput = parse_json(&body)?;
+    let key = input.api_key.trim();
+    check_key(key)?;
+    let known: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM ai_model WHERE base_url = $1 AND needs_key)",
+    )
+    .bind(&input.base_url)
+    .fetch_one(&state.pool)
+    .await?;
+    if !known {
+        return Err(ApiError::NotFound(format!(
+            "a model at {} that needs a key",
+            input.base_url
+        )));
+    }
+    let Some(b) = &state.secret_box else {
+        return Err(ApiError::Unavailable(
+            "the server cannot store API keys: an admin must set OLOBASE_SECRET_KEY".into(),
+        ));
+    };
+    let hint = (key.len() >= 12).then(|| key[key.len() - 4..].to_owned());
+    sqlx::query(
+        "INSERT INTO ai_key (actor, base_url, api_key, key_hint) VALUES ($1, $2, $3, $4)
+         ON CONFLICT (actor, base_url) DO UPDATE
+         SET api_key = excluded.api_key, key_hint = excluded.key_hint, updated_at = now()",
+    )
+    .bind(&actor.id)
+    .bind(&input.base_url)
+    .bind(b.seal(key, &key_context(&actor.id, &input.base_url)))
+    .bind(&hint)
+    .execute(&state.pool)
+    .await?;
+    Ok(StatusCode::NO_CONTENT.into_response())
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct KeyAddress {
+    base_url: String,
+}
+
+/// `DELETE /ai/keys?base_url=…`.
+pub async fn delete_key(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(q): Query<KeyAddress>,
+) -> Result<Response, ApiError> {
+    let actor = require_actor(&state, &headers)?;
+    let n = sqlx::query("DELETE FROM ai_key WHERE actor = $1 AND base_url = $2")
+        .bind(&actor.id)
+        .bind(&q.base_url)
+        .execute(&state.pool)
+        .await?
+        .rows_affected();
+    if n == 0 {
+        return Err(ApiError::NotFound(format!("your key for {}", q.base_url)));
+    }
+    Ok(StatusCode::NO_CONTENT.into_response())
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct KeyTest {
+    model: Uuid,
+}
+
+/// `POST /ai/keys/test` `{ "model" }`: one short question to the model with
+/// the user's stored key. Counts as a request.
+pub async fn test_key(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Response, ApiError> {
+    let actor = require_actor(&state, &headers)?;
+    let input: KeyTest = parse_json(&body)?;
+    let m: AiModel = sqlx::query_as(&format!(
+        "SELECT {COLUMNS} FROM ai_model WHERE id = $1 AND enabled AND needs_key"
+    ))
+    .bind(input.model)
+    .fetch_optional(&state.pool)
+    .await?
+    .ok_or_else(|| ApiError::NotFound(format!("model {} that needs a key", input.model)))?;
+    let key = key_for(&state, &actor, &m).await?;
+    state
+        .ai_limit
+        .take(&actor.id, Instant::now())
+        .map_err(ApiError::TooManyRequests)?;
+    // The provider's words are about the user's own account: they may see
+    // them. The log is for admins, who set the model up.
+    let v = try_out(&state, &m, key.as_deref(), &Log::new()).await;
+    Ok(Json(v).into_response())
 }
 
 // ---------------------------------------------------------------------------
@@ -871,14 +1019,14 @@ async fn unsaved(state: &AppState, mut v: Value) -> Result<(AiModel, Option<Stri
 /// `GET /ai/models`: the models to choose from, the default first. Public,
 /// so that a query editor knows whether to offer help at all.
 pub async fn models(State(state): State<Arc<AppState>>) -> Result<Response, ApiError> {
-    let rows: Vec<(Uuid, String)> = sqlx::query_as(
-        "SELECT id, name FROM ai_model WHERE enabled ORDER BY is_default DESC, name",
+    let rows: Vec<(Uuid, String, bool)> = sqlx::query_as(
+        "SELECT id, name, needs_key FROM ai_model WHERE enabled ORDER BY is_default DESC, name",
     )
     .fetch_all(&state.pool)
     .await?;
     let list: Vec<_> = rows
         .iter()
-        .map(|(id, name)| json!({ "id": id, "name": name }))
+        .map(|(id, name, needs_key)| json!({ "id": id, "name": name, "needs_key": needs_key }))
         .collect();
     Ok(Json(json!({ "models": list })).into_response())
 }
@@ -917,7 +1065,8 @@ const LOOKUPS: usize = 8;
 const PROPERTIES_LISTED: usize = 300;
 
 /// `POST /ai/sparql`: a query, or an explanation of one. Needs a sign-in:
-/// each request costs money.
+/// each request costs money or computing time, and is paid with the user's
+/// own key unless the model needs none.
 pub async fn sparql(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -966,7 +1115,7 @@ pub async fn sparql(
             ));
         }
     };
-    let key = plain_key(&state, &model)?;
+    let key = key_for(&state, &actor, &model).await?;
     state
         .ai_limit
         .take(&actor.id, Instant::now())
@@ -1208,7 +1357,7 @@ impl Chat<'_> {
             ChatError::Api(e) => e,
             ChatError::Model(e) => {
                 tracing::warn!(model = %self.model.name, error = %e, "language model failed");
-                e.public()
+                e.public(self.key.is_some())
             }
         }
     }

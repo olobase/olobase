@@ -121,7 +121,7 @@ async fn admins_set_models_up() {
     let token = admin(&app).await;
     let provider = Provider::start().await;
     let input = json!({ "name": "Claude", "api": "anthropic", "base_url": provider.url,
-                        "model": "claude-test", "api_key": KEY, "is_default": true });
+                        "model": "claude-test", "is_default": true });
 
     // Members and API keys may not.
     for (method, path) in [
@@ -135,14 +135,14 @@ async fn admins_set_models_up() {
 
     let (s, created) = call(&app, "POST", "/admin/ai-models", &token, input.clone()).await;
     assert_eq!(s, StatusCode::CREATED, "{created}");
-    assert_eq!(created["key_hint"], "wxyz");
-    assert_eq!(created["has_key"], true);
+    assert_eq!(created["needs_key"], true);
     let id = created["id"].as_str().unwrap().to_owned();
     let path = format!("/admin/ai-models/{id}");
-    let (_, list) = call(&app, "GET", "/admin/ai-models", &token, json!(null)).await;
-    for v in [&created, &list] {
-        assert!(!v.to_string().contains(KEY), "the key is never given back");
-    }
+    // There is no shared key to set.
+    let mut shared = input.clone();
+    shared["api_key"] = json!(KEY);
+    let (s, b) = call(&app, "PUT", &path, &token, shared.clone()).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{b}");
     let (s, b) = call(&app, "POST", "/admin/ai-models", &token, input.clone()).await;
     assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY);
     assert_eq!(b["error"]["violations"][0]["code"], "duplicate_name");
@@ -153,16 +153,15 @@ async fn admins_set_models_up() {
     assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY);
     assert_eq!(b["error"]["violations"].as_array().unwrap().len(), 3, "{b}");
 
-    // Without `api_key` the stored one stays …
     let mut change = input.clone();
-    change.as_object_mut().unwrap().remove("api_key");
     change["model"] = json!("claude-other");
     let (s, b) = call(&app, "PUT", &path, &token, change.clone()).await;
-    assert_eq!((s, &b["has_key"]), (StatusCode::OK, &json!(true)), "{b}");
-    // … and the test uses it.
-    provider.will_say("ready");
+    assert_eq!((s, &b["model"]), (StatusCode::OK, &json!("claude-other")));
+
+    // A typed key is for this one request …
     let mut test = change.clone();
-    test["id"] = json!(id);
+    test["api_key"] = json!(KEY);
+    provider.will_say("ready");
     let (s, b) = call(&app, "POST", "/admin/ai-models/test", &token, test.clone()).await;
     assert_eq!((s, &b["ok"]), (StatusCode::OK, &json!(true)), "{b}");
     let (asked_path, key, body) = provider.requests().remove(0);
@@ -210,24 +209,46 @@ async fn admins_set_models_up() {
     assert_eq!(log.last().unwrap()["text"], "100 tokens in, 10 tokens out");
     provider.requests();
 
-    // But it never goes to another address, neither saved nor tested.
+    // … and is not kept. Without one the admin's own is used, if there is
+    // one for this address.
+    provider.will_say("ready");
+    call(
+        &app,
+        "POST",
+        "/admin/ai-models/test",
+        &token,
+        change.clone(),
+    )
+    .await;
+    assert_eq!(provider.requests().remove(0).1, "", "no key");
+    put_key(&app, &token, &provider.url, "own-key-of-the-admin").await;
+    provider.will_say("ready");
+    call(
+        &app,
+        "POST",
+        "/admin/ai-models/test",
+        &token,
+        change.clone(),
+    )
+    .await;
+    assert_eq!(provider.requests().remove(0).1, "own-key-of-the-admin");
     let other = Provider::start().await;
+    other.will_say("ready");
     change["base_url"] = json!(other.url);
-    test["base_url"] = json!(other.url);
-    for (method, path, body) in [
-        ("PUT", path.as_str(), &change),
-        ("POST", "/admin/ai-models/test", &test),
-    ] {
-        let (s, b) = call(&app, method, path, &token, body.clone()).await;
-        assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{b}");
-        assert_eq!(b["error"]["violations"][0]["path"], "api_key");
-    }
-    assert!(other.requests().is_empty());
+    call(
+        &app,
+        "POST",
+        "/admin/ai-models/test",
+        &token,
+        change.clone(),
+    )
+    .await;
+    assert_eq!(other.requests().remove(0).1, "", "another address");
 
     // The admin sees the provider's words, without the key.
     let refused = json!({ "error": { "message": format!("invalid key {KEY}") } });
     provider.answers.lock().unwrap().push_back((401, refused));
-    let (_, b) = call(&app, "POST", "/admin/ai-models/test", &token, input.clone()).await;
+    let (_, b) = call(&app, "POST", "/admin/ai-models/test", &token, shared).await;
     assert_eq!(b["ok"], false);
     let message = b["error"].as_str().unwrap();
     assert!(
@@ -239,7 +260,7 @@ async fn admins_set_models_up() {
     // has its own forms of names and errors.
     let list = json!({ "data": [{ "id": "models/b" }, { "id": "a" }] });
     provider.answers.lock().unwrap().push_back((200, list));
-    let ask = json!({ "id": id, "api": "anthropic", "base_url": provider.url });
+    let ask = json!({ "api": "anthropic", "base_url": provider.url, "api_key": KEY });
     let available = "/admin/ai-models/available";
     let (s, b) = call(&app, "POST", available, &token, ask.clone()).await;
     assert_eq!(
@@ -260,13 +281,16 @@ async fn admins_set_models_up() {
 
     // One default at a time; the public list shows only names, default first.
     let second = json!({ "name": "Local", "api": "openai", "base_url": "http://localhost:11434/v1/",
-                         "model": "qwen", "is_default": true });
+                         "model": "qwen", "is_default": true, "needs_key": false });
     let (s, b) = call(&app, "POST", "/admin/ai-models", &token, second).await;
     assert_eq!(s, StatusCode::CREATED, "{b}");
     assert_eq!(b["base_url"], "http://localhost:11434/v1");
     let (_, b) = app.get("/ai/models").await;
     assert_eq!(b["models"][0]["name"], "Local");
-    assert_eq!(b["models"][1], json!({ "id": id, "name": "Claude" }));
+    assert_eq!(
+        b["models"][1],
+        json!({ "id": id, "name": "Claude", "needs_key": true })
+    );
 
     let (s, _) = call(&app, "DELETE", &path, &token, json!(null)).await;
     assert_eq!(s, StatusCode::NO_CONTENT);
@@ -274,16 +298,33 @@ async fn admins_set_models_up() {
     assert_eq!(s, StatusCode::NOT_FOUND);
 }
 
-/// A server with an engine, `P1`, `E1` and one model.
+async fn put_key(app: &App, token: &str, url: &str, key: &str) {
+    let body = json!({ "base_url": url, "api_key": key });
+    let (s, b) = call(app, "PUT", "/ai/keys", token, body).await;
+    assert_eq!(s, StatusCode::NO_CONTENT, "{b}");
+}
+
+/// Someone else than the user behind `TOKEN`: the ID and token of an API key.
+async fn somebody_else(app: &App, admin: &str) -> (String, String) {
+    let body = json!({ "name": "somebody" });
+    let (s, b) = call(app, "POST", "/admin/api-tokens", admin, body).await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+    let text = |k: &str| b[k].as_str().unwrap().to_owned();
+    (text("id"), text("token"))
+}
+
+/// A server with an engine, `P1`, `E1`, one model, and the key of the user
+/// behind `TOKEN` for it.
 async fn ready() -> Option<(App, Provider)> {
     let app = app_qlever(engine().await).await?;
     app.seed().await;
     let provider = Provider::start().await;
     let input = json!({ "name": "Claude", "api": "anthropic", "base_url": provider.url,
-                        "model": "claude-test", "api_key": KEY });
+                        "model": "claude-test" });
     let token = admin(&app).await;
     let (s, b) = call(&app, "POST", "/admin/ai-models", &token, input).await;
     assert_eq!(s, StatusCode::CREATED, "{b}");
+    put_key(&app, TOKEN, &provider.url, KEY).await;
     Some((app, provider))
 }
 
@@ -429,11 +470,12 @@ async fn speaks_the_openai_format() {
     assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE, "no model yet");
 
     let provider = Provider::start().await;
-    let input = json!({ "name": "Local", "api": "openai", "model": "qwen", "api_key": KEY,
+    let input = json!({ "name": "Local", "api": "openai", "model": "qwen",
                         "base_url": format!("{}/v1", provider.url) });
     let token = admin(&app).await;
     let (s, _) = call(&app, "POST", "/admin/ai-models", &token, input).await;
     assert_eq!(s, StatusCode::CREATED);
+    put_key(&app, TOKEN, &format!("{}/v1", provider.url), KEY).await;
     let v = json!({ "choices": [{ "finish_reason": "stop", "message": { "content": "Yes or no." } }],
                     "usage": { "prompt_tokens": 9, "completion_tokens": 4 } });
     provider.answers.lock().unwrap().push_back((200, v));
@@ -447,4 +489,156 @@ async fn speaks_the_openai_format() {
     assert_eq!(path, "/v1/chat/completions");
     assert_eq!(key, format!("Bearer {KEY}"));
     assert_eq!(body["messages"][0]["role"], "system");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn everyone_uses_their_own_key() {
+    let Some((app, provider)) = ready().await else {
+        return;
+    };
+    let admin = admin(&app).await;
+    let (other_id, other) = somebody_else(&app, &admin).await;
+    let ask = json!({ "task": "explain", "query": "ASK {}" });
+    let (_, b) = app.get("/ai/models").await;
+    let model = b["models"][0]["id"].clone();
+    let test = json!({ "model": model });
+
+    // Somebody else's key is never used, not even the admin's or for the
+    // admin; nothing is sent without one.
+    for token in [&other, &admin] {
+        let (s, b) = call(&app, "POST", "/ai/sparql", token, ask.clone()).await;
+        assert_eq!(
+            (s, &b["error"]["code"]),
+            (StatusCode::FORBIDDEN, &json!("ai_key_required")),
+            "{b}"
+        );
+        let (s, _) = call(&app, "POST", "/ai/keys/test", token, test.clone()).await;
+        assert_eq!(s, StatusCode::FORBIDDEN);
+        let (_, b) = call(&app, "GET", "/ai/keys", token, json!(null)).await;
+        assert_eq!(b["keys"][0]["has_key"], false, "{b}");
+        assert!(!b.to_string().contains("wxyz"), "{b}");
+    }
+    assert!(provider.requests().is_empty());
+
+    // With keys of their own, each request carries that of its user.
+    put_key(&app, &other, &provider.url, " somebody-elses-key ").await;
+    for (token, key) in [(TOKEN, KEY), (&other, "somebody-elses-key")] {
+        provider.will_say("ok");
+        let (s, _) = call(&app, "POST", "/ai/sparql", token, ask.clone()).await;
+        assert_eq!(s, StatusCode::OK);
+        assert_eq!(provider.requests().remove(0).1, key);
+    }
+
+    // Shown by the last characters only.
+    let (_, b) = call(&app, "GET", "/ai/keys", TOKEN, json!(null)).await;
+    let expected = json!({ "secrets": true, "keys": [{ "base_url": provider.url,
+        "models": [{ "id": model, "name": "Claude" }], "has_key": true, "key_hint": "wxyz" }] });
+    assert_eq!(b, expected);
+    let (s, _) = app.get("/ai/keys").await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED);
+
+    // The test passes on the provider's words, which are about the user's
+    // own account, but not the key.
+    let refused = json!({ "error": { "message": format!("no credit for {KEY}") } });
+    provider.answers.lock().unwrap().push_back((402, refused));
+    let (s, b) = app.post("/ai/keys/test", test.clone()).await;
+    assert_eq!((s, &b["ok"]), (StatusCode::OK, &json!(false)));
+    assert!(b["error"].as_str().unwrap().contains("no credit for …"));
+    provider.will_say("ready");
+    let (_, b) = app.post("/ai/keys/test", test.clone()).await;
+    assert_eq!(b["ok"], true, "{b}");
+    provider.requests();
+
+    // Encrypted in the database, and useless in another user's row.
+    let db = sqlx::PgPool::connect(&app.db_url).await.unwrap();
+    let sealed: Vec<Vec<u8>> = sqlx::query_scalar("SELECT api_key FROM ai_key")
+        .fetch_all(&db)
+        .await
+        .unwrap();
+    assert_eq!(sealed.len(), 2);
+    for k in &sealed {
+        assert!(!k.windows(8).any(|w| w == &KEY.as_bytes()[..8]));
+    }
+    sqlx::query(
+        "UPDATE ai_key SET api_key = (SELECT api_key FROM ai_key WHERE actor <> 'token:somebody')
+         WHERE actor = 'token:somebody'",
+    )
+    .execute(&db)
+    .await
+    .unwrap();
+    let (s, b) = call(&app, "POST", "/ai/sparql", &other, ask.clone()).await;
+    assert_eq!(
+        (s, &b["error"]["code"]),
+        (StatusCode::FORBIDDEN, &json!("ai_key_required"))
+    );
+
+    // Only addresses that an admin chose, and only what can be a key.
+    for (url, key, status) in [
+        ("http://127.0.0.1:1", KEY, StatusCode::NOT_FOUND),
+        (&provider.url, " ", StatusCode::UNPROCESSABLE_ENTITY),
+        (&provider.url, "a b", StatusCode::UNPROCESSABLE_ENTITY),
+    ] {
+        let (s, b) = app
+            .put("/ai/keys", json!({ "base_url": url, "api_key": key }))
+            .await;
+        assert_eq!(s, status, "{b}");
+    }
+
+    // A model that moves to another address does not take the keys along.
+    let moved = Provider::start().await;
+    let path = format!("/admin/ai-models/{}", model.as_str().unwrap());
+    let mut input = json!({ "name": "Claude", "api": "anthropic", "base_url": moved.url,
+                            "model": "claude-test" });
+    let (s, _) = call(&app, "PUT", &path, &admin, input.clone()).await;
+    assert_eq!(s, StatusCode::OK);
+    let (s, _) = app.post("/ai/sparql", ask.clone()).await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+    assert!(moved.requests().is_empty());
+    // The old key is still the user's to see and delete.
+    let (_, b) = call(&app, "GET", "/ai/keys", TOKEN, json!(null)).await;
+    assert_eq!(
+        (&b["keys"][0]["base_url"], &b["keys"][0]["has_key"]),
+        (&json!(moved.url), &json!(false))
+    );
+    assert_eq!(
+        (&b["keys"][1]["models"], &b["keys"][1]["has_key"]),
+        (&json!([]), &json!(true))
+    );
+    let gone = format!("/ai/keys?base_url={}", provider.url);
+    let (s, _) = call(&app, "DELETE", &gone, TOKEN, json!(null)).await;
+    assert_eq!(s, StatusCode::NO_CONTENT);
+    let (s, _) = call(&app, "DELETE", &gone, TOKEN, json!(null)).await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+
+    // A model without a key is for everyone, and gets none.
+    input["needs_key"] = json!(false);
+    call(&app, "PUT", &path, &admin, input).await;
+    moved.will_say("ok");
+    let (s, b) = app.post("/ai/sparql", ask).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert_eq!(moved.requests().remove(0).1, "");
+
+    // Whoever is deleted leaves no key behind.
+    let member = "7f0c1f0e-3a52-4c39-9a51-0d6f5a2f7e11";
+    for sql in [
+        format!(
+            "INSERT INTO member (id, identity, display_name, status) VALUES ('{member}', 'oidc:x:1', 'X', 'active')"
+        ),
+        "INSERT INTO ai_key (actor, base_url, api_key) VALUES ('oidc:x:1', 'https://x', 'x')"
+            .to_owned(),
+    ] {
+        sqlx::query(&sql).execute(&db).await.unwrap();
+    }
+    for path in [
+        format!("/admin/members/{member}"),
+        format!("/admin/api-tokens/{other_id}"),
+    ] {
+        let (s, _) = call(&app, "DELETE", &path, &admin, json!(null)).await;
+        assert_eq!(s, StatusCode::NO_CONTENT);
+    }
+    let left: i64 = sqlx::query_scalar("SELECT count(*) FROM ai_key")
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    assert_eq!(left, 0);
 }

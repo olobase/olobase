@@ -91,6 +91,11 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/sparql/model", get(sparql_model))
         .route("/labels", get(labels))
         .route("/ai/models", get(ai::models))
+        .route(
+            "/ai/keys",
+            get(ai::list_keys).put(ai::put_key).delete(ai::delete_key),
+        )
+        .route("/ai/keys/test", post(ai::test_key))
         .route("/ai/sparql", post(ai::sparql))
         .with_state(state)
 }
@@ -950,14 +955,13 @@ async fn delete_member(
 ) -> Result<Response, ApiError> {
     require_admin(&state, &headers)?;
     let mut tx = state.pool.begin().await?;
-    let n = sqlx::query("DELETE FROM member WHERE id = $1")
-        .bind(id)
-        .execute(&mut *tx)
-        .await?
-        .rows_affected();
-    if n == 0 {
-        return Err(ApiError::NotFound(format!("member {id}")));
-    }
+    let identity: String =
+        sqlx::query_scalar("DELETE FROM member WHERE id = $1 RETURNING identity")
+            .bind(id)
+            .fetch_optional(&mut *tx)
+            .await?
+            .ok_or_else(|| ApiError::NotFound(format!("member {id}")))?;
+    ai::forget_keys(&mut tx, &identity).await?;
     notify(&mut tx, crate::members::CHANNEL).await?;
     tx.commit().await?;
     state.oidc.members.reload().await?;
@@ -1066,14 +1070,13 @@ async fn delete_api_token(
 ) -> Result<Response, ApiError> {
     require_admin(&state, &headers)?;
     let mut tx = state.pool.begin().await?;
-    let n = sqlx::query("DELETE FROM api_token WHERE id = $1")
+    let name: String = sqlx::query_scalar("DELETE FROM api_token WHERE id = $1 RETURNING name")
         .bind(id)
-        .execute(&mut *tx)
+        .fetch_optional(&mut *tx)
         .await?
-        .rows_affected();
-    if n == 0 {
-        return Err(ApiError::NotFound(format!("API key {id}")));
-    }
+        .ok_or_else(|| ApiError::NotFound(format!("API key {id}")))?;
+    // Another key of this name would otherwise inherit them.
+    ai::forget_keys(&mut tx, &format!("token:{name}")).await?;
     sqlx::query("SELECT pg_notify($1, '')")
         .bind(crate::api_tokens::CHANNEL)
         .execute(&mut *tx)

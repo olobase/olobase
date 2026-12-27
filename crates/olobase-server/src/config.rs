@@ -16,7 +16,7 @@
 //! | `OLOBASE_CORS_ORIGINS` | (empty = none)         | Browser origins allowed to call the API, comma-separated, or `*` |
 //! | `OLOBASE_TRUSTED_PROXIES` | (empty = none)      | Reverse proxies whose `X-Forwarded-For` is believed: addresses or CIDR networks, comma-separated |
 //! | `OLOBASE_PUBLIC_URL`  | (from the `Host` header) | Address of this server as browsers reach it; sign-in providers send people back to it |
-//! | `OLOBASE_SECRET_KEY`  | (unset)                 | Encrypts sign-in providers' client secrets and language models' API keys in the database; at least 32 characters |
+//! | `OLOBASE_SECRET_KEY`  | (unset)                 | Encrypts sign-in providers' client secrets and users' API keys for language models in the database; at least 32 characters |
 //! | `OLOBASE_AI_HOURLY`   | `60`                    | Requests for help with SPARQL (`/ai/sparql`) per user and hour |
 //! | `OLOBASE_SEARCH`      | `postgres`              | Search engine: `postgres`, `opensearch` or `qlever` (experimental) |
 //! | `OLOBASE_SEARCH_URL`  | (required for an engine) | Engine address, e.g. `https://opensearch:9200`, `http://qlever-search:7019` |

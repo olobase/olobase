@@ -74,7 +74,7 @@ pub struct AppState {
     /// Signs session tokens (admin, and sign-ins through the server); `None`
     /// without `OLOBASE_SESSION_SECRET`.
     pub sessions: Option<Arc<auth::Sessions>>,
-    /// Encrypts client secrets and models' API keys (`OLOBASE_SECRET_KEY`).
+    /// Encrypts client secrets and users' API keys (`OLOBASE_SECRET_KEY`).
     pub secret_box: Option<secret_box::SecretBox>,
     /// Calls the language models that help with SPARQL.
     pub ai: ai::AiClient,
