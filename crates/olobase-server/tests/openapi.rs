@@ -255,8 +255,8 @@ async fn responses_fit_the_document() {
         .await;
     fits(&spec, "post", "/validate", s, &b);
 
-    let (s, b) = app.get("/ai/models").await;
-    fits(&spec, "get", "/ai/models", s, &b);
+    let (s, b) = app.get("/ai/providers").await;
+    fits(&spec, "get", "/ai/providers", s, &b);
     let key = json!({ "base_url": "http://x", "api_key": "k" });
     let (s, b) = app.put("/ai/keys", key).await;
     assert_eq!(s, StatusCode::NOT_FOUND, "{b}");
@@ -339,7 +339,7 @@ async fn responses_fit_the_document() {
                    "client_id":"olobase","enabled":false}),
         ),
         (
-            "/admin/ai-models",
+            "/admin/ai-providers",
             json!({"name":"Local","api":"openai","base_url":model_url.clone(),"model":"m"}),
         ),
     ] {
@@ -368,8 +368,8 @@ async fn responses_fit_the_document() {
     for (path, doc_path) in [
         ("/auth/whoami", "/auth/whoami"),
         ("/admin/members", "/admin/members"),
-        ("/admin/ai-models", "/admin/ai-models"),
-        ("/ai/models", "/ai/models"),
+        ("/admin/ai-providers", "/admin/ai-providers"),
+        ("/ai/providers", "/ai/providers"),
         ("/ai/keys", "/ai/keys"),
         ("/admin/api-tokens", "/admin/api-tokens"),
         ("/admin/oidc-providers", "/admin/oidc-providers"),
@@ -389,7 +389,7 @@ async fn responses_fit_the_document() {
         }
     }
 
-    for path in ["/admin/ai-models/test", "/admin/ai-models/available"] {
+    for path in ["/admin/ai-providers/test", "/admin/ai-providers/available"] {
         let r = app
             .http
             .post(format!("{}{path}", app.url))
@@ -409,12 +409,31 @@ async fn responses_fit_the_document() {
     let key = json!({ "base_url": model_url, "api_key": "sk-test-0123456789" });
     let (s, b) = app.put("/ai/keys", key).await;
     assert_eq!(s, StatusCode::NO_CONTENT, "{b}");
-    let (_, b) = app.get("/ai/models").await;
+    let (_, b) = app.get("/ai/providers").await;
     let (s, b) = app
-        .post("/ai/keys/test", json!({ "model": b["models"][0]["id"] }))
+        .post(
+            "/ai/keys/test",
+            json!({ "provider": b["providers"][0]["id"] }),
+        )
         .await;
     assert_eq!(b["ok"], true, "{b}");
     fits(&spec, "post", "/ai/keys/test", s, &b);
+    let path = format!(
+        "/ai/providers/{}/models",
+        app.get("/ai/providers").await.1["providers"][0]["id"]
+            .as_str()
+            .unwrap()
+    );
+    let r = app
+        .http
+        .get(format!("{}{path}", app.url))
+        .bearer_auth(TOKEN)
+        .send()
+        .await
+        .unwrap();
+    let s = r.status();
+    let b: Value = r.json().await.unwrap();
+    fits(&spec, "get", "/ai/providers/{id}/models", s, &b);
     for (body, status) in [
         (json!({"task":"write","question":"things"}), StatusCode::OK),
         (json!({"task":"explain","query":"ASK {}"}), StatusCode::OK),

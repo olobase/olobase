@@ -54,14 +54,14 @@ pub fn router(state: Arc<AppState>) -> Router {
             axum::routing::delete(delete_api_token),
         )
         .route(
-            "/admin/ai-models",
-            get(ai::list_models).post(ai::create_model),
+            "/admin/ai-providers",
+            get(ai::list_providers).post(ai::create_provider),
         )
-        .route("/admin/ai-models/available", post(ai::available_models))
-        .route("/admin/ai-models/test", post(ai::test_model))
+        .route("/admin/ai-providers/available", post(ai::available_models))
+        .route("/admin/ai-providers/test", post(ai::test_provider))
         .route(
-            "/admin/ai-models/{id}",
-            axum::routing::put(ai::update_model).delete(ai::delete_model),
+            "/admin/ai-providers/{id}",
+            axum::routing::put(ai::update_provider).delete(ai::delete_provider),
         )
         .route("/admin/oidc-providers/test", post(test_provider))
         .route(
@@ -90,7 +90,8 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/sparql/prefixes", get(sparql_prefixes))
         .route("/sparql/model", get(sparql_model))
         .route("/labels", get(labels))
-        .route("/ai/models", get(ai::models))
+        .route("/ai/providers", get(ai::providers))
+        .route("/ai/providers/{id}/models", get(ai::provider_models))
         .route(
             "/ai/keys",
             get(ai::list_keys).put(ai::put_key).delete(ai::delete_key),

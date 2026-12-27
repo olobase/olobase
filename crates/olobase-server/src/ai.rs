@@ -1,8 +1,8 @@
 //! Help with SPARQL from a language model: writes a query from a question,
 //! corrects one, or explains it (API reference: ai).
 //!
-//! The admin chooses the models; everyone uses them with an API key of their
-//! own, encrypted in the database and never given back. The model gets the RDF
+//! The admin chooses the providers; everyone chooses a model there and uses it
+//! with an API key of their own, encrypted in the database and never given back. The model gets the RDF
 //! vocabulary, the properties and schemas, and the entities it asks for by
 //! name, not the data. What it writes is only text for the user to look at:
 //! `/sparql` stays read-only and nothing is run on the user's behalf except
@@ -44,12 +44,15 @@ const MAX_TOKENS: u32 = 16_000;
 const ANTHROPIC_VERSION: &str = "2026-10-21";
 
 #[derive(Debug, Clone, sqlx::FromRow, Serialize)]
-pub struct AiModel {
+pub struct AiProvider {
     pub id: Uuid,
     pub name: String,
     pub api: String,
     pub base_url: String,
+    /// The one used unless the user picks another.
     pub model: String,
+    /// The models users may choose, `model` among them; `None`: all.
+    pub models: Option<Vec<String>>,
     /// Everyone needs an API key of their own to use it.
     pub needs_key: bool,
     pub enabled: bool,
@@ -100,10 +103,11 @@ impl ModelError {
                 429 if own_key => {
                     "the model provider is busy, or the limit of your API key is reached; try again later".into()
                 }
-                404 => "the model provider does not know this model; tell an admin".into(),
+                404 => "the model provider does not offer this model; choose another".into(),
                 429 | 503 | 529 => {
                     "the model provider is busy or its limit is reached; try again later".into()
                 }
+                400 => "the model provider refused the request; this model may not be made for it: choose another".into(),
                 _ => format!("the model provider answered with an error ({status})"),
             },
             other => other.to_string(),
@@ -174,7 +178,7 @@ impl Default for AiClient {
 impl AiClient {
     async fn ask(
         &self,
-        m: &AiModel,
+        m: &AiProvider,
         key: Option<&str>,
         system: &str,
         turns: &[Turn],
@@ -226,7 +230,7 @@ impl AiClient {
     /// The names of the models the provider offers for this key.
     async fn available(
         &self,
-        m: &AiModel,
+        m: &AiProvider,
         key: Option<&str>,
         log: &Log,
     ) -> Result<Vec<String>, ModelError> {
@@ -446,17 +450,20 @@ impl AiLimit {
 // Setting up models (admins)
 // ---------------------------------------------------------------------------
 
-const COLUMNS: &str = "id, name, api, base_url, model, needs_key, enabled, is_default";
+const COLUMNS: &str = "id, name, api, base_url, model, models, needs_key, enabled, is_default";
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct ModelInput {
+struct ProviderInput {
     name: String,
     api: String,
     /// Empty or absent: the provider's own address.
     #[serde(default)]
     base_url: String,
     model: String,
+    /// Absent: all the provider offers.
+    #[serde(default)]
+    models: Option<Vec<String>>,
     #[serde(default = "yes")]
     needs_key: bool,
     #[serde(default = "yes")]
@@ -484,8 +491,12 @@ fn invalid(errors: Vec<(&'static str, String)>) -> ApiError {
     )
 }
 
-/// The model as it would be stored, or everything that is wrong with it.
-fn checked(id: Uuid, input: ModelInput) -> Result<AiModel, ApiError> {
+fn model_name_ok(m: &str) -> bool {
+    !m.is_empty() && m.chars().count() <= 200 && !m.chars().any(char::is_control)
+}
+
+/// The provider as it would be stored, or everything that is wrong with it.
+fn checked(id: Uuid, input: ProviderInput) -> Result<AiProvider, ApiError> {
     let mut errors = Vec::new();
     let name = input.name.trim().to_owned();
     if name.is_empty() || name.chars().count() > 100 {
@@ -518,53 +529,69 @@ fn checked(id: Uuid, input: ModelInput) -> Result<AiModel, ApiError> {
         ));
     }
     let model = input.model.trim().to_owned();
-    if model.is_empty() || model.chars().count() > 200 {
+    if !model_name_ok(&model) {
         errors.push(("model", "the model's name at the provider".to_owned()));
+    }
+    let models = input.models.map(|list| {
+        // The default one is always among them, and first.
+        let mut models = vec![model.clone()];
+        for m in list.iter().map(|m| m.trim()).filter(|m| !m.is_empty()) {
+            if !models.iter().any(|x| x == m) {
+                models.push(m.to_owned());
+            }
+        }
+        models
+    });
+    if let Some(list) = &models
+        && (list.len() > 200 || !list[1..].iter().all(|m| model_name_ok(m)))
+    {
+        errors.push(("models", "at most 200 names of models".to_owned()));
     }
 
     if !errors.is_empty() {
         return Err(invalid(errors));
     }
-    Ok(AiModel {
+    Ok(AiProvider {
         id,
         name,
         api: input.api,
         base_url,
         model,
+        models,
         needs_key: input.needs_key,
         enabled: input.enabled,
         is_default: input.is_default,
     })
 }
 
-/// `GET /admin/ai-models`: every model. Whose keys are stored is
+/// `GET /admin/ai-providers`: every provider. Whose keys are stored is
 /// nobody else's business, so it is not told here.
-pub async fn list_models(
+pub async fn list_providers(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
     require_admin(&state, &headers)?;
-    let rows: Vec<AiModel> =
-        sqlx::query_as(&format!("SELECT {COLUMNS} FROM ai_model ORDER BY name"))
+    let rows: Vec<AiProvider> =
+        sqlx::query_as(&format!("SELECT {COLUMNS} FROM ai_provider ORDER BY name"))
             .fetch_all(&state.pool)
             .await?;
-    Ok(Json(json!({ "models": rows, "secrets": state.secret_box.is_some() })).into_response())
+    Ok(Json(json!({ "providers": rows, "secrets": state.secret_box.is_some() })).into_response())
 }
 
-/// `POST /admin/ai-models`.
-pub async fn create_model(
+/// `POST /admin/ai-providers`.
+pub async fn create_provider(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<Response, ApiError> {
     require_admin(&state, &headers)?;
     let m = checked(Uuid::new_v4(), parse_json(&body)?)?;
-    save_model(&state, &m, true).await?;
+    save_provider(&state, &m, true).await?;
     Ok((StatusCode::CREATED, Json(json!(m))).into_response())
 }
 
-/// `PUT /admin/ai-models/{id}`.
-pub async fn update_model(
+/// `PUT /admin/ai-providers/{id}`.
+pub async fn update_provider(
     State(state): State<Arc<AppState>>,
     Path(id): Path<Uuid>,
     headers: HeaderMap,
@@ -572,24 +599,24 @@ pub async fn update_model(
 ) -> Result<Response, ApiError> {
     require_admin(&state, &headers)?;
     let m = checked(id, parse_json(&body)?)?;
-    save_model(&state, &m, false).await?;
+    save_provider(&state, &m, false).await?;
     Ok(Json(json!(m)).into_response())
 }
 
-async fn save_model(state: &AppState, m: &AiModel, insert: bool) -> Result<(), ApiError> {
+async fn save_provider(state: &AppState, m: &AiProvider, insert: bool) -> Result<(), ApiError> {
     let mut tx = state.pool.begin().await?;
     if m.is_default {
-        sqlx::query("UPDATE ai_model SET is_default = false WHERE is_default AND id <> $1")
+        sqlx::query("UPDATE ai_provider SET is_default = false WHERE is_default AND id <> $1")
             .bind(m.id)
             .execute(&mut *tx)
             .await?;
     }
     let sql = if insert {
-        "INSERT INTO ai_model (id, name, api, base_url, model, needs_key, enabled, is_default)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8)"
+        "INSERT INTO ai_provider (id, name, api, base_url, model, needs_key, enabled, is_default, models)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)"
     } else {
-        "UPDATE ai_model SET name = $2, api = $3, base_url = $4, model = $5, needs_key = $6,
-           enabled = $7, is_default = $8, updated_at = now()
+        "UPDATE ai_provider SET name = $2, api = $3, base_url = $4, model = $5, needs_key = $6,
+           enabled = $7, is_default = $8, models = $9, updated_at = now()
          WHERE id = $1"
     };
     let done = sqlx::query(sql)
@@ -601,18 +628,19 @@ async fn save_model(state: &AppState, m: &AiModel, insert: bool) -> Result<(), A
         .bind(m.needs_key)
         .bind(m.enabled)
         .bind(m.is_default)
+        .bind(&m.models)
         .execute(&mut *tx)
         .await;
     match done {
         Ok(r) if r.rows_affected() == 0 => {
-            return Err(ApiError::NotFound(format!("model {}", m.id)));
+            return Err(ApiError::NotFound(format!("model provider {}", m.id)));
         }
         Ok(_) => {}
-        Err(sqlx::Error::Database(e)) if e.constraint() == Some("ai_model_name_key") => {
+        Err(sqlx::Error::Database(e)) if e.constraint() == Some("ai_provider_name_key") => {
             return Err(ApiError::violation(
                 "name",
                 "duplicate_name",
-                "another model has this name",
+                "another provider has this name",
             ));
         }
         Err(e) => return Err(e.into()),
@@ -621,30 +649,30 @@ async fn save_model(state: &AppState, m: &AiModel, insert: bool) -> Result<(), A
     Ok(())
 }
 
-/// `DELETE /admin/ai-models/{id}`. The users' keys stay theirs to delete.
-pub async fn delete_model(
+/// `DELETE /admin/ai-providers/{id}`. The users' keys stay theirs to delete.
+pub async fn delete_provider(
     State(state): State<Arc<AppState>>,
     Path(id): Path<Uuid>,
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
     require_admin(&state, &headers)?;
-    let n = sqlx::query("DELETE FROM ai_model WHERE id = $1")
+    let n = sqlx::query("DELETE FROM ai_provider WHERE id = $1")
         .bind(id)
         .execute(&state.pool)
         .await?
         .rows_affected();
     if n == 0 {
-        return Err(ApiError::NotFound(format!("model {id}")));
+        return Err(ApiError::NotFound(format!("model provider {id}")));
     }
     Ok(StatusCode::NO_CONTENT.into_response())
 }
 
-/// `POST /admin/ai-models/test`: the settings of a model, and optionally an
-/// `api_key` for this one request. Asks the model for one word; saves nothing.
+/// `POST /admin/ai-providers/test`: the settings of a provider, and optionally an
+/// `api_key` for this one request. Asks its default model for one word; saves nothing.
 ///
 /// With `Accept: application/x-ndjson` each line of the log is sent when it
 /// is written, and the result last: a slow model can take minutes.
-pub async fn test_model(
+pub async fn test_provider(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     body: Bytes,
@@ -700,7 +728,7 @@ pub async fn test_model(
 const NDJSON: &str = "application/x-ndjson";
 
 /// Asks the model one short question: `{ok, ms}` or `{ok, error}`.
-async fn try_out(state: &AppState, m: &AiModel, key: Option<&str>, log: &Log) -> Value {
+async fn try_out(state: &AppState, m: &AiProvider, key: Option<&str>, log: &Log) -> Value {
     let turns = [Turn {
         role: "user",
         text: "Answer with the word: ready".into(),
@@ -728,7 +756,7 @@ async fn try_out(state: &AppState, m: &AiModel, key: Option<&str>, log: &Log) ->
     }
 }
 
-/// `POST /admin/ai-models/available`: the names of the models a provider
+/// `POST /admin/ai-providers/available`: the names of the models a provider
 /// offers. Takes what `test` takes; `name` and `model` may be missing.
 pub async fn available_models(
     State(state): State<Arc<AppState>>,
@@ -764,13 +792,13 @@ async fn unsaved(
     state: &AppState,
     actor: &Actor,
     mut v: Value,
-) -> Result<(AiModel, Option<String>), ApiError> {
+) -> Result<(AiProvider, Option<String>), ApiError> {
     let typed = match v.as_object_mut().and_then(|o| o.remove("api_key")) {
         None | Some(Value::Null) => None,
         Some(Value::String(k)) => Some(k.trim().to_owned()).filter(|k| !k.is_empty()),
         Some(_) => return Err(ApiError::BadRequest("`api_key` is not a text".into())),
     };
-    let input: ModelInput = serde_json::from_value(v)
+    let input: ProviderInput = serde_json::from_value(v)
         .map_err(|e| ApiError::BadRequest(format!("invalid request body: {e}")))?;
     let m = checked(Uuid::new_v4(), input)?;
     let key = match typed {
@@ -835,7 +863,11 @@ async fn own_key(
 }
 
 /// The key to use `m` with: the user's own, never anybody else's.
-async fn key_for(state: &AppState, actor: &Actor, m: &AiModel) -> Result<Option<String>, ApiError> {
+async fn key_for(
+    state: &AppState,
+    actor: &Actor,
+    m: &AiProvider,
+) -> Result<Option<String>, ApiError> {
     if !m.needs_key {
         return Ok(None);
     }
@@ -860,15 +892,15 @@ pub(crate) async fn forget_keys(
     Ok(())
 }
 
-/// `GET /ai/keys`: the addresses that take a key, with the models there and
+/// `GET /ai/keys`: the addresses that take a key, with the providers there and
 /// whether the user has stored one. Never the keys.
 pub async fn list_keys(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
     let actor = require_actor(&state, &headers)?;
-    let models: Vec<(String, Uuid, String)> = sqlx::query_as(
-        "SELECT base_url, id, name FROM ai_model WHERE enabled AND needs_key
+    let providers: Vec<(String, Uuid, String)> = sqlx::query_as(
+        "SELECT base_url, id, name FROM ai_provider WHERE enabled AND needs_key
          ORDER BY is_default DESC, name",
     )
     .fetch_all(&state.pool)
@@ -880,18 +912,18 @@ pub async fn list_keys(
             .await?;
     let mut list: Vec<Value> = Vec::new();
     let empty =
-        |url: &str| json!({ "base_url": url, "models": [], "has_key": false, "key_hint": null });
-    for (url, id, name) in &models {
+        |url: &str| json!({ "base_url": url, "providers": [], "has_key": false, "key_hint": null });
+    for (url, id, name) in &providers {
         let at = list.iter().position(|e| e["base_url"] == **url);
         let at = at.unwrap_or_else(|| {
             list.push(empty(url));
             list.len() - 1
         });
-        let models = list[at]["models"].as_array_mut().expect("an array");
-        models.push(json!({ "id": id, "name": name }));
+        let there = list[at]["providers"].as_array_mut().expect("an array");
+        there.push(json!({ "id": id, "name": name }));
     }
     for (url, hint) in &keys {
-        // Also those no model uses any more: the user may want them gone.
+        // Also those no provider uses any more: the user may want them gone.
         let at = list.iter().position(|e| e["base_url"] == **url);
         let at = at.unwrap_or_else(|| {
             list.push(empty(url));
@@ -912,7 +944,7 @@ struct KeyInput {
 
 /// `PUT /ai/keys`: stores the user's key for an address. Only for addresses
 /// an admin chose: the server sends requests there. The address and not a
-/// model is named, so the key goes where the user saw it would go.
+/// provider is named, so the key goes where the user saw it would go.
 pub async fn put_key(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -923,14 +955,14 @@ pub async fn put_key(
     let key = input.api_key.trim();
     check_key(key)?;
     let known: bool = sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM ai_model WHERE base_url = $1 AND needs_key)",
+        "SELECT EXISTS (SELECT 1 FROM ai_provider WHERE base_url = $1 AND needs_key)",
     )
     .bind(&input.base_url)
     .fetch_one(&state.pool)
     .await?;
     if !known {
         return Err(ApiError::NotFound(format!(
-            "a model at {} that needs a key",
+            "a model provider at {} that needs a key",
             input.base_url
         )));
     }
@@ -982,10 +1014,10 @@ pub async fn delete_key(
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct KeyTest {
-    model: Uuid,
+    provider: Uuid,
 }
 
-/// `POST /ai/keys/test` `{ "model" }`: one short question to the model with
+/// `POST /ai/keys/test` `{ "provider" }`: one short question to its default model with
 /// the user's stored key. Counts as a request.
 pub async fn test_key(
     State(state): State<Arc<AppState>>,
@@ -994,20 +1026,25 @@ pub async fn test_key(
 ) -> Result<Response, ApiError> {
     let actor = require_actor(&state, &headers)?;
     let input: KeyTest = parse_json(&body)?;
-    let m: AiModel = sqlx::query_as(&format!(
-        "SELECT {COLUMNS} FROM ai_model WHERE id = $1 AND enabled AND needs_key"
+    let m: AiProvider = sqlx::query_as(&format!(
+        "SELECT {COLUMNS} FROM ai_provider WHERE id = $1 AND enabled AND needs_key"
     ))
-    .bind(input.model)
+    .bind(input.provider)
     .fetch_optional(&state.pool)
     .await?
-    .ok_or_else(|| ApiError::NotFound(format!("model {} that needs a key", input.model)))?;
+    .ok_or_else(|| {
+        ApiError::NotFound(format!(
+            "model provider {} that needs a key",
+            input.provider
+        ))
+    })?;
     let key = key_for(&state, &actor, &m).await?;
     state
         .ai_limit
         .take(&actor.id, Instant::now())
         .map_err(ApiError::TooManyRequests)?;
     // The provider's words are about the user's own account: they may see
-    // them. The log is for admins, who set the model up.
+    // them. The log is for admins, who set the provider up.
     let v = try_out(&state, &m, key.as_deref(), &Log::new()).await;
     Ok(Json(v).into_response())
 }
@@ -1016,19 +1053,61 @@ pub async fn test_key(
 // Using models
 // ---------------------------------------------------------------------------
 
-/// `GET /ai/models`: the models to choose from, the default first. Public,
-/// so that a query editor knows whether to offer help at all.
-pub async fn models(State(state): State<Arc<AppState>>) -> Result<Response, ApiError> {
-    let rows: Vec<(Uuid, String, bool)> = sqlx::query_as(
-        "SELECT id, name, needs_key FROM ai_model WHERE enabled ORDER BY is_default DESC, name",
-    )
+/// `GET /ai/providers`: where models can be chosen, the default first.
+/// Public, so that a query editor knows whether to offer help at all.
+pub async fn providers(State(state): State<Arc<AppState>>) -> Result<Response, ApiError> {
+    let rows: Vec<AiProvider> = sqlx::query_as(&format!(
+        "SELECT {COLUMNS} FROM ai_provider WHERE enabled ORDER BY is_default DESC, name"
+    ))
     .fetch_all(&state.pool)
     .await?;
     let list: Vec<_> = rows
         .iter()
-        .map(|(id, name, needs_key)| json!({ "id": id, "name": name, "needs_key": needs_key }))
+        .map(|p| json!({ "id": p.id, "name": p.name, "needs_key": p.needs_key, "model": p.model }))
         .collect();
-    Ok(Json(json!({ "models": list })).into_response())
+    Ok(Json(json!({ "providers": list })).into_response())
+}
+
+/// `GET /ai/providers/{id}/models`: the models the user may choose there:
+/// those the admin listed, or else what the provider offers for the user's
+/// own key.
+pub async fn provider_models(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<Uuid>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    let actor = require_actor(&state, &headers)?;
+    let p = enabled_provider(&state, Some(id)).await?;
+    let models = match &p.models {
+        Some(m) => m.clone(),
+        None => {
+            let key = key_for(&state, &actor, &p).await?;
+            let found = state.ai.available(&p, key.as_deref(), &Log::new()).await;
+            found.map_err(|e| {
+                tracing::warn!(provider = %p.name, error = %e, "models cannot be listed");
+                e.public(key.is_some())
+            })?
+        }
+    };
+    Ok(Json(json!({ "models": models, "default": p.model })).into_response())
+}
+
+/// The provider `id`, or the default one.
+async fn enabled_provider(state: &AppState, id: Option<Uuid>) -> Result<AiProvider, ApiError> {
+    let found: Option<AiProvider> = sqlx::query_as(&format!(
+        "SELECT {COLUMNS} FROM ai_provider WHERE enabled AND ($1::uuid IS NULL OR id = $1)
+         ORDER BY is_default DESC, name LIMIT 1"
+    ))
+    .bind(id)
+    .fetch_optional(&state.pool)
+    .await?;
+    match (found, id) {
+        (Some(p), _) => Ok(p),
+        (None, Some(id)) => Err(ApiError::NotFound(format!("model provider {id}"))),
+        (None, None) => Err(ApiError::Unavailable(
+            "no language model is set up on this server".into(),
+        )),
+    }
 }
 
 #[derive(Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
@@ -1051,8 +1130,10 @@ struct SparqlHelp {
     error: Option<String>,
     /// Language of the explanation and of the labels.
     lang: Option<String>,
-    /// Absent: the default model.
-    model: Option<Uuid>,
+    /// Absent: the default provider.
+    provider: Option<Uuid>,
+    /// Its name at the provider. Absent: the provider's default model.
+    model: Option<String>,
 }
 
 const QUESTION_MAX: usize = 2_000;
@@ -1099,23 +1180,18 @@ pub async fn sparql(
     }
     let chain = lang_chain(&state, &input.lang)?;
 
-    let model: Option<AiModel> = sqlx::query_as(&format!(
-        "SELECT {COLUMNS} FROM ai_model WHERE enabled AND ($1::uuid IS NULL OR id = $1)
-         ORDER BY is_default DESC, name LIMIT 1"
-    ))
-    .bind(input.model)
-    .fetch_optional(&state.pool)
-    .await?;
-    let model = match (model, input.model) {
-        (Some(m), _) => m,
-        (None, Some(id)) => return Err(ApiError::NotFound(format!("model {id}"))),
-        (None, None) => {
-            return Err(ApiError::Unavailable(
-                "no language model is set up on this server".into(),
-            ));
+    let mut provider = enabled_provider(&state, input.provider).await?;
+    if let Some(m) = given(&input.model) {
+        let allowed = provider.models.as_ref().is_none_or(|l| l.contains(&m));
+        if !allowed || !model_name_ok(&m) {
+            return Err(ApiError::BadRequest(format!(
+                "the model `{}` is not available here; choose another",
+                m.chars().take(200).collect::<String>()
+            )));
         }
-    };
-    let key = key_for(&state, &actor, &model).await?;
+        provider.model = m;
+    }
+    let key = key_for(&state, &actor, &provider).await?;
     state
         .ai_limit
         .take(&actor.id, Instant::now())
@@ -1168,7 +1244,7 @@ pub async fn sparql(
 
     let mut chat = Chat {
         state: &state,
-        model: &model,
+        provider: &provider,
         key: key.as_deref(),
         system,
         turns: Vec::new(),
@@ -1215,7 +1291,7 @@ pub async fn sparql(
         }
     }
     tracing::info!(
-        actor = %actor.id, model = %model.name, task = ?input.task,
+        actor = %actor.id, provider = %provider.name, model = %provider.model, task = ?input.task,
         input_tokens = chat.usage.input_tokens, output_tokens = chat.usage.output_tokens,
         "sparql help"
     );
@@ -1227,7 +1303,8 @@ pub async fn sparql(
             Ok(()) => json!({ "ok": true }),
             Err(e) => json!({ "ok": false, "error": e }),
         }),
-        "model": { "id": model.id, "name": model.name },
+        "provider": { "id": provider.id, "name": provider.name },
+        "model": provider.model,
         "usage": chat.usage,
     }))
     .into_response())
@@ -1301,7 +1378,7 @@ fn read_reply(whole: &str) -> Reply {
 /// An exchange with one model.
 struct Chat<'a> {
     state: &'a AppState,
-    model: &'a AiModel,
+    provider: &'a AiProvider,
     key: Option<&'a str>,
     system: String,
     turns: Vec<Turn>,
@@ -1325,7 +1402,13 @@ impl Chat<'_> {
             let (text, usage) = self
                 .state
                 .ai
-                .ask(self.model, self.key, &self.system, &self.turns, &Log::new())
+                .ask(
+                    self.provider,
+                    self.key,
+                    &self.system,
+                    &self.turns,
+                    &Log::new(),
+                )
                 .await
                 .map_err(ChatError::Model)?;
             self.usage.input_tokens += usage.input_tokens;
@@ -1356,7 +1439,7 @@ impl Chat<'_> {
         match e {
             ChatError::Api(e) => e,
             ChatError::Model(e) => {
-                tracing::warn!(model = %self.model.name, error = %e, "language model failed");
+                tracing::warn!(provider = %self.provider.name, model = %self.provider.model, error = %e, "language model failed");
                 e.public(self.key.is_some())
             }
         }

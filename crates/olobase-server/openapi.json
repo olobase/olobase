@@ -41,7 +41,7 @@
     },
     {
       "name": "Admin",
-      "description": "Members, API keys, sign-in providers and language models; admins only."
+      "description": "Members, API keys, sign-in providers and model providers; admins only."
     },
     {
       "name": "Server",
@@ -1874,13 +1874,13 @@
         "security": []
       }
     },
-    "/ai/models": {
+    "/ai/providers": {
       "get": {
         "tags": [
           "AI"
         ],
-        "summary": "Language models to choose from",
-        "operationId": "aiModels",
+        "summary": "Model providers to choose from",
+        "operationId": "aiProviders",
         "security": [],
         "responses": {
           "200": {
@@ -1890,7 +1890,7 @@
                 "schema": {
                   "type": "object",
                   "properties": {
-                    "models": {
+                    "providers": {
                       "type": "array",
                       "items": {
                         "$ref": "#/components/schemas/AiChoice"
@@ -1898,9 +1898,103 @@
                     }
                   },
                   "required": [
-                    "models"
+                    "providers"
                   ],
                   "additionalProperties": false
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/ai/providers/{id}/models": {
+      "parameters": [
+        {
+          "name": "id",
+          "in": "path",
+          "schema": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "required": true
+        }
+      ],
+      "get": {
+        "tags": [
+          "AI"
+        ],
+        "summary": "Models of a provider",
+        "description": "What you may choose there: the models the admin listed, or else those the provider offers for your own API key. Some may not be made for text.",
+        "operationId": "aiProviderModels",
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "models": {
+                      "type": "array",
+                      "items": {
+                        "type": "string"
+                      }
+                    },
+                    "default": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "models",
+                    "default"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Error. `code`: `unauthorized`, `invalid_credentials`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Error. `code`: `ai_key_required`, `membership_pending`, `member_suspended`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Error. `code`: `not_found`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "502": {
+            "description": "Error. `code`: `model_error`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
                 }
               }
             }
@@ -1914,7 +2008,7 @@
           "AI"
         ],
         "summary": "Your API keys for language models",
-        "description": "The addresses of the models that need a key, and whether you stored one.",
+        "description": "The addresses of the providers that need a key, and whether you stored one.",
         "operationId": "aiKeys",
         "security": [
           {
@@ -2149,7 +2243,7 @@
           "AI"
         ],
         "summary": "Try your API key",
-        "description": "Asks the model one short question with your stored key. Counts as a request.",
+        "description": "Asks the provider's default model one short question with your stored key. Counts as a request.",
         "operationId": "testAiKey",
         "security": [
           {
@@ -2163,13 +2257,13 @@
               "schema": {
                 "type": "object",
                 "properties": {
-                  "model": {
+                  "provider": {
                     "type": "string",
                     "format": "uuid"
                   }
                 },
                 "required": [
-                  "model"
+                  "provider"
                 ],
                 "additionalProperties": false
               }
@@ -3494,13 +3588,13 @@
         }
       }
     },
-    "/admin/ai-models": {
+    "/admin/ai-providers": {
       "get": {
         "tags": [
           "Admin"
         ],
-        "summary": "List language models",
-        "operationId": "listAiModels",
+        "summary": "List model providers",
+        "operationId": "listAiProviders",
         "security": [
           {
             "bearer": []
@@ -3512,7 +3606,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/AiModelList"
+                  "$ref": "#/components/schemas/AiProviderList"
                 }
               }
             }
@@ -3543,8 +3637,8 @@
         "tags": [
           "Admin"
         ],
-        "summary": "Add a language model",
-        "operationId": "createAiModel",
+        "summary": "Add a model provider",
+        "operationId": "createAiProvider",
         "security": [
           {
             "bearer": []
@@ -3555,7 +3649,7 @@
           "content": {
             "application/json": {
               "schema": {
-                "$ref": "#/components/schemas/AiModelInput"
+                "$ref": "#/components/schemas/AiProviderInput"
               }
             }
           }
@@ -3566,7 +3660,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/AiModel"
+                  "$ref": "#/components/schemas/AiProvider"
                 }
               }
             }
@@ -3614,14 +3708,14 @@
         }
       }
     },
-    "/admin/ai-models/test": {
+    "/admin/ai-providers/test": {
       "post": {
         "tags": [
           "Admin"
         ],
-        "summary": "Try a language model without saving",
+        "summary": "Try a model provider without saving",
         "description": "With `Accept: application/x-ndjson` the answer is a stream: each line of the log as soon as it is written, then the result (without `log`) as the last line. A slow model can take minutes.",
-        "operationId": "testAiModel",
+        "operationId": "testAiProvider",
         "security": [
           {
             "bearer": []
@@ -3632,7 +3726,7 @@
           "content": {
             "application/json": {
               "schema": {
-                "$ref": "#/components/schemas/AiModelTest"
+                "$ref": "#/components/schemas/AiProviderTest"
               }
             }
           }
@@ -3743,7 +3837,7 @@
         }
       }
     },
-    "/admin/ai-models/available": {
+    "/admin/ai-providers/available": {
       "post": {
         "tags": [
           "Admin"
@@ -3778,7 +3872,18 @@
                     "description": "Empty or absent: the address of Anthropic or OpenAI."
                   },
                   "model": {
-                    "type": "string"
+                    "type": "string",
+                    "description": "The default model: its name at the provider."
+                  },
+                  "models": {
+                    "type": [
+                      "array",
+                      "null"
+                    ],
+                    "items": {
+                      "type": "string"
+                    },
+                    "description": "The models people may choose, the default one always among them; `null`: all the provider offers."
                   },
                   "api_key": {
                     "type": "string",
@@ -3888,7 +3993,7 @@
         "description": "Takes the settings `test` takes; `name` and `model` are not needed."
       }
     },
-    "/admin/ai-models/{id}": {
+    "/admin/ai-providers/{id}": {
       "parameters": [
         {
           "name": "id",
@@ -3904,8 +4009,8 @@
         "tags": [
           "Admin"
         ],
-        "summary": "Replace a language model",
-        "operationId": "updateAiModel",
+        "summary": "Replace a model provider",
+        "operationId": "updateAiProvider",
         "security": [
           {
             "bearer": []
@@ -3916,7 +4021,7 @@
           "content": {
             "application/json": {
               "schema": {
-                "$ref": "#/components/schemas/AiModelInput"
+                "$ref": "#/components/schemas/AiProviderInput"
               }
             }
           }
@@ -3927,7 +4032,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/AiModel"
+                  "$ref": "#/components/schemas/AiProvider"
                 }
               }
             }
@@ -3988,8 +4093,8 @@
         "tags": [
           "Admin"
         ],
-        "summary": "Remove a language model",
-        "operationId": "deleteAiModel",
+        "summary": "Remove a model provider",
+        "operationId": "deleteAiProvider",
         "security": [
           {
             "bearer": []
@@ -6063,7 +6168,7 @@
         ],
         "additionalProperties": false
       },
-      "AiModel": {
+      "AiProvider": {
         "type": "object",
         "properties": {
           "id": {
@@ -6086,7 +6191,17 @@
           },
           "model": {
             "type": "string",
-            "description": "The model's name at the provider."
+            "description": "The default model: its name at the provider."
+          },
+          "models": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string"
+            },
+            "description": "The models people may choose, the default one always among them; `null`: all the provider offers."
           },
           "needs_key": {
             "type": "boolean",
@@ -6106,12 +6221,13 @@
           "base_url",
           "model",
           "needs_key",
+          "models",
           "enabled",
           "is_default"
         ],
         "additionalProperties": false
       },
-      "AiModelInput": {
+      "AiProviderInput": {
         "type": "object",
         "properties": {
           "name": {
@@ -6130,7 +6246,18 @@
             "description": "Empty or absent: the address of Anthropic or OpenAI."
           },
           "model": {
-            "type": "string"
+            "type": "string",
+            "description": "The default model: its name at the provider."
+          },
+          "models": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string"
+            },
+            "description": "The models people may choose, the default one always among them; `null`: all the provider offers."
           },
           "needs_key": {
             "type": "boolean",
@@ -6153,7 +6280,7 @@
         ],
         "additionalProperties": false
       },
-      "AiModelTest": {
+      "AiProviderTest": {
         "type": "object",
         "properties": {
           "name": {
@@ -6172,7 +6299,18 @@
             "description": "Empty or absent: the address of Anthropic or OpenAI."
           },
           "model": {
-            "type": "string"
+            "type": "string",
+            "description": "The default model: its name at the provider."
+          },
+          "models": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string"
+            },
+            "description": "The models people may choose, the default one always among them; `null`: all the provider offers."
           },
           "api_key": {
             "type": "string",
@@ -6199,13 +6337,13 @@
         ],
         "additionalProperties": false
       },
-      "AiModelList": {
+      "AiProviderList": {
         "type": "object",
         "properties": {
-          "models": {
+          "providers": {
             "type": "array",
             "items": {
-              "$ref": "#/components/schemas/AiModel"
+              "$ref": "#/components/schemas/AiProvider"
             }
           },
           "secrets": {
@@ -6214,7 +6352,7 @@
           }
         },
         "required": [
-          "models",
+          "providers",
           "secrets"
         ],
         "additionalProperties": false
@@ -6232,12 +6370,17 @@
           "needs_key": {
             "type": "boolean",
             "description": "Everyone needs an API key of their own to use it (`/ai/keys`)."
+          },
+          "model": {
+            "type": "string",
+            "description": "The default model: its name at the provider."
           }
         },
         "required": [
           "id",
           "name",
-          "needs_key"
+          "needs_key",
+          "model"
         ],
         "additionalProperties": false
       },
@@ -6248,7 +6391,7 @@
             "type": "string",
             "description": "Where the key is sent, and nowhere else."
           },
-          "models": {
+          "providers": {
             "type": "array",
             "items": {
               "type": "object",
@@ -6267,7 +6410,7 @@
               ],
               "additionalProperties": false
             },
-            "description": "The models there; empty: none uses this address any more."
+            "description": "The model providers at this address; empty: none any more."
           },
           "has_key": {
             "type": "boolean",
@@ -6283,7 +6426,7 @@
         },
         "required": [
           "base_url",
-          "models",
+          "providers",
           "has_key",
           "key_hint"
         ],
@@ -6318,10 +6461,15 @@
             "$ref": "#/components/schemas/LangTag",
             "description": "Language of the explanation and of the labels."
           },
-          "model": {
+          "provider": {
             "type": "string",
             "format": "uuid",
-            "description": "Absent: the default model."
+            "description": "From `GET /ai/providers`. Absent: the default provider."
+          },
+          "model": {
+            "type": "string",
+            "maxLength": 200,
+            "description": "From `GET /ai/providers/{id}/models`. Absent: the provider's default model."
           }
         },
         "required": [
@@ -6365,7 +6513,7 @@
             ],
             "description": "Whether the query engine accepts the query; `null`: not known."
           },
-          "model": {
+          "provider": {
             "type": "object",
             "properties": {
               "id": {
@@ -6381,6 +6529,9 @@
               "name"
             ],
             "additionalProperties": false
+          },
+          "model": {
+            "type": "string"
           },
           "usage": {
             "type": "object",
@@ -6403,6 +6554,7 @@
           "query",
           "explanation",
           "check",
+          "provider",
           "model",
           "usage"
         ],

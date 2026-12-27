@@ -134,7 +134,7 @@ class Server:
     def use_model(self, api, base_url, model, key):
         _, session = self.call("POST", "/auth/login", {"username": "admin", "password": self.password})
         body = {"name": model[:100], "api": api, "base_url": base_url, "model": model, "needs_key": bool(key), "is_default": True}
-        status, r = self.call("POST", "/admin/ai-models", body, session["token"])
+        status, r = self.call("POST", "/admin/ai-providers", body, session["token"])
         if status != 201:
             raise SystemExit(f"the model was refused: {json.dumps(r)}")
         if key:

@@ -125,31 +125,31 @@ async fn admins_set_models_up() {
 
     // Members and API keys may not.
     for (method, path) in [
-        ("GET", "/admin/ai-models"),
-        ("POST", "/admin/ai-models"),
-        ("POST", "/admin/ai-models/test"),
+        ("GET", "/admin/ai-providers"),
+        ("POST", "/admin/ai-providers"),
+        ("POST", "/admin/ai-providers/test"),
     ] {
         let (s, b) = call(&app, method, path, TOKEN, input.clone()).await;
         assert_eq!(s, StatusCode::FORBIDDEN, "{path}: {b}");
     }
 
-    let (s, created) = call(&app, "POST", "/admin/ai-models", &token, input.clone()).await;
+    let (s, created) = call(&app, "POST", "/admin/ai-providers", &token, input.clone()).await;
     assert_eq!(s, StatusCode::CREATED, "{created}");
     assert_eq!(created["needs_key"], true);
     let id = created["id"].as_str().unwrap().to_owned();
-    let path = format!("/admin/ai-models/{id}");
+    let path = format!("/admin/ai-providers/{id}");
     // There is no shared key to set.
     let mut shared = input.clone();
     shared["api_key"] = json!(KEY);
     let (s, b) = call(&app, "PUT", &path, &token, shared.clone()).await;
     assert_eq!(s, StatusCode::BAD_REQUEST, "{b}");
-    let (s, b) = call(&app, "POST", "/admin/ai-models", &token, input.clone()).await;
+    let (s, b) = call(&app, "POST", "/admin/ai-providers", &token, input.clone()).await;
     assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY);
     assert_eq!(b["error"]["violations"][0]["code"], "duplicate_name");
 
     // Everything wrong is reported at once.
     let bad = json!({ "name": " ", "api": "x", "base_url": "ftp://x", "model": "" });
-    let (s, b) = call(&app, "POST", "/admin/ai-models", &token, bad).await;
+    let (s, b) = call(&app, "POST", "/admin/ai-providers", &token, bad).await;
     assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY);
     assert_eq!(b["error"]["violations"].as_array().unwrap().len(), 3, "{b}");
 
@@ -162,7 +162,14 @@ async fn admins_set_models_up() {
     let mut test = change.clone();
     test["api_key"] = json!(KEY);
     provider.will_say("ready");
-    let (s, b) = call(&app, "POST", "/admin/ai-models/test", &token, test.clone()).await;
+    let (s, b) = call(
+        &app,
+        "POST",
+        "/admin/ai-providers/test",
+        &token,
+        test.clone(),
+    )
+    .await;
     assert_eq!((s, &b["ok"]), (StatusCode::OK, &json!(true)), "{b}");
     let (asked_path, key, body) = provider.requests().remove(0);
     assert_eq!((asked_path.as_str(), key.as_str()), ("/v1/messages", KEY));
@@ -179,7 +186,7 @@ async fn admins_set_models_up() {
     provider.will_say("ready");
     let mut r = app
         .http
-        .post(format!("{}/admin/ai-models/test", app.url))
+        .post(format!("{}/admin/ai-providers/test", app.url))
         .bearer_auth(&token)
         .header("accept", "application/x-ndjson")
         .header("accept-encoding", "gzip")
@@ -215,7 +222,7 @@ async fn admins_set_models_up() {
     call(
         &app,
         "POST",
-        "/admin/ai-models/test",
+        "/admin/ai-providers/test",
         &token,
         change.clone(),
     )
@@ -226,7 +233,7 @@ async fn admins_set_models_up() {
     call(
         &app,
         "POST",
-        "/admin/ai-models/test",
+        "/admin/ai-providers/test",
         &token,
         change.clone(),
     )
@@ -238,7 +245,7 @@ async fn admins_set_models_up() {
     call(
         &app,
         "POST",
-        "/admin/ai-models/test",
+        "/admin/ai-providers/test",
         &token,
         change.clone(),
     )
@@ -248,7 +255,7 @@ async fn admins_set_models_up() {
     // The admin sees the provider's words, without the key.
     let refused = json!({ "error": { "message": format!("invalid key {KEY}") } });
     provider.answers.lock().unwrap().push_back((401, refused));
-    let (_, b) = call(&app, "POST", "/admin/ai-models/test", &token, shared).await;
+    let (_, b) = call(&app, "POST", "/admin/ai-providers/test", &token, shared).await;
     assert_eq!(b["ok"], false);
     let message = b["error"].as_str().unwrap();
     assert!(
@@ -261,7 +268,7 @@ async fn admins_set_models_up() {
     let list = json!({ "data": [{ "id": "models/b" }, { "id": "a" }] });
     provider.answers.lock().unwrap().push_back((200, list));
     let ask = json!({ "api": "anthropic", "base_url": provider.url, "api_key": KEY });
-    let available = "/admin/ai-models/available";
+    let available = "/admin/ai-providers/available";
     let (s, b) = call(&app, "POST", available, &token, ask.clone()).await;
     assert_eq!(
         (s, &b["models"]),
@@ -282,14 +289,14 @@ async fn admins_set_models_up() {
     // One default at a time; the public list shows only names, default first.
     let second = json!({ "name": "Local", "api": "openai", "base_url": "http://localhost:11434/v1/",
                          "model": "qwen", "is_default": true, "needs_key": false });
-    let (s, b) = call(&app, "POST", "/admin/ai-models", &token, second).await;
+    let (s, b) = call(&app, "POST", "/admin/ai-providers", &token, second).await;
     assert_eq!(s, StatusCode::CREATED, "{b}");
     assert_eq!(b["base_url"], "http://localhost:11434/v1");
-    let (_, b) = app.get("/ai/models").await;
-    assert_eq!(b["models"][0]["name"], "Local");
+    let (_, b) = app.get("/ai/providers").await;
+    assert_eq!(b["providers"][0]["name"], "Local");
     assert_eq!(
-        b["models"][1],
-        json!({ "id": id, "name": "Claude", "needs_key": true })
+        b["providers"][1],
+        json!({ "id": id, "name": "Claude", "needs_key": true, "model": "claude-other" })
     );
 
     let (s, _) = call(&app, "DELETE", &path, &token, json!(null)).await;
@@ -322,7 +329,7 @@ async fn ready() -> Option<(App, Provider)> {
     let input = json!({ "name": "Claude", "api": "anthropic", "base_url": provider.url,
                         "model": "claude-test" });
     let token = admin(&app).await;
-    let (s, b) = call(&app, "POST", "/admin/ai-models", &token, input).await;
+    let (s, b) = call(&app, "POST", "/admin/ai-providers", &token, input).await;
     assert_eq!(s, StatusCode::CREATED, "{b}");
     put_key(&app, TOKEN, &provider.url, KEY).await;
     Some((app, provider))
@@ -473,7 +480,7 @@ async fn speaks_the_openai_format() {
     let input = json!({ "name": "Local", "api": "openai", "model": "qwen",
                         "base_url": format!("{}/v1", provider.url) });
     let token = admin(&app).await;
-    let (s, _) = call(&app, "POST", "/admin/ai-models", &token, input).await;
+    let (s, _) = call(&app, "POST", "/admin/ai-providers", &token, input).await;
     assert_eq!(s, StatusCode::CREATED);
     put_key(&app, TOKEN, &format!("{}/v1", provider.url), KEY).await;
     let v = json!({ "choices": [{ "finish_reason": "stop", "message": { "content": "Yes or no." } }],
@@ -499,9 +506,9 @@ async fn everyone_uses_their_own_key() {
     let admin = admin(&app).await;
     let (other_id, other) = somebody_else(&app, &admin).await;
     let ask = json!({ "task": "explain", "query": "ASK {}" });
-    let (_, b) = app.get("/ai/models").await;
-    let model = b["models"][0]["id"].clone();
-    let test = json!({ "model": model });
+    let (_, b) = app.get("/ai/providers").await;
+    let id = b["providers"][0]["id"].clone();
+    let test = json!({ "provider": id });
 
     // Somebody else's key is never used, not even the admin's or for the
     // admin; nothing is sent without one.
@@ -532,7 +539,7 @@ async fn everyone_uses_their_own_key() {
     // Shown by the last characters only.
     let (_, b) = call(&app, "GET", "/ai/keys", TOKEN, json!(null)).await;
     let expected = json!({ "secrets": true, "keys": [{ "base_url": provider.url,
-        "models": [{ "id": model, "name": "Claude" }], "has_key": true, "key_hint": "wxyz" }] });
+        "providers": [{ "id": id, "name": "Claude" }], "has_key": true, "key_hint": "wxyz" }] });
     assert_eq!(b, expected);
     let (s, _) = app.get("/ai/keys").await;
     assert_eq!(s, StatusCode::UNAUTHORIZED);
@@ -586,7 +593,7 @@ async fn everyone_uses_their_own_key() {
 
     // A model that moves to another address does not take the keys along.
     let moved = Provider::start().await;
-    let path = format!("/admin/ai-models/{}", model.as_str().unwrap());
+    let path = format!("/admin/ai-providers/{}", id.as_str().unwrap());
     let mut input = json!({ "name": "Claude", "api": "anthropic", "base_url": moved.url,
                             "model": "claude-test" });
     let (s, _) = call(&app, "PUT", &path, &admin, input.clone()).await;
@@ -601,7 +608,7 @@ async fn everyone_uses_their_own_key() {
         (&json!(moved.url), &json!(false))
     );
     assert_eq!(
-        (&b["keys"][1]["models"], &b["keys"][1]["has_key"]),
+        (&b["keys"][1]["providers"], &b["keys"][1]["has_key"]),
         (&json!([]), &json!(true))
     );
     let gone = format!("/ai/keys?base_url={}", provider.url);
@@ -641,4 +648,68 @@ async fn everyone_uses_their_own_key() {
         .await
         .unwrap();
     assert_eq!(left, 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn users_choose_the_model() {
+    let Some((app, provider)) = ready().await else {
+        return;
+    };
+    let admin = admin(&app).await;
+    let (_, other) = somebody_else(&app, &admin).await;
+    let (_, b) = app.get("/ai/providers").await;
+    let id = b["providers"][0]["id"].as_str().unwrap().to_owned();
+    let models = format!("/ai/providers/{id}/models");
+    let ask = |model: &str| json!({ "task": "explain", "query": "ASK {}", "provider": id, "model": model });
+
+    // What the provider offers for the user's own key.
+    let list = json!({ "data": [{ "id": "claude-test" }, { "id": "claude-big" }] });
+    provider.answers.lock().unwrap().push_back((200, list));
+    let (s, b) = call(&app, "GET", &models, TOKEN, json!(null)).await;
+    let expected = json!({ "models": ["claude-big", "claude-test"], "default": "claude-test" });
+    assert_eq!((s, b), (StatusCode::OK, expected));
+    let (path, key, _) = provider.requests().remove(0);
+    assert_eq!((path.as_str(), key.as_str()), ("/v1/models", KEY));
+    let (s, _) = app.get(&models).await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED);
+    let (s, b) = call(&app, "GET", &models, &other, json!(null)).await;
+    assert_eq!(
+        (s, &b["error"]["code"]),
+        (StatusCode::FORBIDDEN, &json!("ai_key_required"))
+    );
+    let refused = json!({ "error": { "message": "organization 123" } });
+    provider.answers.lock().unwrap().push_back((401, refused));
+    let (s, b) = call(&app, "GET", &models, TOKEN, json!(null)).await;
+    assert_eq!(s, StatusCode::BAD_GATEWAY);
+    assert!(!b.to_string().contains("organization"), "{b}");
+    provider.requests();
+
+    provider.will_say("ok");
+    let (s, b) = app.post("/ai/sparql", ask("claude-big")).await;
+    assert_eq!(
+        (s, &b["model"]),
+        (StatusCode::OK, &json!("claude-big")),
+        "{b}"
+    );
+    assert_eq!(provider.requests().remove(0).2["model"], "claude-big");
+
+    // An admin can narrow the choice; the default model always belongs to it.
+    let mut input = json!({ "name": "Claude", "api": "anthropic", "base_url": provider.url,
+                            "model": "claude-test", "models": ["claude-small ", "", "claude-test"] });
+    let path = format!("/admin/ai-providers/{id}");
+    let (s, b) = call(&app, "PUT", &path, &admin, input.clone()).await;
+    let listed = json!(["claude-test", "claude-small"]);
+    assert_eq!((s, &b["models"]), (StatusCode::OK, &listed), "{b}");
+    let (_, b) = call(&app, "GET", &models, TOKEN, json!(null)).await;
+    assert_eq!(b["models"], listed);
+    let (s, _) = app.post("/ai/sparql", ask("claude-big")).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    assert!(provider.requests().is_empty());
+    provider.will_say("ok");
+    let (s, _) = app.post("/ai/sparql", ask("claude-small")).await;
+    assert_eq!(s, StatusCode::OK);
+    input["models"] = json!(["x".repeat(201)]);
+    let (s, b) = call(&app, "PUT", &path, &admin, input).await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(b["error"]["violations"][0]["path"], "models");
 }
