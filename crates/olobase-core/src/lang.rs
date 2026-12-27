@@ -143,6 +143,53 @@ pub fn normalize(text: &str, lang: &LangTag) -> String {
     out.nfc().collect()
 }
 
+/// A normalized text without accents, for accent-free search: `güvenç` →
+/// `guvenc`, `ılgın` → `ilgin`, `straße` → `strasse`. Two texts that differ
+/// only in accents fold to the same. Marks that are part of a letter outside
+/// the Latin and Greek scripts are kept (`й`, `が`, Indic vowel signs).
+///
+/// ```
+/// use olobase_core::lang::fold_accents;
+/// assert_eq!(fold_accents("güvenç"), "guvenc");
+/// assert_eq!(fold_accents("йод"), "йод");
+/// ```
+pub fn fold_accents(norm: &str) -> String {
+    use unicode_normalization::UnicodeNormalization;
+
+    let mut out = String::with_capacity(norm.len());
+    // Whether marks after the current base letter are dropped.
+    let mut drop_marks = false;
+    for c in norm.nfd() {
+        if matches!(c, '\u{300}'..='\u{36f}') {
+            if !drop_marks {
+                out.push(c);
+            }
+            continue;
+        }
+        // Latin up to IPA, Greek, and their extended blocks.
+        drop_marks =
+            matches!(c, '\0'..='\u{24f}' | '\u{370}'..='\u{3ff}' | '\u{1e00}'..='\u{1fff}');
+        match c {
+            'ı' => out.push('i'),
+            'ß' => out.push_str("ss"),
+            'æ' => out.push_str("ae"),
+            'œ' => out.push_str("oe"),
+            'ø' => out.push('o'),
+            'đ' => out.push('d'),
+            'ł' => out.push('l'),
+            'þ' => out.push_str("th"),
+            _ => out.push(c),
+        }
+    }
+    out.nfc().collect()
+}
+
+/// Whether a character belongs to a word: letters, digits, and the marks
+/// that belong to letters (so that `हिन्दी` is one word).
+pub fn is_word_char(c: char) -> bool {
+    c.is_alphanumeric() || unicode_normalization::char::is_combining_mark(c)
+}
+
 // ---------------------------------------------------------------------------
 // Fallback
 // ---------------------------------------------------------------------------

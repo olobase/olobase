@@ -11,7 +11,7 @@
 //! `aliases` arrays of `{lang, text, norm}`, `values` of
 //! `{property, lang?, text, norm}`.
 
-use olobase_core::lang::normalize;
+use olobase_core::lang::{fold_accents, normalize};
 use olobase_core::{EntityId, LangTag};
 use serde_json::Value;
 
@@ -56,12 +56,22 @@ pub fn rank_of(norm: &str, queries: &[String]) -> Option<u8> {
         .min()
 }
 
+/// [`rank_of`] for a query and term compared without accents
+/// ([`fold_accents`]), for engines that search that way. Only asked if the
+/// term does not match as spelled.
+fn folded_rank(norm: &str, folded: Option<&[String]>) -> Option<u8> {
+    rank_of(&fold_accents(norm), folded?)
+}
+
 /// Where the engine says it matched: field rank (0 label, 1 alias) and the
 /// index in that array.
 pub type Hint = (u8, usize);
 
 /// The group of an engine-only (typo) match.
 pub const TYPO: u8 = 7;
+
+/// Added to the field rank of a match that ignores accents.
+const ACCENTS: u8 = 3;
 
 /// (match type, array, field rank, group offset): values rank after labels
 /// and aliases.
@@ -85,10 +95,13 @@ fn term_match(doc: &Value, list: &str, field: &str, i: usize) -> Option<Match> {
 
 /// The best label, alias or value of a candidate: `(group, field rank,
 /// length, match)`. For a typo match (labels and aliases only): the
-/// engine's hint, else the term closest to a query.
+/// engine's hint, else the term closest to a query. With `folded` (the
+/// queries without accents) a term may also match without its accents: same
+/// groups, after the terms that match as spelled.
 pub fn best_match(
     doc: &Value,
     queries: &[String],
+    folded: Option<&[String]>,
     hint: Option<Hint>,
 ) -> Option<(u8, u8, usize, Match)> {
     let mut best: Option<(u8, u8, usize, Match)> = None;
@@ -99,7 +112,9 @@ pub fn best_match(
             let (Some(text), Some(norm)) = (t["text"].as_str(), t["norm"].as_str()) else {
                 continue;
             };
-            if let Some(rank) = rank_of(norm, queries) {
+            let spelled = rank_of(norm, queries).map(|r| (r, field_rank));
+            let accents = || folded_rank(norm, folded).map(|r| (r, field_rank + ACCENTS));
+            if let Some((rank, field_rank)) = spelled.or_else(accents) {
                 let key = (rank + offset, field_rank, text.chars().count());
                 if best.as_ref().is_none_or(|b| key < (b.0, b.1, b.2)) {
                     best = term_match(doc, list, field, i).map(|m| (key.0, key.1, key.2, m));
@@ -184,13 +199,14 @@ pub fn local_facets(q: &SearchQuery, docs: &[&Value]) -> FacetCounts {
 pub fn order<'a>(
     candidates: impl IntoIterator<Item = (EntityId, &'a Value, Option<Hint>)>,
     queries: &[String],
+    folded: Option<&[String]>,
     searchable: bool,
     offset: i64,
     limit: i64,
 ) -> Vec<SearchHit> {
     let mut ranked: Vec<(u8, u8, usize, usize, SearchHit)> = Vec::new();
     for (order, (id, doc, hint)) in candidates.into_iter().enumerate() {
-        let Some((rank, field_rank, len, matched)) = best_match(doc, queries, hint) else {
+        let Some((rank, field_rank, len, matched)) = best_match(doc, queries, folded, hint) else {
             continue;
         };
         if rank == TYPO && !searchable {
@@ -234,13 +250,25 @@ mod tests {
                 { "lang": "en", "text": "Constantinople", "norm": "constantinople" }
             ],
         });
-        let (rank, fr, _, m) = best_match(&doc, &q("constantin"), None).unwrap();
+        let (rank, fr, _, m) = best_match(&doc, &q("constantin"), None, None).unwrap();
         assert_eq!((rank, fr, m.text.as_str()), (2, 1, "Constantinople"));
         // A typo: the closest term without a hint, the hinted one with it.
-        let (rank, _, _, m) = best_match(&doc, &q("constantinopel"), None).unwrap();
+        let (rank, _, _, m) = best_match(&doc, &q("constantinopel"), None, None).unwrap();
         assert_eq!((rank, m.text.as_str()), (TYPO, "Constantinople"));
-        let (_, _, _, m) = best_match(&doc, &q("constantinopel"), Some((1, 0))).unwrap();
+        let (_, _, _, m) = best_match(&doc, &q("constantinopel"), None, Some((1, 0))).unwrap();
         assert_eq!(m.text, "Old Town");
+    }
+
+    #[test]
+    fn accents() {
+        let doc = |t: &str| json!({ "labels": [{ "lang": "tr", "text": t, "norm": t }] });
+        let rank = |t: &str, q: &str| {
+            let folded = [fold_accents(q)];
+            best_match(&doc(t), &[q.to_owned()], Some(&folded), None).map(|m| (m.0, m.1))
+        };
+        assert_eq!(rank("güvenç", "güvenç"), Some((1, 0)));
+        assert_eq!(rank("guvenc", "güvenç"), Some((1, ACCENTS)));
+        assert_eq!(rank("güvenç ailesi", "guvenc"), Some((2, ACCENTS)));
     }
 
     #[test]
@@ -254,13 +282,15 @@ mod tests {
             .map(|s| s.parse().unwrap())
             .collect();
         let cands = || vec![(ids[0], &a, None), (ids[1], &b, None), (ids[2], &c, None)];
-        let page = order(cands(), &q("istanbul"), true, 0, 10);
+        let page = order(cands(), &q("istanbul"), None, true, 0, 10);
         let got: Vec<String> = page.iter().map(|h| h.id.to_string()).collect();
         assert_eq!(got, ["E2", "E1", "E3"]);
         // Not searchable: only real matches.
-        assert_eq!(order(cands(), &q("istanbul"), false, 0, 10).len(), 2);
+        assert_eq!(order(cands(), &q("istanbul"), None, false, 0, 10).len(), 2);
         assert_eq!(
-            order(cands(), &q("istanbul"), true, 1, 1)[0].id.to_string(),
+            order(cands(), &q("istanbul"), None, true, 1, 1)[0]
+                .id
+                .to_string(),
             "E1"
         );
     }

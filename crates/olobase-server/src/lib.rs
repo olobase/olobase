@@ -19,6 +19,7 @@ pub mod oidc;
 pub mod opensearch;
 pub mod proxy;
 pub mod qlever;
+pub mod qlever_search;
 pub mod rank;
 pub mod search;
 pub mod search_sync;
@@ -66,7 +67,7 @@ pub struct AppState {
     pub qlever: Option<Qlever>,
     /// `GET /search`: the configured engine.
     pub search: Arc<dyn search::SearchIndex>,
-    /// `postgres`, `meilisearch` or `opensearch`, and the search worker's consumer name.
+    /// `postgres`, `meilisearch`, `opensearch` or `qlever`, and the search worker's consumer name.
     pub search_engine: (&'static str, Option<String>),
     /// OpenID Connect sign-in providers, managed by the admin.
     pub oidc: Arc<oidc::Oidc>,
@@ -162,6 +163,10 @@ pub fn search_engine_for(
         SearchConfig::OpenSearch { url, key, index } => {
             let o = Arc::new(opensearch::OpenSearch::new(url, key.as_deref(), index));
             (o.clone(), Some(o))
+        }
+        SearchConfig::Qlever { url, key, index } => {
+            let q = Arc::new(qlever_search::QleverSearch::new(url, key, index));
+            (q.clone(), Some(q))
         }
     }
 }

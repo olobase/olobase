@@ -36,6 +36,9 @@ impl Drop for App {
                 let basic = basic.map(|(u, p)| (u.to_owned(), p.to_owned()));
                 delete_index(format!("{url}/{index}"), None, basic);
             }
+            SearchConfig::Qlever { url, key, index } => {
+                drop_qlever_index(url.clone(), key.clone(), index.clone());
+            }
             SearchConfig::Postgres => {}
         }
     }
@@ -59,6 +62,19 @@ pub fn delete_index(url: String, bearer: Option<String>, basic: Option<(String, 
             }
             let _ = r.send().await;
         });
+    })
+    .join();
+}
+
+/// [`delete_index`] for QLever, whose index is a set of triples.
+pub fn drop_qlever_index(url: String, key: String, index: String) {
+    use olobase_server::{qlever_search::QleverSearch, search::SearchIndexer};
+    let _ = std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let _ = rt.block_on(QleverSearch::new(&url, &key, &index).drop_index());
     })
     .join();
 }
@@ -178,6 +194,25 @@ pub async fn app_opensearch() -> Option<App> {
     };
     let key = std::env::var("TEST_OPENSEARCH_KEY").ok();
     app_config(true, move |name| SearchConfig::OpenSearch {
+        url,
+        key,
+        index: name.to_owned(),
+    })
+    .await
+}
+
+/// QLever as the search engine, from `TEST_QLEVER_SEARCH_URL` and
+/// `TEST_QLEVER_SEARCH_KEY` (access token), with an index of the test's own;
+/// `None` without them. Use an instance made for tests.
+pub async fn app_qlever_search() -> Option<App> {
+    let (Ok(url), Ok(key)) = (
+        std::env::var("TEST_QLEVER_SEARCH_URL"),
+        std::env::var("TEST_QLEVER_SEARCH_KEY"),
+    ) else {
+        eprintln!("TEST_QLEVER_SEARCH_URL / _KEY not set; skipping");
+        return None;
+    };
+    app_config(true, move |name| SearchConfig::Qlever {
         url,
         key,
         index: name.to_owned(),

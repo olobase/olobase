@@ -257,7 +257,8 @@ impl SearchIndex for Meili {
                 let id = h["id"].as_str()?.parse::<EntityId>().ok()?;
                 Some((id, h, hint(h)))
             });
-            let hits = crate::rank::order(candidates, &queries, searchable, q.offset, q.limit);
+            let hits =
+                crate::rank::order(candidates, &queries, None, searchable, q.offset, q.limit);
             let (total, facets) = if searchable {
                 let total = res["estimatedTotalHits"].as_u64().map(|value| Total {
                     value,
@@ -270,7 +271,7 @@ impl SearchIndex for Meili {
                 let real: Vec<&Value> = found
                     .iter()
                     .filter(|h| {
-                        crate::rank::best_match(h, &queries, None)
+                        crate::rank::best_match(h, &queries, None, None)
                             .is_some_and(|m| m.0 < crate::rank::TYPO)
                     })
                     .collect();

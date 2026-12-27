@@ -4,12 +4,14 @@
 //! engine: `postgres::…` needs `TEST_DATABASE_URL` (see `common`),
 //! `meilisearch::…` also `TEST_MEILI_URL` (and `TEST_MEILI_KEY`),
 //! `opensearch::…` also `TEST_OPENSEARCH_URL` (and `TEST_OPENSEARCH_KEY`,
-//! `user:password`); tests without their variables are skipped.
+//! `user:password`), `qlever::…` also `TEST_QLEVER_SEARCH_URL` and
+//! `TEST_QLEVER_SEARCH_KEY`; tests without their variables are skipped.
 //!
 //! Shared: word and word-prefix matches, the ranking groups, language-aware
 //! case, exact ID / key matches first, filters, pages, following edits and
 //! deletions. Not shared: matches inside a word (`0%` in `100%`: PostgreSQL
-//! and OpenSearch), typos (Meilisearch and OpenSearch).
+//! and OpenSearch), typos (Meilisearch and OpenSearch), accents
+//! ignored (QLever).
 
 mod common;
 
@@ -20,7 +22,8 @@ use olobase_server::config::SearchConfig;
 use reqwest::StatusCode;
 use serde_json::{Value, json};
 
-/// The suite once per engine: `postgres::name`, `meilisearch::name`, `opensearch::name`.
+/// The suite once per engine: `postgres::name`, `meilisearch::name`, `opensearch::name`,
+/// `qlever::name`.
 macro_rules! conformance {
     ($($name:ident),* $(,)?) => {
         mod postgres {
@@ -48,6 +51,16 @@ macro_rules! conformance {
                 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
                 async fn $name() {
                     if let Some(app) = super::app_opensearch().await {
+                        super::$name(app).await;
+                    }
+                }
+            )*
+        }
+        mod qlever {
+            $(
+                #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+                async fn $name() {
+                    if let Some(app) = super::app_qlever_search().await {
                         super::$name(app).await;
                     }
                 }
@@ -557,4 +570,38 @@ async fn meilisearch_tolerates_typos() {
     if let Some(app) = app_meili().await {
         tolerates_typos(app).await;
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn qlever_index_commands() {
+    if let Some(app) = app_qlever_search().await {
+        index_commands(app).await;
+    }
+}
+
+/// Accents may be left out or added; the exact spelling comes first. Words
+/// match in any order; quotes and backslashes are literal.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn qlever_ignores_accents() {
+    let Some(app) = app_qlever_search().await else {
+        return;
+    };
+    let plain = create(&app, json!({"kind":"item","labels":{"en":"Guvenc"}})).await;
+    let accents = create(&app, json!({"kind":"item","labels":{"tr":"Güvenç"}})).await;
+    let longer = create(&app, json!({"kind":"item","labels":{"tr":"Güvenç Ailesi"}})).await;
+    let street = create(&app, json!({"kind":"item","labels":{"de":"Große Straße"}})).await;
+    let hindi = create(&app, json!({"kind":"item","labels":{"hi":"हिन्दी भाषा"}})).await;
+    let quote = create(
+        &app,
+        json!({"kind":"item","labels":{"en":"a \"b\\c\" d> . }"}}),
+    )
+    .await;
+    settle(&app).await;
+    let q = async |q: &str| ids(&search(&app, q).await);
+    assert_eq!(q("q=guvenc").await, [&*plain, &*accents, &*longer]);
+    assert_eq!(q("q=güvenç&lang=tr").await, [&*accents, &*plain, &*longer]);
+    assert_eq!(q("q=ailesi guv").await, [&*longer]);
+    assert_eq!(q("q=strasse").await, [&*street]);
+    assert_eq!(q("q=हिन्दी").await, [&*hindi]);
+    assert_eq!(q("q=%22b%5Cc%22").await, [&*quote]);
 }
