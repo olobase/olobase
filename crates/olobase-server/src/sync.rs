@@ -5,7 +5,7 @@
 //! worker and exactly one of them works at a time. A pass reads the next
 //! change rows, rebuilds the named graph of every changed entity from its
 //! *current* document, sends the graphs as SPARQL Update requests
-//! (`DROP SILENT GRAPH` + `INSERT DATA`, atomic per request) and only then
+//! (one `DELETE` of the old graphs + one `INSERT DATA`, atomic per request) and only then
 //! advances `last_seq` in the same transaction. Replaying a row is harmless,
 //! so a crash anywhere in between costs only repeated work.
 
@@ -28,7 +28,7 @@ pub const CONSUMER: &str = "qlever";
 /// `change_log` rows per pass.
 const BATCH_ROWS: i64 = 1000;
 /// Entities per SPARQL Update request.
-const GRAPHS_PER_REQUEST: usize = 200;
+const GRAPHS_PER_REQUEST: usize = 1000;
 /// Poll interval when no notification arrives (safety net).
 const IDLE_POLL: Duration = Duration::from_secs(10);
 
@@ -217,26 +217,36 @@ pub(crate) async fn load_entities(
 }
 
 /// One SPARQL Update request replacing the graph of every id. An id without
-/// a stored entity (deleted) only has its graph dropped.
+/// a stored entity (deleted) only has its graph emptied. Two operations for
+/// the whole batch, not a pair per entity: QLever's cost is per operation,
+/// so that would be many times slower.
 pub fn build_update(
     ids: &[String],
     entities: &HashMap<String, Entity>,
     ctx: &RdfContext,
 ) -> String {
-    let mut ops = Vec::with_capacity(ids.len() * 2);
+    let mut graphs = String::new();
+    let mut inserts = String::new();
     for id in ids {
         let Ok(eid) = id.parse::<EntityId>() else {
             tracing::warn!(id, "sync: skipping malformed entity id in change_log");
             continue;
         };
         let graph = ctx.ns.entity_iri(eid);
-        ops.push(format!("DROP SILENT GRAPH <{graph}>"));
+        graphs.push_str(&format!(" <{graph}>"));
         if let Some(entity) = entities.get(id) {
             let triples = to_ntriples(&entity_triples(entity, ctx));
-            ops.push(format!("INSERT DATA {{ GRAPH <{graph}> {{\n{triples}}} }}"));
+            inserts.push_str(&format!("GRAPH <{graph}> {{\n{triples}}}\n"));
         }
     }
-    ops.join(" ;\n")
+    let mut update = format!(
+        "DELETE {{ GRAPH ?g {{ ?s ?p ?o }} }} \
+         WHERE {{ VALUES ?g {{{graphs} }} GRAPH ?g {{ ?s ?p ?o }} }}"
+    );
+    if !inserts.is_empty() {
+        update.push_str(&format!(" ;\nINSERT DATA {{\n{inserts}}}"));
+    }
+    update
 }
 
 /// Sets the consumer's position, e.g. `0` to replay everything into an empty
@@ -310,4 +320,39 @@ pub async fn lag_of(pool: &PgPool, consumer: &str) -> Result<Option<i64>, sqlx::
     .fetch_optional(pool)
     .await?;
     Ok(row.map(|(n,)| n.max(0)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn one_delete_and_one_insert_per_batch() {
+        let doc = serde_json::from_value(serde_json::json!({"kind":"item","labels":{"en":"a"}}));
+        let id: EntityId = "E1".parse().unwrap();
+        let entities = HashMap::from([(
+            "E1".to_owned(),
+            Entity {
+                id,
+                rev: 1,
+                doc: doc.unwrap(),
+            },
+        )]);
+        let ctx = RdfContext::new("https://x.example");
+        let ids = ["E1".to_owned(), "E2".to_owned()];
+        let u = build_update(&ids, &entities, &ctx);
+        assert!(
+            u.contains("VALUES ?g { <https://x.example/entity/E1> <https://x.example/entity/E2> }")
+        );
+        assert_eq!(
+            (
+                u.matches("DELETE").count(),
+                u.matches("INSERT DATA").count()
+            ),
+            (1, 1)
+        );
+        // E2 is gone: emptied, nothing inserted.
+        assert_eq!(u.matches("GRAPH <").count(), 1);
+        assert!(!build_update(&ids[1..], &entities, &ctx).contains("INSERT"));
+    }
 }
