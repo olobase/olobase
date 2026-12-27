@@ -16,6 +16,9 @@ pub enum ApiError {
     /// 503: an optional backend (QLever) is not configured or not reachable.
     #[error("{0}")]
     Unavailable(String),
+    /// 503: PostgreSQL search was stopped at `OLOBASE_SEARCH_TIMEOUT`.
+    #[error("the search took too long and was stopped; try a longer or less common word")]
+    SearchTimeout,
     #[error("authentication required")]
     Unauthorized,
     #[error("invalid credentials")]
@@ -157,6 +160,10 @@ impl IntoResponse for ApiError {
             ApiError::Unavailable(_) => (
                 StatusCode::SERVICE_UNAVAILABLE,
                 json!({ "code": "unavailable", "message": message }),
+            ),
+            ApiError::SearchTimeout => (
+                StatusCode::SERVICE_UNAVAILABLE,
+                json!({ "code": "search_timeout", "message": message }),
             ),
             ApiError::Unauthorized => (
                 StatusCode::UNAUTHORIZED,

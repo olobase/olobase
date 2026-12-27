@@ -22,6 +22,7 @@
 //! | `OLOBASE_SEARCH_URL`  | (required for an engine) | Engine address, e.g. `https://opensearch:9200`, `http://qlever-search:7019` |
 //! | `OLOBASE_SEARCH_KEY`  | (unset)                 | OpenSearch: `user:password`; QLever: access token |
 //! | `OLOBASE_SEARCH_INDEX`| `olobase`               | Index name: lower-case letters, digits, `-` and `_` |
+//! | `OLOBASE_SEARCH_TIMEOUT` | `10`                 | Seconds one search in PostgreSQL may take (1 to 3600) |
 
 use std::collections::BTreeSet;
 
@@ -58,6 +59,8 @@ pub struct Config {
     pub secret_key: Option<String>,
     /// The search engine.
     pub search: SearchConfig,
+    /// How long one search in PostgreSQL may take.
+    pub search_timeout_secs: u64,
 }
 
 /// Where `GET /search` looks (user guide: operations/search).
@@ -355,6 +358,13 @@ impl Config {
                         message: "expected a positive number of seconds".into(),
                     })?,
             },
+            search_timeout_secs: number_var(
+                var("OLOBASE_SEARCH_TIMEOUT"),
+                "OLOBASE_SEARCH_TIMEOUT",
+                10,
+                1..=3600,
+                "expected seconds, between 1 and 3600",
+            )?,
             ai_hourly: number_var(
                 var("OLOBASE_AI_HOURLY"),
                 "OLOBASE_AI_HOURLY",

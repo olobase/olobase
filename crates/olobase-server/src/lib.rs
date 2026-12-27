@@ -144,19 +144,28 @@ pub fn search_engine(
     Arc<dyn search::SearchIndex>,
     Option<Arc<dyn search::SearchIndexer>>,
 ) {
-    search_engine_for(pool, &config.search)
+    let timeout = Duration::from_secs(config.search_timeout_secs);
+    search_engine_for(pool, &config.search, timeout)
 }
 
-/// [`search_engine`] from the search settings alone.
+/// [`search_engine`] from the search settings alone; `timeout` is for
+/// PostgreSQL search.
 pub fn search_engine_for(
     pool: &PgPool,
     search: &SearchConfig,
+    timeout: Duration,
 ) -> (
     Arc<dyn search::SearchIndex>,
     Option<Arc<dyn search::SearchIndexer>>,
 ) {
     match search {
-        SearchConfig::Postgres => (Arc::new(search::PgSearch { pool: pool.clone() }), None),
+        SearchConfig::Postgres => (
+            Arc::new(search::PgSearch {
+                pool: pool.clone(),
+                timeout,
+            }),
+            None,
+        ),
         SearchConfig::OpenSearch { url, key, index } => {
             let o = Arc::new(opensearch::OpenSearch::new(url, key.as_deref(), index));
             (o.clone(), Some(o))

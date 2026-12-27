@@ -2283,7 +2283,11 @@ async fn search(
     };
     let found = crate::search::search(&state.pool, state.search.as_ref(), query()?).await?;
     let suggestion = if found.hits.is_empty() && offset == 0 {
-        crate::suggest::suggest(&state.pool, state.search.as_ref(), &query()?).await?
+        match crate::suggest::suggest(&state.pool, state.search.as_ref(), &query()?).await {
+            // Only an extra: the search itself has succeeded.
+            Err(ApiError::SearchTimeout) => None,
+            other => other?,
+        }
     } else {
         None
     };

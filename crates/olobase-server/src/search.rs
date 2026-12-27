@@ -15,11 +15,12 @@
 
 use std::future::Future;
 use std::pin::Pin;
+use std::time::{Duration, Instant};
 
 use olobase_core::lang::{fold_accents, normalize};
 use olobase_core::{EntityId, EntityKind, LangTag, SearchDoc};
 use serde::Serialize;
-use sqlx::PgPool;
+use sqlx::{PgConnection, PgPool};
 
 use crate::error::ApiError;
 
@@ -336,11 +337,13 @@ fn type_ids(q: &SearchQuery) -> Vec<String> {
 /// Search in PostgreSQL.
 pub struct PgSearch {
     pub pool: PgPool,
+    /// How long one search may take.
+    pub timeout: Duration,
 }
 
 impl SearchIndex for PgSearch {
     fn search<'a>(&'a self, q: &'a SearchQuery) -> BoxFuture<'a, Result<SearchResults, ApiError>> {
-        Box::pin(pg_search(&self.pool, q))
+        Box::pin(pg_search(&self.pool, self.timeout, q))
     }
 }
 
@@ -350,7 +353,14 @@ impl SearchIndex for PgSearch {
 /// Accents do not matter, but within a group texts that match as spelled come
 /// first. Then labels before aliases, shorter texts, the entity ID. Each
 /// entity appears once, with its best match (the same order as [`crate::rank`]).
-async fn pg_search(pool: &PgPool, q: &SearchQuery) -> Result<SearchResults, ApiError> {
+///
+/// All queries together may take `timeout`; then PostgreSQL stops the running
+/// one. Without a limit it would go on after the client has given up.
+async fn pg_search(
+    pool: &PgPool,
+    timeout: Duration,
+    q: &SearchQuery,
+) -> Result<SearchResults, ApiError> {
     let text = q.text.trim();
     if text.is_empty() {
         return Ok(SearchResults {
@@ -426,6 +436,9 @@ async fn pg_search(pool: &PgPool, q: &SearchQuery) -> Result<SearchResults, ApiE
         };
     }
     type Row = (String, String, Option<String>, String, Option<String>);
+    let mut tx = pool.begin().await?;
+    let deadline = Instant::now() + timeout;
+    limit_statement(&mut tx, deadline).await?;
     let rows: Vec<Row> = sqlx::query_as(concat!(
         best!(),
         "SELECT id, field, lang, text, property FROM best
@@ -442,8 +455,9 @@ async fn pg_search(pool: &PgPool, q: &SearchQuery) -> Result<SearchResults, ApiE
     .bind(&fold_patterns)
     .bind(q.limit)
     .bind(q.offset)
-    .fetch_all(pool)
-    .await?;
+    .fetch_all(&mut *tx)
+    .await
+    .map_err(timed_out)?;
     let hits = rows
         .into_iter()
         .filter_map(|(id, field, lang, text, property)| {
@@ -457,6 +471,7 @@ async fn pg_search(pool: &PgPool, q: &SearchQuery) -> Result<SearchResults, ApiE
         })
         .collect();
 
+    limit_statement(&mut tx, deadline).await?;
     let (total,): (i64,) = sqlx::query_as(concat!(best!(), "SELECT count(*) FROM best"))
         .bind(&exclude)
         .bind(kind)
@@ -466,11 +481,13 @@ async fn pg_search(pool: &PgPool, q: &SearchQuery) -> Result<SearchResults, ApiE
         .bind(&patterns)
         .bind(&folds)
         .bind(&fold_patterns)
-        .fetch_one(pool)
-        .await?;
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(timed_out)?;
 
     let mut facets = FacetCounts::default();
     if q.facets.contains(&Facet::Kind) {
+        limit_statement(&mut tx, deadline).await?;
         let rows: Vec<(String, i64)> = sqlx::query_as(concat!(
             best!(),
             "SELECT e.kind, count(*) FROM best b JOIN entity e ON e.id = b.id GROUP BY e.kind"
@@ -483,14 +500,16 @@ async fn pg_search(pool: &PgPool, q: &SearchQuery) -> Result<SearchResults, ApiE
         .bind(&patterns)
         .bind(&folds)
         .bind(&fold_patterns)
-        .fetch_all(pool)
-        .await?;
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(timed_out)?;
         facets.kind = Some(top(rows.into_iter().map(|(k, n)| (k, n as u64)).collect()));
     }
     if q.facets.contains(&Facet::Type) {
         let rows: Vec<(String, i64)> = match q.type_property.as_deref() {
             None => Vec::new(),
             Some(tp) => {
+                limit_statement(&mut tx, deadline).await?;
                 sqlx::query_as(concat!(
                     best!(),
                     "SELECT t, count(*) FROM best b JOIN entity e ON e.id = b.id,
@@ -509,12 +528,14 @@ async fn pg_search(pool: &PgPool, q: &SearchQuery) -> Result<SearchResults, ApiE
                 .bind(&fold_patterns)
                 .bind(tp)
                 .bind(FACET_SIZE as i64)
-                .fetch_all(pool)
-                .await?
+                .fetch_all(&mut *tx)
+                .await
+                .map_err(timed_out)?
             }
         };
         facets.types = Some(top(rows.into_iter().map(|(t, n)| (t, n as u64)).collect()));
     }
+    tx.commit().await?;
     Ok(SearchResults {
         hits,
         total: Some(Total {
@@ -523,6 +544,31 @@ async fn pg_search(pool: &PgPool, q: &SearchQuery) -> Result<SearchResults, ApiE
         }),
         facets,
     })
+}
+
+/// Lets the transaction's next statement run until `deadline`.
+async fn limit_statement(tx: &mut PgConnection, deadline: Instant) -> Result<(), ApiError> {
+    // 0 would mean no limit.
+    let ms = deadline
+        .saturating_duration_since(Instant::now())
+        .as_millis();
+    if ms == 0 {
+        return Err(ApiError::SearchTimeout);
+    }
+    sqlx::query("SELECT set_config('statement_timeout', $1, true)")
+        .bind(ms.to_string())
+        .execute(tx)
+        .await?;
+    Ok(())
+}
+
+/// PostgreSQL reports a statement stopped by `statement_timeout` as
+/// `query_canceled`.
+fn timed_out(e: sqlx::Error) -> ApiError {
+    match e.as_database_error().and_then(|e| e.code()) {
+        Some(code) if code == "57014" => ApiError::SearchTimeout,
+        _ => e.into(),
+    }
 }
 
 /// The `LIKE` pattern for texts that contain `s`, with `%`, `_` and `\` in it

@@ -488,7 +488,8 @@ async fn index_commands(app: App) {
     }
     settle(&app).await;
     let pool = sqlx::PgPool::connect(&app.db_url).await.unwrap();
-    let (_, indexer) = olobase_server::search_engine_for(&pool, &app.search);
+    let (_, indexer) =
+        olobase_server::search_engine_for(&pool, &app.search, Duration::from_secs(30));
     let indexer = indexer.expect("an external engine");
     let indexer = indexer.as_ref();
 
@@ -798,4 +799,69 @@ async fn postgres_has_no_completions() {
         let (s, b) = app.get("/search/complete?q=hum").await;
         assert_eq!((s, b), (StatusCode::OK, json!({ "completions": [] })));
     }
+}
+
+/// PostgreSQL stops a search that takes too long, and the connection can be
+/// used again. A lock on `term` stands in for a slow query.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn postgres_search_is_stopped_at_its_time_limit() {
+    use axum::response::IntoResponse;
+    use olobase_server::search::{PgSearch, SearchIndex, SearchQuery};
+
+    let Some(app) = app().await else { return };
+    app.post(
+        "/entities",
+        json!({ "kind": "item", "labels": { "en": "Smyrna" } }),
+    )
+    .await;
+    // One connection: the second search gets the one the first was stopped on.
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(1)
+        .connect(&app.db_url)
+        .await
+        .unwrap();
+    let engine = PgSearch {
+        pool: pool.clone(),
+        timeout: Duration::from_millis(500),
+    };
+    let query = SearchQuery {
+        text: "smyrna".into(),
+        kind: None,
+        langs: vec!["en".parse().unwrap()],
+        limit: 10,
+        offset: 0,
+        types: None,
+        exclude: Vec::new(),
+        type_property: None,
+        facets: Vec::new(),
+    };
+
+    let other = sqlx::PgPool::connect(&app.db_url).await.unwrap();
+    let mut lock = other.begin().await.unwrap();
+    sqlx::query("LOCK TABLE term IN ACCESS EXCLUSIVE MODE")
+        .execute(&mut *lock)
+        .await
+        .unwrap();
+    let start = Instant::now();
+    let Err(err) = engine.search(&query).await else {
+        panic!("the search must be stopped");
+    };
+    assert!(start.elapsed() < Duration::from_secs(5));
+    let res = err.into_response();
+    assert_eq!(res.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let body = axum::body::to_bytes(res.into_body(), 10_000).await.unwrap();
+    let body: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(body["error"]["code"], "search_timeout");
+    lock.rollback().await.unwrap();
+
+    let found = engine.search(&query).await.unwrap();
+    assert_eq!(found.hits.len(), 1);
+    // The limit was for the search only, not for the connection.
+    let limit: String = sqlx::query_scalar("SHOW statement_timeout")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(limit, "0");
+    other.close().await;
+    pool.close().await;
 }
