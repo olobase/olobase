@@ -18,9 +18,9 @@
 //! | `OLOBASE_PUBLIC_URL`  | (from the `Host` header) | Address of this server as browsers reach it; sign-in providers send people back to it |
 //! | `OLOBASE_SECRET_KEY`  | (unset)                 | Encrypts sign-in providers' client secrets and language models' API keys in the database; at least 32 characters |
 //! | `OLOBASE_AI_HOURLY`   | `60`                    | Requests for help with SPARQL (`/ai/sparql`) per user and hour |
-//! | `OLOBASE_SEARCH`      | `postgres`              | Search engine: `postgres`, `meilisearch`, `opensearch` or `qlever` (experimental) |
-//! | `OLOBASE_SEARCH_URL`  | (required for an engine) | Engine address, e.g. `http://meilisearch:7700`, `https://opensearch:9200` |
-//! | `OLOBASE_SEARCH_KEY`  | (unset)                 | Meilisearch: API key; OpenSearch: `user:password`; QLever: access token |
+//! | `OLOBASE_SEARCH`      | `postgres`              | Search engine: `postgres`, `opensearch` or `qlever` (experimental) |
+//! | `OLOBASE_SEARCH_URL`  | (required for an engine) | Engine address, e.g. `https://opensearch:9200`, `http://qlever-search:7019` |
+//! | `OLOBASE_SEARCH_KEY`  | (unset)                 | OpenSearch: `user:password`; QLever: access token |
 //! | `OLOBASE_SEARCH_INDEX`| `olobase`               | Index name: lower-case letters, digits, `-` and `_` |
 
 use std::collections::BTreeSet;
@@ -66,12 +66,6 @@ pub enum SearchConfig {
     /// PostgreSQL: no extra service, no indexing worker.
     #[default]
     Postgres,
-    /// Meilisearch, kept up to date by the search worker.
-    Meilisearch {
-        url: String,
-        key: Option<String>,
-        index: String,
-    },
     /// OpenSearch, kept up to date by the search worker. `key` is
     /// `user:password` (basic authentication).
     OpenSearch {
@@ -90,11 +84,10 @@ pub enum SearchConfig {
 }
 
 impl SearchConfig {
-    /// `postgres`, `meilisearch`, `opensearch` or `qlever`.
+    /// `postgres`, `opensearch` or `qlever`.
     pub fn engine(&self) -> &'static str {
         match self {
             SearchConfig::Postgres => "postgres",
-            SearchConfig::Meilisearch { .. } => "meilisearch",
             SearchConfig::OpenSearch { .. } => "opensearch",
             SearchConfig::Qlever { .. } => "qlever",
         }
@@ -107,20 +100,19 @@ fn search_config(
     let engine = var("OLOBASE_SEARCH").unwrap_or_else(|| "postgres".into());
     match engine.trim() {
         "postgres" => Ok(SearchConfig::Postgres),
-        engine @ ("meilisearch" | "opensearch" | "qlever") => {
+        engine @ ("opensearch" | "qlever") => {
             let url = var("OLOBASE_SEARCH_URL").ok_or(ConfigError::Invalid {
                 var: "OLOBASE_SEARCH_URL",
                 message: format!(
-                    "required with OLOBASE_SEARCH={engine}, e.g. http://{engine}:{}",
+                    "required with OLOBASE_SEARCH={engine}, e.g. {}",
                     match engine {
-                        "opensearch" => 9200,
-                        "qlever" => 7019,
-                        _ => 7700,
+                        "opensearch" => "http://opensearch:9200",
+                        _ => "http://qlever-search:7019",
                     }
                 ),
             })?;
             let index = var("OLOBASE_SEARCH_INDEX").unwrap_or_else(|| "olobase".into());
-            // All engines accept these; OpenSearch wants lower case.
+            // Both engines accept these; OpenSearch wants lower case.
             if index.is_empty()
                 || index.len() > 200
                 || index.starts_with(['-', '_'])
@@ -142,20 +134,18 @@ fn search_config(
                     });
                 }
                 Ok(SearchConfig::OpenSearch { url, key, index })
-            } else if engine == "qlever" {
+            } else {
                 let key = key.ok_or(ConfigError::Invalid {
                     var: "OLOBASE_SEARCH_KEY",
                     message: "required with OLOBASE_SEARCH=qlever: its access token".into(),
                 })?;
                 Ok(SearchConfig::Qlever { url, key, index })
-            } else {
-                Ok(SearchConfig::Meilisearch { url, key, index })
             }
         }
         other => Err(ConfigError::Invalid {
             var: "OLOBASE_SEARCH",
             message: format!(
-                "unknown search engine `{other}`; expected `postgres`, `meilisearch`, `opensearch` or `qlever`"
+                "unknown search engine `{other}`; expected `postgres`, `opensearch` or `qlever`"
             ),
         }),
     }

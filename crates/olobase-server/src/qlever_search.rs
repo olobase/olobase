@@ -465,7 +465,7 @@ impl SearchIndex for QleverSearch {
             };
             let (docs, (total, facets)) = try_join(hits, self.counts(q, &words, &filters)).await?;
             let hits = crate::rank::order(
-                docs.iter().map(|(id, d)| (*id, d, None)),
+                docs.iter().map(|(id, d)| (*id, d)),
                 &queries,
                 Some(&folded),
                 true,

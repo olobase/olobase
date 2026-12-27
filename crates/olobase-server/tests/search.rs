@@ -2,7 +2,6 @@
 //!
 //! The tests go through `GET /search`, so the same suite runs against each
 //! engine: `postgres::…` needs `TEST_DATABASE_URL` (see `common`),
-//! `meilisearch::…` also `TEST_MEILI_URL` (and `TEST_MEILI_KEY`),
 //! `opensearch::…` also `TEST_OPENSEARCH_URL` (and `TEST_OPENSEARCH_KEY`,
 //! `user:password`), `qlever::…` also `TEST_QLEVER_SEARCH_URL` and
 //! `TEST_QLEVER_SEARCH_KEY`; tests without their variables are skipped.
@@ -10,8 +9,8 @@
 //! Shared: word and word-prefix matches, the ranking groups, language-aware
 //! case, exact ID / key matches first, filters, pages, following edits and
 //! deletions. Not shared: matches inside a word (`0%` in `100%`: PostgreSQL
-//! and OpenSearch), typos (Meilisearch and OpenSearch), accents
-//! ignored (PostgreSQL and QLever).
+//! and OpenSearch), typos (OpenSearch), accents ignored
+//! (PostgreSQL and QLever).
 
 mod common;
 
@@ -22,7 +21,7 @@ use olobase_server::config::SearchConfig;
 use reqwest::StatusCode;
 use serde_json::{Value, json};
 
-/// The suite once per engine: `postgres::name`, `meilisearch::name`, `opensearch::name`,
+/// The suite once per engine: `postgres::name`, `opensearch::name`,
 /// `qlever::name`.
 macro_rules! conformance {
     ($($name:ident),* $(,)?) => {
@@ -31,16 +30,6 @@ macro_rules! conformance {
                 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
                 async fn $name() {
                     if let Some(app) = super::app().await {
-                        super::$name(app).await;
-                    }
-                }
-            )*
-        }
-        mod meilisearch {
-            $(
-                #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-                async fn $name() {
-                    if let Some(app) = super::app_meili().await {
                         super::$name(app).await;
                     }
                 }
@@ -552,23 +541,9 @@ async fn index_commands(app: App) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn meilisearch_index_commands() {
-    if let Some(app) = app_meili().await {
-        index_commands(app).await;
-    }
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn opensearch_index_commands() {
     if let Some(app) = app_opensearch().await {
         index_commands(app).await;
-    }
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn meilisearch_tolerates_typos() {
-    if let Some(app) = app_meili().await {
-        tolerates_typos(app).await;
     }
 }
 

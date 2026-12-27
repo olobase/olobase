@@ -319,7 +319,7 @@ impl SearchIndex for OpenSearch {
             let hits = res["hits"]["hits"].as_array().cloned().unwrap_or_default();
             let candidates = hits.iter().filter_map(|h| {
                 let id = h["_id"].as_str()?.parse::<EntityId>().ok()?;
-                Some((id, &h["_source"], None))
+                Some((id, &h["_source"]))
             });
             let hits =
                 crate::rank::order(candidates, &queries, None, searchable, q.offset, q.limit);

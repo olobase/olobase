@@ -12,7 +12,6 @@ pub mod catalog;
 pub mod config;
 pub mod error;
 pub mod keys;
-pub mod meili;
 pub mod members;
 pub mod notify;
 pub mod oidc;
@@ -68,7 +67,7 @@ pub struct AppState {
     pub qlever: Option<Qlever>,
     /// `GET /search`: the configured engine.
     pub search: Arc<dyn search::SearchIndex>,
-    /// `postgres`, `meilisearch`, `opensearch` or `qlever`, and the search worker's consumer name.
+    /// `postgres`, `opensearch` or `qlever`, and the search worker's consumer name.
     pub search_engine: (&'static str, Option<String>),
     /// OpenID Connect sign-in providers, managed by the admin.
     pub oidc: Arc<oidc::Oidc>,
@@ -157,10 +156,6 @@ pub fn search_engine_for(
 ) {
     match search {
         SearchConfig::Postgres => (Arc::new(search::PgSearch { pool: pool.clone() }), None),
-        SearchConfig::Meilisearch { url, key, index } => {
-            let m = Arc::new(meili::Meili::new(url, key.clone(), index));
-            (m.clone(), Some(m))
-        }
         SearchConfig::OpenSearch { url, key, index } => {
             let o = Arc::new(opensearch::OpenSearch::new(url, key.as_deref(), index));
             (o.clone(), Some(o))

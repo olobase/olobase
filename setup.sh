@@ -16,7 +16,8 @@
 # PANEL_PORT, PANEL_URL, OLOBASE_API_URL, SEARCH_ENGINE, OLOBASE_TRUSTED_PROXIES,
 # LOGIN_MAX_FAILURES, LOGIN_LOCKOUT_MINUTES, OLOBASE_LOGIN_RATE) and pass
 # --yes. COMPOSE_PROJECT_NAME, POSTGRES_HOST_PORT, QLEVER_HOST_PORT and
-# QLEVER_SEARCH_HOST_PORT are passed through too (several installations on one machine).
+# QLEVER_SEARCH_HOST_PORT are passed through too (several installations on one
+# machine). SEARCH_ENGINE is postgres (default), qlever or opensearch.
 
 set -euo pipefail
 
@@ -187,15 +188,42 @@ fi
 echo
 
 bold "Search engine"
-info "postgres needs no extra service. meilisearch (light, typo tolerance) and"
-info "opensearch (large installations; needs 2 GB of memory or more) run as one"
-info "more container, filled from PostgreSQL. qlever (experimental: word order"
-info "does not matter, no typo tolerance) runs a second QLever for search."
-ask SEARCH_ENGINE "Search engine (postgres/meilisearch/opensearch/qlever)" "postgres"
-case "$SEARCH_ENGINE" in
-  postgres|meilisearch|opensearch|qlever) ;;
-  *) fail "Unknown search engine: $SEARCH_ENGINE (expected postgres, meilisearch, opensearch or qlever)" ;;
-esac
+info "SPARQL always runs on QLever. This is the engine for the search box and"
+info "GET /search. You can change it later without losing data."
+cat <<'EOF'
+
+                              1) postgres     2) qlever       3) opensearch
+                                 (default)       experimental
+  --------------------------  --------------  --------------  --------------
+  Entities in your project    up to 500,000   1 million       millions
+  Extra container             none            one             one
+  Extra memory                none            up to 2 GB      about 2 GB
+  New entries can be found    at once         after ~1 s      after ~1 s
+
+  Words in any order          no              yes             yes
+  Inside a word               yes             no              yes
+    (tanbul: Istanbul)
+  Accents left out            yes             yes             partly
+    (guvenc: Güvenç)
+  Finds words with typos      no              no              yes
+  Completes words as you type no              yes             no
+  "Did you mean ...?"         yes             yes             yes
+
+  The number of entities is a guide, not a limit.
+
+EOF
+while true; do
+  ask SEARCH_ENGINE "Search engine (1, 2, 3 or the name)" "1"
+  case "$SEARCH_ENGINE" in
+    1|postgres|postgresql) SEARCH_ENGINE=postgres; break ;;
+    2|qlever) SEARCH_ENGINE=qlever; break ;;
+    3|opensearch) SEARCH_ENGINE=opensearch; break ;;
+  esac
+  $YES && fail "Unknown search engine: $SEARCH_ENGINE (expected postgres, qlever or opensearch)"
+  info "Enter 1, 2 or 3."
+  SEARCH_ENGINE=
+done
+info "Search engine: $SEARCH_ENGINE"
 echo
 
 bold "Reverse proxy"
@@ -231,9 +259,7 @@ unset OLOBASE_ADMIN_PASSWORD again
 # ---- write deploy/.env ----------------------------------------------------
 
 # Search engine address and key, as the olobase container reaches it.
-MEILI_KEY=$(secret 32)
 case "$SEARCH_ENGINE" in
-  meilisearch) SEARCH_URL=http://meilisearch:7700; SEARCH_KEY=$MEILI_KEY ;;
   opensearch) SEARCH_URL=http://opensearch:9200; SEARCH_KEY= ;;
   qlever) SEARCH_URL=http://qlever-search:7019; SEARCH_KEY=$(secret 24) ;;
   *) SEARCH_URL=; SEARCH_KEY= ;;
@@ -291,7 +317,6 @@ OLOBASE_TOKENS=
 
 POSTGRES_PASSWORD=$(secret 24)
 OLOBASE_QLEVER_TOKEN=$(secret 24)
-MEILI_MASTER_KEY=$MEILI_KEY
 EOF
 own_env
 # umask is not enough where the folder has a default ACL.

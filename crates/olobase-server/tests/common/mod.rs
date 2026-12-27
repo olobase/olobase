@@ -28,13 +28,10 @@ impl Drop for App {
     fn drop(&mut self) {
         drop_database(&self.admin_url, &self.db_name);
         match &self.search {
-            SearchConfig::Meilisearch { url, key, index } => {
-                delete_index(format!("{url}/indexes/{index}"), key.clone(), None);
-            }
             SearchConfig::OpenSearch { url, key, index } => {
                 let basic = key.as_deref().and_then(|k| k.split_once(':'));
                 let basic = basic.map(|(u, p)| (u.to_owned(), p.to_owned()));
-                delete_index(format!("{url}/{index}"), None, basic);
+                delete_index(format!("{url}/{index}"), basic);
             }
             SearchConfig::Qlever { url, key, index } => {
                 drop_qlever_index(url.clone(), key.clone(), index.clone());
@@ -44,9 +41,9 @@ impl Drop for App {
     }
 }
 
-/// Deletes a test's search index (own thread and runtime, like
-/// [`drop_database`]): a bearer key (Meilisearch) or basic auth (OpenSearch).
-pub fn delete_index(url: String, bearer: Option<String>, basic: Option<(String, String)>) {
+/// Deletes a test's OpenSearch index (own thread and runtime, like
+/// [`drop_database`]).
+pub fn delete_index(url: String, basic: Option<(String, String)>) {
     let _ = std::thread::spawn(move || {
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -54,9 +51,6 @@ pub fn delete_index(url: String, bearer: Option<String>, basic: Option<(String, 
             .unwrap();
         rt.block_on(async {
             let mut r = reqwest::Client::new().delete(url);
-            if let Some(k) = bearer {
-                r = r.bearer_auth(k);
-            }
             if let Some((u, p)) = basic {
                 r = r.basic_auth(u, Some(p));
             }
@@ -167,22 +161,6 @@ pub async fn app() -> Option<App> {
 
 pub async fn app_with(create_properties: bool) -> Option<App> {
     app_config(create_properties, |_| SearchConfig::Postgres).await
-}
-
-/// Meilisearch from `TEST_MEILI_URL` (and `TEST_MEILI_KEY`), with an index
-/// of the test's own; `None` (test skipped) without the variable.
-pub async fn app_meili() -> Option<App> {
-    let Ok(url) = std::env::var("TEST_MEILI_URL") else {
-        eprintln!("TEST_MEILI_URL not set; skipping");
-        return None;
-    };
-    let key = std::env::var("TEST_MEILI_KEY").ok();
-    app_config(true, move |name| SearchConfig::Meilisearch {
-        url,
-        key,
-        index: name.to_owned(),
-    })
-    .await
 }
 
 /// OpenSearch from `TEST_OPENSEARCH_URL` (and `TEST_OPENSEARCH_KEY`,

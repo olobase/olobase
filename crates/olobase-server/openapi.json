@@ -1363,7 +1363,7 @@
         ],
         "summary": "Search by label, alias, value, ID or key",
         "operationId": "search",
-        "description": "Best matches first: ID or key; labels and aliases equal to, starting with, containing the text; the same for statement values; typo matches (Meilisearch, OpenSearch) last.",
+        "description": "Best matches first: ID or key; labels and aliases equal to, starting with, containing the text; the same for statement values; typo matches (OpenSearch) last.",
         "parameters": [
           {
             "name": "q",
@@ -4963,7 +4963,6 @@
                 "type": "string",
                 "enum": [
                   "postgres",
-                  "meilisearch",
                   "opensearch",
                   "qlever"
                 ]

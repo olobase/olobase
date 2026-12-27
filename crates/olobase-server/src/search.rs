@@ -164,7 +164,7 @@ pub trait SearchIndex: Send + Sync {
 /// worker with its own `sync_state` row; the index can always be rebuilt
 /// from PostgreSQL with [`reset`](SearchIndexer::reset) and a replay.
 pub trait SearchIndexer: Send + Sync {
-    /// The `sync_state` consumer name, e.g. `search:meilisearch:olobase:v2`
+    /// The `sync_state` consumer name, e.g. `search:opensearch:olobase:v2`
     /// (engine, index, [`DOC_VERSION`]).
     fn consumer(&self) -> &str;
     /// Creates the index and its settings if needed. Idempotent; the
@@ -180,7 +180,7 @@ pub trait SearchIndexer: Send + Sync {
     fn drop_index(&self) -> BoxFuture<'_, Result<(), ApiError>>;
     /// Documents in the index; `None` if it does not exist.
     fn count(&self) -> BoxFuture<'_, Result<Option<u64>, ApiError>>;
-    /// The engine and index, for messages: `meilisearch index olobase`.
+    /// The engine and index, for messages: `opensearch index olobase`.
     fn describe(&self) -> String;
 }
 

@@ -15,7 +15,7 @@ use olobase_core::lang::{fold_accents, normalize};
 use olobase_core::{EntityId, LangTag};
 use serde_json::Value;
 
-use crate::search::{Facet, FacetCounts, Match, SearchHit, SearchQuery, top};
+use crate::search::{Match, SearchHit};
 
 /// The normalized query texts: one per distinct case folding of the
 /// language chain plus `en`, and the one to send to the engine (the first
@@ -63,10 +63,6 @@ fn folded_rank(norm: &str, folded: Option<&[String]>) -> Option<u8> {
     rank_of(&fold_accents(norm), folded?)
 }
 
-/// Where the engine says it matched: field rank (0 label, 1 alias) and the
-/// index in that array.
-pub type Hint = (u8, usize);
-
 /// The group of an engine-only (typo) match.
 pub const TYPO: u8 = 7;
 
@@ -95,14 +91,13 @@ fn term_match(doc: &Value, list: &str, field: &str, i: usize) -> Option<Match> {
 
 /// The best label, alias or value of a candidate: `(group, field rank,
 /// length, match)`. For a typo match (labels and aliases only): the
-/// engine's hint, else the term closest to a query. With `folded` (the
+/// term closest to a query. With `folded` (the
 /// queries without accents) a term may also match without its accents: same
 /// groups, after the terms that match as spelled.
 pub fn best_match(
     doc: &Value,
     queries: &[String],
     folded: Option<&[String]>,
-    hint: Option<Hint>,
 ) -> Option<(u8, u8, usize, Match)> {
     let mut best: Option<(u8, u8, usize, Match)> = None;
     // (distance, field rank, field, list, index)
@@ -128,16 +123,8 @@ pub fn best_match(
         }
     }
     best.or_else(|| {
-        let (field_rank, m) = match hint {
-            Some((fr, i)) if fr < 2 => {
-                let (field, list, _, _) = FIELDS[fr as usize];
-                (fr, term_match(doc, list, field, i)?)
-            }
-            _ => {
-                let (_, fr, field, list, i) = closest?;
-                (fr, term_match(doc, list, field, i)?)
-            }
-        };
+        let (_, field_rank, field, list, i) = closest?;
+        let m = term_match(doc, list, field, i)?;
         Some((TYPO, field_rank, m.text.chars().count(), m))
     })
 }
@@ -166,38 +153,9 @@ fn levenshtein(a: &str, b: &str) -> usize {
     row[b.len()]
 }
 
-/// Facet counts over candidates (engine documents with `kind` and `types`),
-/// for when the engine's own counts cannot be used.
-pub fn local_facets(q: &SearchQuery, docs: &[&Value]) -> FacetCounts {
-    let count = |field: &str| {
-        let mut counts: Vec<(String, u64)> = Vec::new();
-        for d in docs {
-            let values: Vec<String> = match &d[field] {
-                Value::String(s) => vec![s.clone()],
-                Value::Array(a) => a
-                    .iter()
-                    .filter_map(|v| v.as_str().map(str::to_owned))
-                    .collect(),
-                _ => Vec::new(),
-            };
-            for v in values {
-                match counts.iter_mut().find(|(x, _)| *x == v) {
-                    Some(e) => e.1 += 1,
-                    None => counts.push((v, 1)),
-                }
-            }
-        }
-        top(counts)
-    };
-    FacetCounts {
-        kind: q.facets.contains(&Facet::Kind).then(|| count("kind")),
-        types: q.facets.contains(&Facet::Type).then(|| count("types")),
-    }
-}
-
 /// Orders the candidates (in the engine's order) and returns one page.
 pub fn order<'a>(
-    candidates: impl IntoIterator<Item = (EntityId, &'a Value, Option<Hint>)>,
+    candidates: impl IntoIterator<Item = (EntityId, &'a Value)>,
     queries: &[String],
     folded: Option<&[String]>,
     searchable: bool,
@@ -205,8 +163,8 @@ pub fn order<'a>(
     limit: i64,
 ) -> Vec<SearchHit> {
     let mut ranked: Vec<(u8, u8, usize, usize, SearchHit)> = Vec::new();
-    for (order, (id, doc, hint)) in candidates.into_iter().enumerate() {
-        let Some((rank, field_rank, len, matched)) = best_match(doc, queries, folded, hint) else {
+    for (order, (id, doc)) in candidates.into_iter().enumerate() {
+        let Some((rank, field_rank, len, matched)) = best_match(doc, queries, folded) else {
             continue;
         };
         if rank == TYPO && !searchable {
@@ -250,13 +208,11 @@ mod tests {
                 { "lang": "en", "text": "Constantinople", "norm": "constantinople" }
             ],
         });
-        let (rank, fr, _, m) = best_match(&doc, &q("constantin"), None, None).unwrap();
+        let (rank, fr, _, m) = best_match(&doc, &q("constantin"), None).unwrap();
         assert_eq!((rank, fr, m.text.as_str()), (2, 1, "Constantinople"));
-        // A typo: the closest term without a hint, the hinted one with it.
-        let (rank, _, _, m) = best_match(&doc, &q("constantinopel"), None, None).unwrap();
+        // A typo: the closest term.
+        let (rank, _, _, m) = best_match(&doc, &q("constantinopel"), None).unwrap();
         assert_eq!((rank, m.text.as_str()), (TYPO, "Constantinople"));
-        let (_, _, _, m) = best_match(&doc, &q("constantinopel"), None, Some((1, 0))).unwrap();
-        assert_eq!(m.text, "Old Town");
     }
 
     #[test]
@@ -264,7 +220,7 @@ mod tests {
         let doc = |t: &str| json!({ "labels": [{ "lang": "tr", "text": t, "norm": t }] });
         let rank = |t: &str, q: &str| {
             let folded = [fold_accents(q)];
-            best_match(&doc(t), &[q.to_owned()], Some(&folded), None).map(|m| (m.0, m.1))
+            best_match(&doc(t), &[q.to_owned()], Some(&folded)).map(|m| (m.0, m.1))
         };
         assert_eq!(rank("güvenç", "güvenç"), Some((1, 0)));
         assert_eq!(rank("guvenc", "güvenç"), Some((1, ACCENTS)));
@@ -281,7 +237,7 @@ mod tests {
             .iter()
             .map(|s| s.parse().unwrap())
             .collect();
-        let cands = || vec![(ids[0], &a, None), (ids[1], &b, None), (ids[2], &c, None)];
+        let cands = || vec![(ids[0], &a), (ids[1], &b), (ids[2], &c)];
         let page = order(cands(), &q("istanbul"), None, true, 0, 10);
         let got: Vec<String> = page.iter().map(|h| h.id.to_string()).collect();
         assert_eq!(got, ["E2", "E1", "E3"]);
