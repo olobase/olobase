@@ -11,10 +11,10 @@
 #   docker compose -f deploy/docker-compose.yml up -d            # everything
 #   docker compose -f deploy/docker-compose.yml up -d postgres qlever
 #
-# Meilisearch or OpenSearch as the search engine (optional; PostgreSQL
+# Meilisearch, OpenSearch or QLever as the search engine (optional; PostgreSQL
 # search needs no extra service): set OLOBASE_SEARCH, OLOBASE_SEARCH_URL and
 # OLOBASE_SEARCH_KEY in deploy/.env (setup.sh does) and add the profile,
-# e.g. COMPOSE_PROFILES=panel,meilisearch.
+# e.g. COMPOSE_PROFILES=panel,meilisearch (for QLever: qlever-search).
 #
 # Without deploy/.env the development defaults below apply. They are not
 # secret: never use them on a server others can reach.
@@ -39,6 +39,9 @@ services:
       opensearch:
         condition: service_healthy
         required: false
+      qlever-search:
+        condition: service_healthy
+        required: false
     environment:
       DATABASE_URL: postgres://olobase:${POSTGRES_PASSWORD:-olobase}@postgres:5432/olobase
       OLOBASE_QLEVER_URL: http://qlever:7019
@@ -58,8 +61,8 @@ services:
       OLOBASE_AI_HOURLY: ${OLOBASE_AI_HOURLY:-60}
       OLOBASE_CORS_ORIGINS: ${OLOBASE_CORS_ORIGINS:-}
       OLOBASE_TRUSTED_PROXIES: ${OLOBASE_TRUSTED_PROXIES:-}
-      # Search engine: postgres (default), meilisearch or opensearch, with
-      # the profile of the same name below. setup.sh writes all three.
+      # Search engine: postgres (default), meilisearch, opensearch or qlever
+      # (experimental), with its profile below. setup.sh writes all three.
       OLOBASE_SEARCH: ${OLOBASE_SEARCH:-postgres}
       OLOBASE_SEARCH_URL: ${OLOBASE_SEARCH_URL:-http://meilisearch:7700}
       OLOBASE_SEARCH_KEY: ${OLOBASE_SEARCH_KEY:-}
@@ -118,15 +121,16 @@ services:
     # Check then whether REGEX(?x, "^abc") finds literals added by updates; if
     # so, remove the warning in the user guide (sparql/querying).
     # https://github.com/ad-freiburg/qlever/issues/4254
-    image: adfreiburg/qlever:commit-173d20cff1@sha256:6482604498b7b084e7a831745ebbe5b688850ef236f8eb608708d7920018f8ce
+    image: &qlever-image adfreiburg/qlever:commit-173d20cff1@sha256:6482604498b7b084e7a831745ebbe5b688850ef236f8eb608708d7920018f8ce
     restart: unless-stopped
     # The official entrypoint adjusts UID/GID; the binaries are called
     # directly. The named volume belongs to root, hence root.
     user: root
     environment:
       QLEVER_ACCESS_TOKEN: ${OLOBASE_QLEVER_TOKEN:-dev-qlever-token-change-me}
+      QLEVER_MEMORY: ${QLEVER_MEMORY:-2G}
     entrypoint: ["bash", "-c"]
-    command:
+    command: &qlever-command
       - |
         set -e
         cd /data
@@ -139,17 +143,38 @@ services:
           --persist-updates \
           --rebuild-index-strategy automatic:10000:1000000:0.1 \
           --service-allowed-iri-prefixes - \
-          -m ${QLEVER_MEMORY:-2G}
+          -m "$$QLEVER_MEMORY"
     ports:
       # Local only: QLever UI and debugging. The public endpoint is olobase's /sparql.
       - "127.0.0.1:${QLEVER_HOST_PORT:-7019}:7019"
     volumes:
       - qlever:/data
-    healthcheck:
+    healthcheck: &qlever-healthcheck
       test: ["CMD-SHELL", "curl -fs 'http://localhost:7019/?cmd=stats' > /dev/null"]
       interval: 3s
       timeout: 3s
       retries: 30
+
+  # Optional search engine (experimental): the `qlever-search` profile, with
+  # OLOBASE_SEARCH=qlever, OLOBASE_SEARCH_URL=http://qlever-search:7019 and an
+  # access token of its own in OLOBASE_SEARCH_KEY. A second QLever, because
+  # /sparql would show the search data if it shared the first one.
+  qlever-search:
+    profiles: [qlever-search]
+    image: *qlever-image
+    restart: unless-stopped
+    user: root
+    environment:
+      QLEVER_ACCESS_TOKEN: ${OLOBASE_SEARCH_KEY:-dev-qlever-token-change-me}
+      QLEVER_MEMORY: ${QLEVER_SEARCH_MEMORY:-2G}
+    entrypoint: ["bash", "-c"]
+    command: *qlever-command
+    ports:
+      # Local only: debugging. Clients search through olobase's /search.
+      - "127.0.0.1:${QLEVER_SEARCH_HOST_PORT:-7020}:7019"
+    volumes:
+      - qlever-search:/data
+    healthcheck: *qlever-healthcheck
 
   # Optional search engine: the `meilisearch` profile, with
   # OLOBASE_SEARCH=meilisearch. A derived index like QLever: the search worker
@@ -207,5 +232,6 @@ services:
 volumes:
   pgdata:
   qlever:
+  qlever-search:
   meili:
   opensearch:

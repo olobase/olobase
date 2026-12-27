@@ -15,8 +15,8 @@
 # OLOBASE_FALLBACK, OLOBASE_CORS_ORIGINS, OLOBASE_ADMIN_PASSWORD, INSTALL_PANEL,
 # PANEL_PORT, PANEL_URL, OLOBASE_API_URL, SEARCH_ENGINE, OLOBASE_TRUSTED_PROXIES,
 # LOGIN_MAX_FAILURES, LOGIN_LOCKOUT_MINUTES, OLOBASE_LOGIN_RATE) and pass
-# --yes. COMPOSE_PROJECT_NAME, POSTGRES_HOST_PORT and QLEVER_HOST_PORT are
-# passed through too (several installations on one machine).
+# --yes. COMPOSE_PROJECT_NAME, POSTGRES_HOST_PORT, QLEVER_HOST_PORT and
+# QLEVER_SEARCH_HOST_PORT are passed through too (several installations on one machine).
 
 set -euo pipefail
 
@@ -189,11 +189,12 @@ echo
 bold "Search engine"
 info "postgres needs no extra service. meilisearch (light, typo tolerance) and"
 info "opensearch (large installations; needs 2 GB of memory or more) run as one"
-info "more container, filled from PostgreSQL."
-ask SEARCH_ENGINE "Search engine (postgres/meilisearch/opensearch)" "postgres"
+info "more container, filled from PostgreSQL. qlever (experimental: word order"
+info "does not matter, no typo tolerance) runs a second QLever for search."
+ask SEARCH_ENGINE "Search engine (postgres/meilisearch/opensearch/qlever)" "postgres"
 case "$SEARCH_ENGINE" in
-  postgres|meilisearch|opensearch) ;;
-  *) fail "Unknown search engine: $SEARCH_ENGINE (expected postgres, meilisearch or opensearch)" ;;
+  postgres|meilisearch|opensearch|qlever) ;;
+  *) fail "Unknown search engine: $SEARCH_ENGINE (expected postgres, meilisearch, opensearch or qlever)" ;;
 esac
 echo
 
@@ -234,11 +235,16 @@ MEILI_KEY=$(secret 32)
 case "$SEARCH_ENGINE" in
   meilisearch) SEARCH_URL=http://meilisearch:7700; SEARCH_KEY=$MEILI_KEY ;;
   opensearch) SEARCH_URL=http://opensearch:9200; SEARCH_KEY= ;;
+  qlever) SEARCH_URL=http://qlever-search:7019; SEARCH_KEY=$(secret 24) ;;
   *) SEARCH_URL=; SEARCH_KEY= ;;
 esac
 PROFILES=""
 if $INSTALL_PANEL; then PROFILES=panel; fi
-if [ "$SEARCH_ENGINE" != postgres ]; then PROFILES=${PROFILES:+$PROFILES,}$SEARCH_ENGINE; fi
+case "$SEARCH_ENGINE" in
+  postgres) ;;
+  qlever) PROFILES=${PROFILES:+$PROFILES,}qlever-search ;;
+  *) PROFILES=${PROFILES:+$PROFILES,}$SEARCH_ENGINE ;;
+esac
 umask 077
 cat > "$ENV_FILE" <<EOF
 # Written by setup.sh on $(date -u +%Y-%m-%dT%H:%M:%SZ). Contains secrets: keep it private.
@@ -260,6 +266,7 @@ OLOBASE_SEARCH_KEY=$SEARCH_KEY
 ${PANEL_SOURCE:+PANEL_SOURCE=$PANEL_SOURCE}
 ${POSTGRES_HOST_PORT:+POSTGRES_HOST_PORT=$POSTGRES_HOST_PORT}
 ${QLEVER_HOST_PORT:+QLEVER_HOST_PORT=$QLEVER_HOST_PORT}
+${QLEVER_SEARCH_HOST_PORT:+QLEVER_SEARCH_HOST_PORT=$QLEVER_SEARCH_HOST_PORT}
 
 # Admin account. New password: ./setup.sh admin-password
 OLOBASE_ADMIN_PASSWORD_HASH='$HASH'

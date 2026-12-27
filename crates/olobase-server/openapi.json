@@ -4885,7 +4885,8 @@
                 "enum": [
                   "postgres",
                   "meilisearch",
-                  "opensearch"
+                  "opensearch",
+                  "qlever"
                 ]
               },
               "lag": {
