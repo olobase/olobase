@@ -7,9 +7,9 @@ Built with Rust on PostgreSQL and QLever.
 
 Olobase is headless, like a database: it serves data over HTTP and leaves the
 user interface to clients. [Olobase Panel](https://github.com/olobase/olobase-panel)
-is a small, wiki-like control panel built on the public API.
+is a wiki-like control panel built on the public API.
 
-## What you get (v0.1)
+## What you get
 
 - **Wikibase-style data model:** items, properties and schemas; statements with
   qualifiers, references and ranks; "some value" and "no value"; labels,
@@ -19,20 +19,27 @@ is a small, wiki-like control panel built on the public API.
   reported at once with its path in the document. Schemas describe what items
   of a type are expected to have and produce warnings, never refusals.
 - **Revisions, like a wiki:** every change is a revision with author and
-  summary; updates use optimistic locking (`base_rev`, 409 on conflict);
-  deleted entities can be restored.
+  summary. Compare any two revisions, revert, and restore deleted entities.
+  Concurrent edits are merged; 409 only if they change the same part.
 - **SPARQL 1.1** through QLever, kept in sync from PostgreSQL by an outbox
   worker. The index can always be rebuilt from PostgreSQL.
 - **RDF out of the box:** each entity as Turtle, N-Triples, RDF/XML or JSON-LD,
   with its own vocabulary and standard terms (`rdfs:label`, `skos:altLabel`,
   `schema:description`).
-- **Search, listing and recent changes** for clients, multilingual and
-  Unicode-aware (Turkish `I/ı` included).
+- **Search** in labels, aliases and values, multilingual (Turkish `I/ı`
+  included), with filters, counts and "did you mean". It runs on PostgreSQL;
+  for millions of entities, choose QLever (experimental) or OpenSearch.
+- **Made for large data:** up to 10,000 entities per batch request, streamed
+  exports and SPARQL results, and `olobase import`, which loaded 4 million
+  entities in under 5 minutes on a laptop.
+- **Help with SPARQL from a language model** (optional): Claude, ChatGPT,
+  Gemini, or a model you run yourself.
+- **Sign-in** through Google, ORCID, GitHub or any OpenID Connect provider;
+  API keys for scripts; an OpenAPI description at `/openapi.json`.
 - **Wikidata interoperability** through mapping: external IDs and
   `owl:sameAs`, with a data model that maps to Wikibase without loss.
 - **Simple operations:** one binary plus PostgreSQL and QLever in Docker
-  Compose, a setup wizard, a built-in admin login with lockout protection, and
-  static tokens for scripts.
+  Compose, a setup wizard, and a built-in admin login with lockout protection.
 
 ## Quick start
 
@@ -44,8 +51,8 @@ cd olobase
 ./setup.sh
 ```
 
-The wizard asks for the port, the public address, languages, an admin
-password and whether to install the control panel, generates the secrets into
+The wizard asks for the port, the public address, languages, the control
+panel, the search engine and an admin password, generates the secrets into
 `deploy/.env` and starts everything (API on port 8080, panel on 8081 by
 default).
 Afterwards:
@@ -87,7 +94,9 @@ cargo run -p olobase-server
 ```
 
 Tests (the API and sync tests need a PostgreSQL to create scratch databases in;
-without `TEST_DATABASE_URL` they are skipped):
+without `TEST_DATABASE_URL` they are skipped; the top of
+`crates/olobase-server/tests/search.rs` names the variables for testing the
+other search engines):
 
 ```sh
 TEST_DATABASE_URL=postgres://olobase:olobase@127.0.0.1:55432/postgres cargo test --workspace
@@ -99,7 +108,7 @@ Layout:
 | Path | |
 |---|---|
 | `crates/olobase-core` | Data model, validation and RDF. Pure and synchronous: no I/O, no web or database crates. |
-| `crates/olobase-server` | HTTP API (axum), PostgreSQL store (sqlx), QLever client and sync worker. |
+| `crates/olobase-server` | HTTP API (axum), PostgreSQL store (sqlx), search engines, bulk import, QLever client and sync worker. |
 | `migrations/` | Database migrations, applied at start. |
 | `deploy/` | Docker Compose file. |
 | `evals/sparql/` | Questions with known answers: how well does a language model write SPARQL? |
@@ -112,9 +121,12 @@ The user guide and API reference live in
 
 ## Status
 
-v0.1 (headless core) is complete. Next: v0.2 (panel: diffs, revert, merge,
-schema-driven forms, OpenID Connect, an advanced SPARQL editor), then v0.3
-(search at scale with OpenSearch, performance).
+Olobase is in early development: the API and the RDF vocabulary may still
+change. v0.1 (headless core) and v0.2 (control panel) are released; v0.3
+(search at scale, performance, help with SPARQL) is almost complete. After
+that, v0.4 is about working together: roles, approval and watchlists. The
+[release notes](https://github.com/olobase/olobase-docs/blob/main/docs-guide/release-notes.md)
+list what changed.
 
 ## License
 
