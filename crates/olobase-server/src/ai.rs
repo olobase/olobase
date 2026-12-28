@@ -6,7 +6,7 @@
 //! vocabulary, the properties and schemas, and the entities it asks for by
 //! name, not the data. What it writes is only text for the user to look at:
 //! `/sparql` stays read-only and nothing is run on the user's behalf except
-//! a check that the query engine accepts the query.
+//! a check that the query engine accepts the query and finds something.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
@@ -1300,21 +1300,40 @@ pub async fn sparql(
         }
         Err(e) => return Err(chat.failed(e)),
     };
-    // One more try when the engine refuses the query.
-    if let Some(Err(problem)) = &check {
+    // One more try when the query cannot work, and one when it finds nothing.
+    let (mut refused, mut empty) = (false, false);
+    while let (Some(query), Some(result)) = (&answer.query, &check) {
+        let again = match result {
+            Err(problem) if !refused => {
+                refused = true;
+                format!("That query does not work: {problem}\nCorrect it.")
+            }
+            Ok(Found::Nothing) if !empty => {
+                empty = true;
+                format!(
+                    "That query runs, but finds nothing.{}\nCheck it against the data model: the IDs, the direction of each property, whether a value is the type of an item or the value of another property, and whether a detail is a qualifier on the statement. If you find a mistake, correct it. If the query is right and there is just nothing to find, repeat it unchanged; never drop a condition of the request only to find something.",
+                    why_empty(&state, query, &chain).await?
+                )
+            }
+            _ => break,
+        };
         let again = format!(
-            "That query does not work: {problem}\nCorrect it. Answer in the same form; the explanation is about the query, not about this correction."
+            "{again}\nAnswer in the same form. The user sees only your next answer: do not mention this message or your earlier query."
         );
-        // If this fails, the first query is still worth showing.
-        if let Ok(a) = chat.answer(again, &chain).await
-            && let Some(q) = a.query
-        {
-            check = check_query(&state, &q).await?;
-            answer = Answer {
-                query: Some(q),
-                text: a.text,
-            };
+        // Without a better query, the earlier one is still worth showing.
+        let Ok(a) = chat.answer(again, &chain).await else {
+            break;
+        };
+        let Some(q) = a.query else { break };
+        let new = check_query(&state, &q).await?;
+        if result.is_ok() && !matches!(new, Some(Ok(Found::Something))) {
+            break;
         }
+        check = new;
+        answer = Answer {
+            query: Some(q),
+            text: a.text,
+        };
     }
     tracing::info!(
         actor = %actor.id, provider = %provider.name, model = %provider.model, task = ?input.task,
@@ -1326,7 +1345,7 @@ pub async fn sparql(
         "explanation": answer.text,
         // `null`: not checked, or the engine was still busy with it.
         "check": check.map(|c| match c {
-            Ok(()) => json!({ "ok": true }),
+            Ok(_) => json!({ "ok": true }),
             Err(e) => json!({ "ok": false, "error": e }),
         }),
         "provider": { "id": provider.id, "name": provider.name },
@@ -1487,10 +1506,13 @@ const VOCABULARY: &str = r#"You help people query an Olobase knowledge graph wit
 
 # Vocabulary
 - obe:E5 is an item, obe:P1 a property, obe:S1 a schema. Classes: ob:Item, ob:Property, ob:Schema, ob:Statement.
+- Items are always written with obe: (never ob:E5). Between subject and value a property is written with obd: or obp: (never obe:P1), also in paths: obd:P1+.
 - rdfs:label, skos:altLabel (aliases) and schema:description have a language tag.
 - obd:P1 goes from an entity straight to its best-ranked values. Use this unless qualifiers, references or ranks matter.
-- obp:P1 goes to the statement node. On that node: obv:P1 main value, obq:P2 qualifier value, ob:rank (ob:PreferredRank, ob:NormalRank, ob:DeprecatedRank), ob:reference to a node with obr:P3 values, obvn:P1 to a quantity's node with ob:amount, ob:unit (an item), ob:lowerBound, ob:upperBound.
-- An unknown value is a blank node. "No value" is the class obno:P1 on the entity and on its statement node: `?item a obno:P1, ob:Item` finds the entities.
+- obp:P1 goes to the statement node. On that node: obv:P1 main value, obq:P2 qualifier value, ob:rank (ob:PreferredRank, ob:NormalRank, ob:DeprecatedRank), ob:reference to a node with obr:P3 values, obvn:P1 to a quantity's node with ob:amount, ob:unit (an item), ob:lowerBound, ob:upperBound. The numbers belong together: `?item obp:P1 ?s . ?s obv:P1 ?value`.
+- A property goes from the items of the schemas that list it to the value, not back. For what is true "at", "in" or "as" something (a date, a role), look for a qualifier.
+- Only what is listed as a type is a type. A word like "doctor" may instead be the value of another property, such as an occupation.
+- An unknown value is a blank node. "No value" is the class obno:P1 on the entity and on its statement node: `?item a obno:P1, ob:Item` finds the entities that have no value for P1.
 
 # Values by datatype
 - item, property: IRI (obe:E5). url: IRI. string, external_id: plain string. text: string with a language tag; compare with STR().
@@ -1563,7 +1585,7 @@ async fn system_prompt(state: &AppState, chain: &[LangTag]) -> Result<String, Ap
     let labels = labels_in(state, &ids, chain).await?;
 
     let mut out = VOCABULARY.to_owned();
-    out += "\n\n# Properties (ID, key, label, datatype)\n";
+    out += "\n\n# Properties (ID, key, label, datatype; write P1 as obd:P1)\n";
     for p in &listed {
         let info = &props[p];
         let id = p.to_string();
@@ -1582,7 +1604,7 @@ async fn system_prompt(state: &AppState, chain: &[LangTag]) -> Result<String, Ap
         if !types.is_empty() {
             out += "Types in use, most used first:";
             for t in &types {
-                out += &format!(" {t}{};", label_of(&labels, t));
+                out += &format!(" obe:{t}{};", label_of(&labels, t));
             }
             out.push('\n');
         }
@@ -1595,7 +1617,7 @@ async fn system_prompt(state: &AppState, chain: &[LangTag]) -> Result<String, Ap
             for (p, items) in s.doc.applies_to.iter().flatten() {
                 for e in items {
                     let e = e.to_string();
-                    out += &format!(" {p} {e}{}", label_of(&labels, &e));
+                    out += &format!(" obd:{p} obe:{e}{}", label_of(&labels, &e));
                 }
             }
             out += "; fields";
@@ -1705,7 +1727,9 @@ async fn look_up(
         let labels = labels_in(state, &ids, chain).await?;
         let descriptions = crate::store::terms(&state.pool, &ids, "description").await?;
         for id in &ids {
-            out += &format!(" {id}{}", label_of(&labels, id));
+            // Properties without: which prefix is right depends on the use.
+            let prefix = if id.starts_with('E') { "obe:" } else { "" };
+            out += &format!(" {prefix}{id}{}", label_of(&labels, id));
             if let Some((_, d)) = descriptions
                 .get(id)
                 .and_then(|m| olobase_core::lang::pick(m, chain))
@@ -1723,14 +1747,25 @@ async fn look_up(
 // Checking a query
 // ---------------------------------------------------------------------------
 
+/// What a query that works gives.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Found {
+    Something,
+    /// No rows. An `ASK` that says no is an answer.
+    Nothing,
+}
+
 /// Whether the query can work: `Some(Err(problem))` if not, `None` if that
 /// is not known (no engine, or it needs longer than a check may take).
 async fn check_query(
     state: &AppState,
     query: &str,
-) -> Result<Option<Result<(), String>>, ApiError> {
+) -> Result<Option<Result<Found, String>>, ApiError> {
     if crate::sparql::uses_service(query) {
         return Ok(Some(Err("SERVICE is not allowed here".into())));
+    }
+    if let Some(problem) = misused_names(query) {
+        return Ok(Some(Err(problem)));
     }
     let ids: Vec<String> = entities_in(query).iter().map(ToString::to_string).collect();
     let known: Vec<String> = sqlx::query_scalar("SELECT id FROM entity WHERE id = ANY($1)")
@@ -1745,9 +1780,267 @@ async fn check_query(
     if !unknown.is_empty() {
         return Ok(Some(Err(format!("{} does not exist", unknown.join(", ")))));
     }
-    Ok(run(state, query, Duration::from_secs(10))
-        .await
-        .map(|r| r.map(|_| ())))
+    Ok(run(state, query, Duration::from_secs(10)).await.map(|r| {
+        r.map(|v| match v["results"]["bindings"].as_array() {
+            Some(rows) if rows.is_empty() => Found::Nothing,
+            _ => Found::Something,
+        })
+    }))
+}
+
+/// The query without strings, full IRIs and comments, which may contain
+/// anything.
+fn names_only(query: &str) -> String {
+    let mut out = String::with_capacity(query.len());
+    let mut rest = query;
+    while let Some(c) = rest.chars().next() {
+        let skip = match c {
+            '#' => rest.find('\n').unwrap_or(rest.len()),
+            '"' | '\'' => string_length(rest, c),
+            // Also "less than", which no `>` follows without a space or quote.
+            '<' => rest
+                .find(|c: char| c == '>' || c.is_whitespace() || c == '"')
+                .filter(|i| rest[*i..].starts_with('>'))
+                .map_or(0, |i| i + 1),
+            _ => 0,
+        };
+        if skip > 0 {
+            out.push(' ');
+            rest = &rest[skip..];
+        } else {
+            out.push(c);
+            rest = &rest[c.len_utf8()..];
+        }
+    }
+    out
+}
+
+/// The bytes of the string literal that `s` starts with, quotes included.
+fn string_length(s: &str, quote: char) -> usize {
+    let long: String = [quote; 3].iter().collect();
+    let end = if s.starts_with(&long) {
+        &long[..]
+    } else {
+        &long[..1]
+    };
+    let mut i = end.len();
+    while i < s.len() {
+        if s[i..].starts_with(end) {
+            return i + end.len();
+        }
+        let mut chars = s[i..].chars();
+        let c = chars.next().unwrap_or_default();
+        i += c.len_utf8();
+        if c == '\\' {
+            i += chars.next().map_or(0, char::len_utf8);
+        }
+    }
+    s.len()
+}
+
+/// The prefixes that take a property ID.
+const PROPERTY_PREFIXES: [&str; 9] = [
+    "obd", "obp", "obv", "obq", "obr", "obno", "obvn", "obqn", "obrn",
+];
+
+/// The names with a prefix in a query, with the text around them.
+fn prefixed(names: &str) -> impl Iterator<Item = (&str, &str, &str, &str)> {
+    let part = |c: char| c.is_alphanumeric() || matches!(c, ':' | '_' | '-');
+    let mut end = 0;
+    std::iter::from_fn(move || {
+        let start = end + names[end..].find(part)?;
+        end = names[start..]
+            .find(|c| !part(c))
+            .map_or(names.len(), |i| start + i);
+        Some((start, end))
+    })
+    .filter_map(move |(start, end)| {
+        let (prefix, local) = names[start..end].split_once(':')?;
+        Some((&names[..start], prefix, local, &names[end..]))
+    })
+}
+
+/// Names no data can have, such as `ob:E5` for `obe:E5`. The engine accepts
+/// them and finds nothing.
+fn misused_names(query: &str) -> Option<String> {
+    let names = names_only(query);
+    // Prefixes of the query's own may mean something else.
+    if names.to_ascii_lowercase().contains("prefix ob") {
+        return None;
+    }
+    let mut problems: Vec<String> = Vec::new();
+    for (before, prefix, local, after) in prefixed(&names) {
+        let entity = local.parse::<EntityId>().is_ok();
+        let property = local.parse::<PropertyId>().is_ok();
+        let problem = if prefix == "ob" && property {
+            format!("ob:{local} does not exist: write obd:{local} between subject and value")
+        } else if prefix == "ob" && entity {
+            format!("ob:{local} does not exist: write obe:{local}")
+        } else if prefix == "obe" && !entity {
+            format!("obe:{local} is not an ID: obe: takes one ID, as in obe:E5")
+        } else if prefix == "obe"
+            && property
+            && (before.ends_with(['^', '/', '|']) || after.starts_with(['+', '*', '/', '|']))
+        {
+            format!("obe:{local} cannot stand in a path: write obd:{local}")
+        } else if PROPERTY_PREFIXES.contains(&prefix) && !property {
+            format!(
+                "{prefix}:{local} is not a property: {prefix}: takes one property ID, as in {prefix}:P1; items are written obe:E5"
+            )
+        } else {
+            continue;
+        };
+        if !problems.contains(&problem) {
+            problems.push(problem);
+        }
+    }
+    problems.truncate(8);
+    (!problems.is_empty()).then(|| problems.join(". "))
+}
+
+/// Facts about the data that can explain why a query finds nothing: where
+/// its items are used as values, which types have its properties, and which
+/// qualifiers their statements have. What the engine does not say in time
+/// is left out.
+async fn why_empty(state: &AppState, query: &str, chain: &[LangTag]) -> Result<String, ApiError> {
+    const EACH: usize = 6;
+    const LIMIT: Duration = Duration::from_secs(4);
+    let names = names_only(query);
+    let mut used: BTreeMap<&str, BTreeSet<PropertyId>> = BTreeMap::new();
+    let mut items = BTreeSet::new();
+    for (_, prefix, local, _) in prefixed(&names) {
+        if let Ok(p) = local.parse::<PropertyId>() {
+            used.entry(prefix).or_default().insert(p);
+        } else if prefix == "obe" && local.starts_with('E') {
+            items.insert(local.to_owned());
+        }
+    }
+    let of = |prefix: &str| used.get(prefix).cloned().unwrap_or_default();
+    let (direct, statements) = (of("obd"), of("obp"));
+    let type_property = state.catalog.type_property();
+
+    let mut out = String::new();
+    // With a variable for the property, any statement can be meant.
+    if !statements.is_empty() {
+        for prefix in ["obv", "obvn", "obno"] {
+            for p in of(prefix).difference(&statements) {
+                out += &format!(
+                    "\n- {prefix}:{p} is only on the statements that obp:{p} leads to, and the query has no obp:{p}."
+                );
+            }
+        }
+    }
+
+    let values = |prefix: &str, ids: Vec<String>| -> String {
+        ids.iter().map(|id| format!(" {prefix}:{id}")).collect()
+    };
+    let items: Vec<String> = items.into_iter().take(EACH).collect();
+    let used_as = async {
+        if items.is_empty() {
+            return Vec::new();
+        }
+        let q = format!(
+            "SELECT DISTINCT ?a ?b WHERE {{ VALUES ?a {{{} }} ?s ?b ?a }}",
+            values("obe", items.clone())
+        );
+        pairs(state, &q, LIMIT).await
+    };
+    let properties: Vec<String> = direct
+        .union(&statements)
+        .filter(|p| Some(**p) != type_property)
+        .take(EACH)
+        .map(ToString::to_string)
+        .collect();
+    let types = async {
+        let Some(t) = type_property.filter(|_| !properties.is_empty()) else {
+            return Vec::new();
+        };
+        let q = format!(
+            "SELECT ?a ?b (COUNT(?s) AS ?n) WHERE {{ VALUES ?a {{{} }} ?s ?a ?v . ?s obd:{t} ?b }} GROUP BY ?a ?b ORDER BY DESC(?n) LIMIT 30",
+            values("obd", properties.clone())
+        );
+        pairs(state, &q, LIMIT).await
+    };
+    let qualifiers = async {
+        if statements.is_empty() {
+            return Vec::new();
+        }
+        let ids = statements.iter().take(EACH).map(ToString::to_string);
+        let q = format!(
+            "SELECT DISTINCT ?a ?b WHERE {{ VALUES ?a {{{} }} ?s ?a ?statement . ?statement ?b ?v }}",
+            values("obp", ids.collect())
+        );
+        pairs(state, &q, LIMIT).await
+    };
+    let (used_as, types, qualifiers) = tokio::join!(used_as, types, qualifiers);
+
+    let ns = olobase_core::rdf::Namespaces::new(&state.base_iri);
+    // Pairs of IDs, for the IRIs that are in these namespaces.
+    let ids = |found: Vec<(String, String)>, a: &str, b: &str| -> Vec<(String, String)> {
+        let id = |iri: &str, ns: &str| {
+            let id = iri.strip_prefix(ns)?;
+            id.parse::<EntityId>().ok().map(|_| id.to_owned())
+        };
+        let both = |(x, y): (String, String)| Some((id(&x, a)?, id(&y, b)?));
+        found.into_iter().filter_map(both).collect()
+    };
+    let sections = [
+        (
+            "obe",
+            "is the value of",
+            "obd",
+            ids(used_as, &ns.entity, &ns.direct),
+        ),
+        (
+            "obd",
+            "is a property of items of the type",
+            "obe",
+            ids(types, &ns.direct, &ns.entity),
+        ),
+        (
+            "obp",
+            "has statements with the qualifiers",
+            "obq",
+            ids(qualifiers, &ns.prop, &ns.qualifier),
+        ),
+    ];
+    let all: BTreeSet<String> = sections
+        .iter()
+        .flat_map(|s| &s.3)
+        .flat_map(|(a, b)| [a.clone(), b.clone()])
+        .collect();
+    let labels = labels_in(state, &all.into_iter().collect::<Vec<_>>(), chain).await?;
+    for (prefix, says, other, found) in &sections {
+        let mut by_first: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+        for (a, b) in found {
+            by_first.entry(a).or_default().push(b);
+        }
+        for (a, list) in by_first {
+            out += &format!("\n- {prefix}:{a}{} {says}", label_of(&labels, a));
+            for b in list.iter().take(8) {
+                out += &format!(" {other}:{b}{};", label_of(&labels, b));
+            }
+        }
+    }
+    if !out.is_empty() {
+        out.insert_str(0, " In the data:");
+    }
+    Ok(out)
+}
+
+/// The IRIs `?a` and `?b` of each row; none without an answer in time.
+async fn pairs(state: &AppState, query: &str, limit: Duration) -> Vec<(String, String)> {
+    let Some(Ok(body)) = run(state, query, limit).await else {
+        return Vec::new();
+    };
+    let rows = body["results"]["bindings"].as_array();
+    rows.into_iter()
+        .flatten()
+        .filter_map(|r| {
+            let iri = |v: &str| r[v]["value"].as_str().map(str::to_owned);
+            Some((iri("a")?, iri("b")?))
+        })
+        .collect()
 }
 
 /// Runs a query for the server's own use. `None`: no engine, not reachable
@@ -1835,6 +2128,33 @@ mod tests {
         .map(ToString::to_string)
         .collect();
         assert_eq!(ids.len(), 3, "{ids:?}");
+    }
+
+    #[test]
+    fn finds_misused_names() {
+        let problem = |q: &str| misused_names(q).unwrap_or_default();
+        assert!(problem("{ ?i obd:P1 ob:E6 }").contains("write obe:E6"));
+        assert!(problem("{ ?i ob:P1 ?x }").contains("write obd:P1"));
+        assert!(problem("{ ?i obd:E6 ?x }").contains("obd:E6 is not a property"));
+        assert!(problem("{ ?i obd:P16obe:E36 }").contains("obd:P16obe:E36"));
+        for path in ["obe:P2*", "obd:P1/obe:P2", "^obe:P2", "obe:P2+"] {
+            assert!(
+                problem(&format!("{{ ?i {path} obe:E1 }}")).contains("write obd:P2"),
+                "{path}"
+            );
+        }
+        for fine in [
+            "{ ?i obd:P1/obd:P2* obe:E5; a ob:Item, obno:P3 . ?s ob:rank ob:NormalRank; obv:P1 ?v; obq:P2 ?q }",
+            "{ obe:P2 rdfs:label ?l . ?i ?p ?v } VALUES ?p { obd:P1 obd:P2 }",
+            "{ ?i rdfs:label \"ob:E5 \\\" ob:E6\" ; skos:altLabel '''it's ob:E7''' } # ob:E8",
+            "{ ?i ?p <https://x.org/ob:E5> . FILTER(?n < 5 && ?n>3) }",
+            "PREFIX ob: <https://other.example/> SELECT * { ?i a ob:E5 }",
+            "{ ?i rdfs:label \"unfinished ob:E5",
+        ] {
+            assert_eq!(misused_names(fine), None, "{fine}");
+        }
+        // What follows a comparison is still read.
+        assert!(misused_names("{ FILTER(?a<?b) ?i obd:P1 ob:E6 }").is_some());
     }
 
     #[test]

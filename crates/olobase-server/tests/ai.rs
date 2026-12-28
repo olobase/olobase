@@ -68,12 +68,24 @@ fn last(body: &Value) -> &str {
     m["content"].as_str().unwrap()
 }
 
-/// A stand-in for QLever: refuses queries that contain `BROKEN`.
+/// A stand-in for QLever: refuses queries that contain `BROKEN`, and finds
+/// nothing for those with `EMPTY`.
 async fn engine() -> String {
     async fn answer(body: String) -> Response {
         if body.contains("BROKEN") {
             let e = json!({ "exception": "Invalid SPARQL query: BROKEN" });
             return (Status::BAD_REQUEST, axum::Json(e)).into_response();
+        }
+        if body.contains("EMPTY") {
+            let none = json!({ "head": { "vars": [] }, "results": { "bindings": [] } });
+            return axum::Json(none).into_response();
+        }
+        // Where an item is used as a value; the body is URL-encoded.
+        if body.contains("DISTINCT") {
+            let iri = |v: &str| json!({ "type": "uri", "value": format!("https://data.example.org/{v}") });
+            let row = json!({ "a": iri("entity/E1"), "b": iri("prop/direct/P1") });
+            let found = json!({ "head": { "vars": ["a", "b"] }, "results": { "bindings": [row] } });
+            return axum::Json(found).into_response();
         }
         axum::Json(
             json!({ "head": { "vars": ["type"] }, "results": { "bindings": [
@@ -372,11 +384,14 @@ async fn writes_a_query() {
         system.contains("P1 instance_of \"örneği\" item"),
         "{system}"
     );
-    assert!(system.contains("E1 \"insan\""), "types in use: {system}");
+    assert!(
+        system.contains("obe:E1 \"insan\""),
+        "types in use: {system}"
+    );
     assert!(last(&asked[0].2).contains("all people"));
     assert!(last(&asked[0].2).contains("language `tr`"));
     let found = last(&asked[1].2);
-    assert!(found.contains("\"human\": E1 \"insan\""), "{found}");
+    assert!(found.contains("\"human\": obe:E1 \"insan\""), "{found}");
     assert!(found.contains("\"unicorn\": nothing"), "{found}");
     assert!(last(&asked[2].2).contains("Invalid SPARQL query: BROKEN"));
     assert_eq!(asked[2].2["system"], asked[0].2["system"], "cacheable");
@@ -417,6 +432,43 @@ async fn does_not_trust_the_model() {
         (StatusCode::BAD_GATEWAY, &json!("model_error"))
     );
     assert!(!b.to_string().contains("organization"), "{b}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn asks_again_when_nothing_is_found() {
+    let Some((app, provider)) = ready().await else {
+        return;
+    };
+    let ask = json!({ "task": "write", "question": "x" });
+    let says = |q: &str| provider.will_say(&format!("```sparql\n{q}\n```\nAbout {q}"));
+    let empty = "SELECT ?EMPTY WHERE { ?EMPTY obp:P1 ?s . ?s obv:P2 obe:E1 }";
+    let good = "SELECT ?i WHERE { ?i obd:P1 obe:E1 }";
+
+    // A name that cannot exist, then nothing found, then right.
+    says("SELECT ?i WHERE { ?i obd:P1 ob:E1 }");
+    says("SELECT ?EMPTY WHERE { ?EMPTY obp:P1 ?s . ?s obv:P1 obe:E1 }");
+    says(good);
+    let (_, b) = app.post("/ai/sparql", ask.clone()).await;
+    assert_eq!(b["query"], format!("{good}\n"));
+    assert_eq!(b["check"], json!({ "ok": true }));
+    let asked = provider.requests();
+    assert!(last(&asked[1].2).contains("ob:E1 does not exist: write obe:E1"));
+    let why = last(&asked[2].2);
+    assert!(why.contains("finds nothing"), "{why}");
+    assert!(
+        why.contains("obe:E1 \"human\" is the value of obd:P1 \"instance of\""),
+        "{why}"
+    );
+
+    // Asked only once; the first query stays if the next is no better.
+    for second in [empty, "SELECT ?i WHERE { BROKEN }"] {
+        says("SELECT ?EMPTY WHERE { ?EMPTY obd:P1 obe:E1 }");
+        says(second);
+        let (_, b) = app.post("/ai/sparql", ask.clone()).await;
+        assert_eq!(b["query"], "SELECT ?EMPTY WHERE { ?EMPTY obd:P1 obe:E1 }\n");
+        assert_eq!(b["check"], json!({ "ok": true }));
+        assert_eq!(provider.requests().len(), 2);
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
