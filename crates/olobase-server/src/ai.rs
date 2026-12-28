@@ -1502,6 +1502,7 @@ const VOCABULARY: &str = r#"You help people query an Olobase knowledge graph wit
 - This is not Wikidata: never use wd:, wdt:, p:, ps:, pq: or Wikidata IDs from memory. Use only IDs listed below, given in the conversation or looked up.
 - These prefixes are predefined; write no PREFIX lines for them: ob, obe, obd, obp, obv, obq, obr, obs, obno, obvn, obqn, obrn, rdf, rdfs, xsd, skos, schema, owl, geo.
 - Give variables speaking names. Put LIMIT 100 on queries that can return many rows, unless the request asks for all or for a number.
+- A condition of the request is required. A detail only to be shown may be missing for some items: put it in OPTIONAL, so that no item is lost.
 - Return the items themselves (?item); the user sees their labels anyway. Add rdfs:label only when the query filters or sorts by it.
 
 # Vocabulary
@@ -1512,7 +1513,8 @@ const VOCABULARY: &str = r#"You help people query an Olobase knowledge graph wit
 - obp:P1 goes to the statement node. On that node: obv:P1 main value, obq:P2 qualifier value, ob:rank (ob:PreferredRank, ob:NormalRank, ob:DeprecatedRank), ob:reference to a node with obr:P3 values, obvn:P1 to a quantity's node with ob:amount, ob:unit (an item), ob:lowerBound, ob:upperBound. The numbers belong together: `?item obp:P1 ?s . ?s obv:P1 ?value`.
 - A property goes from the items of the schemas that list it to the value, not back. For what is true "at", "in" or "as" something (a date, a role), look for a qualifier.
 - Only what is listed as a type is a type. A word like "doctor" may instead be the value of another property, such as an occupation.
-- An unknown value is a blank node. "No value" is the class obno:P1 on the entity and on its statement node: `?item a obno:P1, ob:Item` finds the entities that have no value for P1.
+- An unknown value is a blank node.
+- Missing and "no value" are different. Missing, the usual case: nobody has entered anything. Find it with `FILTER NOT EXISTS { ?item obp:P1 ?s }`. "No value", rare: someone recorded that there is none, as the class obno:P1 on the entity and on its statement node. `?item a obno:P1, ob:Item` finds these entities.
 
 # Values by datatype
 - item, property: IRI (obe:E5). url: IRI. string, external_id: plain string. text: string with a language tag; compare with STR().
@@ -1764,7 +1766,7 @@ async fn check_query(
     if crate::sparql::uses_service(query) {
         return Ok(Some(Err("SERVICE is not allowed here".into())));
     }
-    if let Some(problem) = misused_names(query) {
+    if let Some(problem) = misused_names(query, state.catalog.type_property()) {
         return Ok(Some(Err(problem)));
     }
     let ids: Vec<String> = entities_in(query).iter().map(ToString::to_string).collect();
@@ -1860,9 +1862,19 @@ fn prefixed(names: &str) -> impl Iterator<Item = (&str, &str, &str, &str)> {
     })
 }
 
+/// Whether the text ends with `a` or `rdf:type` in the place of a property.
+fn after_type(before: &str) -> bool {
+    let trimmed = before.trim_end();
+    trimmed.len() < before.len()
+        && trimmed
+            .rsplit(char::is_whitespace)
+            .next()
+            .is_some_and(|word| word == "a" || word == "rdf:type")
+}
+
 /// Names no data can have, such as `ob:E5` for `obe:E5`. The engine accepts
 /// them and finds nothing.
-fn misused_names(query: &str) -> Option<String> {
+fn misused_names(query: &str, type_property: Option<PropertyId>) -> Option<String> {
     let names = names_only(query);
     // Prefixes of the query's own may mean something else.
     if names.to_ascii_lowercase().contains("prefix ob") {
@@ -1883,6 +1895,11 @@ fn misused_names(query: &str) -> Option<String> {
             && (before.ends_with(['^', '/', '|']) || after.starts_with(['+', '*', '/', '|']))
         {
             format!("obe:{local} cannot stand in a path: write obd:{local}")
+        } else if prefix == "obe" && local.starts_with('E') && after_type(before) {
+            format!(
+                "`a obe:{local}` finds nothing: `a` is only for classes such as ob:Item; the type of an item is the value of a property{}",
+                type_property.map_or(String::new(), |p| format!(", so write obd:{p} obe:{local}"))
+            )
         } else if PROPERTY_PREFIXES.contains(&prefix) && !property {
             format!(
                 "{prefix}:{local} is not a property: {prefix}: takes one property ID, as in {prefix}:P1; items are written obe:E5"
@@ -1929,6 +1946,10 @@ async fn why_empty(state: &AppState, query: &str, chain: &[LangTag]) -> Result<S
                 );
             }
         }
+    }
+
+    if used.contains_key("obno") {
+        out += "\n- obno: finds only what someone recorded as having no value. Where the information is just missing, use FILTER NOT EXISTS { ?item obp:P1 ?s } with the property's ID.";
     }
 
     let values = |prefix: &str, ids: Vec<String>| -> String {
@@ -1984,6 +2005,18 @@ async fn why_empty(state: &AppState, query: &str, chain: &[LangTag]) -> Result<S
         let both = |(x, y): (String, String)| Some((id(&x, a)?, id(&y, b)?));
         found.into_iter().filter_map(both).collect()
     };
+    let types_of = ids(types, &ns.direct, &ns.entity);
+    // Only when the engine has answered, with all there is.
+    if !types_of.is_empty() && types_of.len() < 30 {
+        for p in properties
+            .iter()
+            .filter(|p| types_of.iter().all(|(a, _)| a != *p))
+        {
+            out += &format!(
+                "\n- No item of any type has a value for obd:{p}. If the request asks for it only \"if known\", put it in OPTIONAL."
+            );
+        }
+    }
     let sections = [
         (
             "obe",
@@ -1991,12 +2024,7 @@ async fn why_empty(state: &AppState, query: &str, chain: &[LangTag]) -> Result<S
             "obd",
             ids(used_as, &ns.entity, &ns.direct),
         ),
-        (
-            "obd",
-            "is a property of items of the type",
-            "obe",
-            ids(types, &ns.direct, &ns.entity),
-        ),
+        ("obd", "is a property of items of the type", "obe", types_of),
         (
             "obp",
             "has statements with the qualifiers",
@@ -2132,7 +2160,14 @@ mod tests {
 
     #[test]
     fn finds_misused_names() {
-        let problem = |q: &str| misused_names(q).unwrap_or_default();
+        let p1 = "P1".parse().ok();
+        let problem = |q: &str| misused_names(q, p1).unwrap_or_default();
+        for a in ["a", "rdf:type"] {
+            assert!(
+                problem(&format!("{{ ?i {a} obe:E3 ; obd:P2 ?x }}"))
+                    .contains("write obd:P1 obe:E3")
+            );
+        }
         assert!(problem("{ ?i obd:P1 ob:E6 }").contains("write obe:E6"));
         assert!(problem("{ ?i ob:P1 ?x }").contains("write obd:P1"));
         assert!(problem("{ ?i obd:E6 ?x }").contains("obd:E6 is not a property"));
@@ -2144,6 +2179,7 @@ mod tests {
             );
         }
         for fine in [
+            "{ ?i ?a obe:E3 . ?i a ?t }",
             "{ ?i obd:P1/obd:P2* obe:E5; a ob:Item, obno:P3 . ?s ob:rank ob:NormalRank; obv:P1 ?v; obq:P2 ?q }",
             "{ obe:P2 rdfs:label ?l . ?i ?p ?v } VALUES ?p { obd:P1 obd:P2 }",
             "{ ?i rdfs:label \"ob:E5 \\\" ob:E6\" ; skos:altLabel '''it's ob:E7''' } # ob:E8",
@@ -2151,10 +2187,10 @@ mod tests {
             "PREFIX ob: <https://other.example/> SELECT * { ?i a ob:E5 }",
             "{ ?i rdfs:label \"unfinished ob:E5",
         ] {
-            assert_eq!(misused_names(fine), None, "{fine}");
+            assert_eq!(misused_names(fine, p1), None, "{fine}");
         }
         // What follows a comparison is still read.
-        assert!(misused_names("{ FILTER(?a<?b) ?i obd:P1 ob:E6 }").is_some());
+        assert!(misused_names("{ FILTER(?a<?b) ?i obd:P1 ob:E6 }", p1).is_some());
     }
 
     #[test]

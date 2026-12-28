@@ -460,6 +460,12 @@ async fn asks_again_when_nothing_is_found() {
         "{why}"
     );
 
+    // Missing is not "no value".
+    says("SELECT ?EMPTY WHERE { ?EMPTY a obno:P1, ob:Item }");
+    says("SELECT ?i WHERE { ?i a ob:Item FILTER NOT EXISTS { ?i obp:P1 ?s } }");
+    app.post("/ai/sparql", ask.clone()).await;
+    assert!(last(&provider.requests()[1].2).contains("use FILTER NOT EXISTS"));
+
     // Asked only once; the first query stays if the next is no better.
     for second in [empty, "SELECT ?i WHERE { BROKEN }"] {
         says("SELECT ?EMPTY WHERE { ?EMPTY obd:P1 obe:E1 }");
