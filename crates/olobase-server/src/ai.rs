@@ -160,6 +160,8 @@ impl Log {
 /// Calls models over HTTP.
 pub struct AiClient {
     http: reqwest::Client,
+    /// How the data is connected, and when that was asked.
+    shape: tokio::sync::Mutex<Option<(Instant, Arc<Shape>)>>,
 }
 
 impl Default for AiClient {
@@ -171,6 +173,7 @@ impl Default for AiClient {
                 .redirect(reqwest::redirect::Policy::none())
                 .build()
                 .expect("HTTP client"),
+            shape: tokio::sync::Mutex::new(None),
         }
     }
 }
@@ -1514,13 +1517,29 @@ const VOCABULARY: &str = r#"You help people query an Olobase knowledge graph wit
 - A property goes from the items of the schemas that list it to the value, not back. For what is true "at", "in" or "as" something (a date, a role), look for a qualifier.
 - Only what is listed as a type is a type. A word like "doctor" may instead be the value of another property, such as an occupation.
 - An unknown value is a blank node.
-- Missing and "no value" are different. Missing, the usual case: nobody has entered anything. Find it with `FILTER NOT EXISTS { ?item obp:P1 ?s }`. "No value", rare: someone recorded that there is none, as the class obno:P1 on the entity and on its statement node. `?item a obno:P1, ob:Item` finds these entities.
+- Missing and "no value" are different. Missing, the usual case: nobody has entered anything. Find it with `FILTER NOT EXISTS { ?item obp:P1 ?s }`. "No value", rare: someone recorded that there is none, as the class obno: with the ID of the property that has none, on the entity and on its statement node. `?item a obno:P7, ob:Item` finds the entities without a P7.
 
 # Values by datatype
 - item, property: IRI (obe:E5). url: IRI. string, external_id: plain string. text: string with a language tag; compare with STR().
 - quantity: xsd:decimal, without the unit.
 - time: xsd:date, xsd:gYear, xsd:gYearMonth or xsd:dateTime, by precision, mixed in one property. For years use YEAR(?date).
 - globe_coordinate: geo:wktLiteral "POINT(longitude latitude)".
+
+# Examples
+They come from another database, about films, where P901 is "instance of", P902 "director", P903 "length", P904 "filmed in", P905 "located in", P906 "cast member", P907 "character", P908 "start date", P909 "end date", P910 "head of studio", P911 "release date", E901 "film", E902 "Norway", E903 "Hamlet", E904 "a studio". Never use these IDs; take the way they are put together.
+- Films released since 2010, with their length if known. The length is only shown, so it is OPTIONAL:
+SELECT ?film ?length { ?film obd:P901 obe:E901 ; obd:P911 ?date . FILTER(YEAR(?date) >= 2010) OPTIONAL { ?film obd:P903 ?length } }
+- Films shot in Norway. Places are inside other places, so follow "located in" any number of steps:
+SELECT DISTINCT ?film { ?film obd:P904/obd:P905* obe:E902 }
+- Who played Hamlet, and in which film? The character is a qualifier of the cast member:
+SELECT ?actor ?film { ?film obp:P906 ?s . ?s obv:P906 ?actor ; obq:P907 obe:E903 }
+- Who headed the studio in 1995? Former values are statements with dates:
+SELECT ?person { obe:E904 obp:P910 ?s . ?s obv:P910 ?person ; obq:P908 ?from . FILTER(YEAR(?from) <= 1995) OPTIONAL { ?s obq:P909 ?to } FILTER(!BOUND(?to) || YEAR(?to) >= 1995) }
+- Films with no director in the data, then films recorded as having none:
+SELECT ?film { ?film obd:P901 obe:E901 . FILTER NOT EXISTS { ?film obp:P902 ?s } }
+SELECT ?film { ?film obd:P901 obe:E901 ; a obno:P902 }
+- Directors of more than five films, most films first:
+SELECT ?director (COUNT(DISTINCT ?film) AS ?films) { ?film obd:P901 obe:E901 ; obd:P902 ?director } GROUP BY ?director HAVING(COUNT(DISTINCT ?film) > 5) ORDER BY DESC(?films)
 
 # Looking names up
 If the request names an item or property whose ID you do not know, answer with nothing but lines of this form, and you will get what was found:
@@ -1576,8 +1595,13 @@ async fn system_prompt(state: &AppState, chain: &[LangTag]) -> Result<String, Ap
         Some(p) => used_types(state, p).await,
         None => Vec::new(),
     };
+    let shape = match type_property {
+        Some(p) => shape(state, p, &listed).await,
+        None => Arc::default(),
+    };
     let mut ids: Vec<String> = listed.iter().map(ToString::to_string).collect();
     ids.extend(types.iter().cloned());
+    ids.extend(shape.types().map(str::to_owned));
     for s in schemas.iter() {
         ids.push(s.id.to_string());
         for items in s.doc.applies_to.iter().flat_map(|a| a.values()) {
@@ -1611,6 +1635,7 @@ async fn system_prompt(state: &AppState, chain: &[LangTag]) -> Result<String, Ap
             out.push('\n');
         }
     }
+    out += &shape.text(&labels);
     if !schemas.is_empty() {
         out += "\n# Schemas (which properties items of a type have)\n";
         for s in schemas.iter().take(50) {
@@ -1638,6 +1663,165 @@ async fn system_prompt(state: &AppState, chain: &[LangTag]) -> Result<String, Ap
         }
     }
     Ok(out)
+}
+
+/// How the data is connected: only IDs of types and properties, no items
+/// and no values.
+#[derive(Debug, Default)]
+struct Shape {
+    /// Type, property, type of the value (none: not an item with a type);
+    /// most used first.
+    links: Vec<(String, String, Option<String>)>,
+    /// Property, and a qualifier on its statements; most used first.
+    qualifiers: Vec<(String, String)>,
+}
+
+impl Shape {
+    const TYPES: usize = 25;
+    const PROPERTIES: usize = 15;
+    const TARGETS: usize = 4;
+
+    /// The types it mentions.
+    fn types(&self) -> impl Iterator<Item = &str> {
+        self.links
+            .iter()
+            .flat_map(|(a, _, b)| std::iter::once(a.as_str()).chain(b.as_deref()))
+    }
+
+    /// Properties that lead from a value on to the next, like "located in".
+    fn chains(&self) -> BTreeSet<&str> {
+        let starts: BTreeSet<(&str, &str)> = self
+            .links
+            .iter()
+            .map(|(a, p, _)| (a.as_str(), p.as_str()))
+            .collect();
+        self.links
+            .iter()
+            .filter(|(_, p, b)| b.as_deref().is_some_and(|b| starts.contains(&(b, p))))
+            .map(|(_, p, _)| p.as_str())
+            .collect()
+    }
+
+    fn text(&self, labels: &BTreeMap<String, Value>) -> String {
+        /// A property and the types of its values.
+        type Link<'a> = (&'a str, Vec<&'a str>);
+        let mut types: Vec<(&str, Vec<Link>)> = Vec::new();
+        for (a, p, b) in &self.links {
+            let i = types.iter().position(|(t, _)| t == a).unwrap_or_else(|| {
+                types.push((a, Vec::new()));
+                types.len() - 1
+            });
+            let properties = &mut types[i].1;
+            let j = properties
+                .iter()
+                .position(|(q, _)| q == p)
+                .unwrap_or_else(|| {
+                    properties.push((p, Vec::new()));
+                    properties.len() - 1
+                });
+            let targets = &mut properties[j].1;
+            targets.extend(b.as_deref());
+        }
+        if types.is_empty() {
+            return String::new();
+        }
+        let named = |prefix: &str, id: &str| format!("{prefix}:{id}{}", label_of(labels, id));
+        let mut out = "\n# How the data is connected (the properties that items of a type really have, → the types of their values)\n".to_owned();
+        types.truncate(Self::TYPES);
+        for (t, mut properties) in types {
+            properties.truncate(Self::PROPERTIES);
+            // Counts change all the time; the text should not.
+            properties.sort_by_key(|(p, _)| p[1..].parse::<u64>().unwrap_or(u64::MAX));
+            let list: Vec<String> = properties
+                .into_iter()
+                .map(|(p, mut targets)| {
+                    targets.truncate(Self::TARGETS);
+                    targets.sort_unstable();
+                    let targets: Vec<String> = targets.iter().map(|b| named("obe", b)).collect();
+                    let arrow = if targets.is_empty() { "" } else { " → " };
+                    format!("{}{arrow}{}", named("obd", p), targets.join(" or "))
+                })
+                .collect();
+            out += &format!("{}: {}\n", named("obe", t), list.join("; "));
+        }
+        let mut qualifiers: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+        for (p, q) in &self.qualifiers {
+            qualifiers.entry(p).or_default().push(q);
+        }
+        if !qualifiers.is_empty() {
+            out += "Qualifiers in use, on the statements of:\n";
+            for (p, mut list) in qualifiers {
+                list.truncate(Self::PROPERTIES);
+                list.sort_unstable();
+                let list: Vec<String> = list.iter().map(|q| named("obq", q)).collect();
+                out += &format!("{}: {}\n", named("obp", p), list.join(", "));
+            }
+        }
+        for p in self.chains() {
+            out += &format!(
+                "{} goes on from value to value: obd:{p}+ also finds what is several steps away. Use it unless only the next step is meant.\n",
+                named("obd", p)
+            );
+        }
+        out
+    }
+}
+
+/// The shape of the data, asked again every few minutes. Empty when the
+/// engine cannot say in time; the model then works without it.
+async fn shape(state: &AppState, type_property: PropertyId, listed: &[PropertyId]) -> Arc<Shape> {
+    const KEEP: Duration = Duration::from_secs(600);
+    const LIMIT: Duration = Duration::from_secs(10);
+    let mut kept = state.ai.shape.lock().await;
+    if let Some((at, shape)) = &*kept
+        && at.elapsed() < KEEP
+    {
+        return shape.clone();
+    }
+    let values =
+        |prefix: &str| -> String { listed.iter().map(|p| format!(" {prefix}:{p}")).collect() };
+    let links = format!(
+        "SELECT ?a ?p ?b (COUNT(?s) AS ?n) WHERE {{ VALUES ?p {{{} }} ?s ?p ?o . ?s obd:{type_property} ?a . OPTIONAL {{ ?o obd:{type_property} ?b }} }} GROUP BY ?a ?p ?b ORDER BY DESC(?n) ?a ?p ?b LIMIT 1500",
+        values("obd")
+    );
+    let qualifiers = format!(
+        "SELECT ?a ?b (COUNT(?s) AS ?n) WHERE {{ VALUES ?b {{{} }} ?s ?b ?v . ?x ?a ?s }} GROUP BY ?a ?b ORDER BY DESC(?n) ?a ?b LIMIT 500",
+        values("obq")
+    );
+    let (links, qualifiers) =
+        tokio::join!(run(state, &links, LIMIT), pairs(state, &qualifiers, LIMIT));
+    let ns = olobase_core::rdf::Namespaces::new(&state.base_iri);
+    let id = |iri: &str, ns: &str| {
+        let id = iri.strip_prefix(ns)?;
+        id.parse::<EntityId>().ok().map(|_| id.to_owned())
+    };
+    let rows = match &links {
+        Some(Ok(v)) => v["results"]["bindings"].as_array(),
+        _ => None,
+    };
+    let type_property = type_property.to_string();
+    let shape = Arc::new(Shape {
+        links: rows
+            .into_iter()
+            .flatten()
+            .filter_map(|r| {
+                let value = |v: &str, ns: &str| id(r[v]["value"].as_str()?, ns);
+                let b = value("b", &ns.entity);
+                Some((value("a", &ns.entity)?, value("p", &ns.direct)?, b))
+            })
+            .filter(|(_, p, _)| *p != type_property)
+            .collect(),
+        qualifiers: qualifiers
+            .iter()
+            .filter_map(|(p, q)| Some((id(p, &ns.prop)?, id(q, &ns.qualifier)?)))
+            .collect(),
+    });
+    // Still empty: there may be data in a moment. No answer in time: do not
+    // let every question wait for it.
+    if !shape.links.is_empty() || rows.is_none() {
+        *kept = Some((Instant::now(), shape.clone()));
+    }
+    shape
 }
 
 fn number(p: &PropertyId) -> u64 {
@@ -2156,6 +2340,35 @@ mod tests {
         .map(ToString::to_string)
         .collect();
         assert_eq!(ids.len(), 3, "{ids:?}");
+    }
+
+    #[test]
+    fn describes_the_shape_of_the_data() {
+        let link = |a: &str, p: &str, b: &str| {
+            let b = (!b.is_empty()).then(|| b.to_owned());
+            (a.to_owned(), p.to_owned(), b)
+        };
+        let shape = Shape {
+            links: vec![
+                link("E1", "P10", "E2"),
+                link("E1", "P3", ""),
+                link("E2", "P10", "E3"),
+                link("E1", "P10", "E4"),
+            ],
+            qualifiers: vec![("P10".into(), "P5".into())],
+        };
+        let labels = BTreeMap::from([("P10".to_owned(), json!({ "value": "located in" }))]);
+        let text = shape.text(&labels);
+        for line in [
+            "obe:E1: obd:P3; obd:P10 \"located in\" → obe:E2 or obe:E4\n",
+            "obe:E2: obd:P10 \"located in\" → obe:E3\n",
+            "obp:P10 \"located in\": obq:P5\n",
+            "obd:P10 \"located in\" goes on from value to value: obd:P10+",
+        ] {
+            assert!(text.contains(line), "{line}: {text}");
+        }
+        assert_eq!(shape.chains().len(), 1);
+        assert_eq!(Shape::default().text(&labels), "");
     }
 
     #[test]

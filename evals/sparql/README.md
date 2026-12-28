@@ -1,6 +1,6 @@
 # How well does a model write SPARQL?
 
-30 questions with known answers for `POST /ai/sparql`, the help behind
+31 questions with known answers for `POST /ai/sparql`, the help behind
 **Ask AI** in the panel. Use them to compare language models, or to see whether
 a change to the instructions in `crates/olobase-server/src/ai.rs` helps.
 

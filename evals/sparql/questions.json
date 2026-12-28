@@ -92,6 +92,9 @@
    "query": "SELECT ?event { ?event obp:@participant ?s . ?s obv:@participant obe:@ferin ; obq:@role obe:@conductor }",
    "expect": [["@music_2023"], ["@music_2024"]]},
 
+  {"id": "if-known", "topic": "optional", "question": "List all novelists with their date of birth and, if it is known, their date of death.",
+   "query": "SELECT ?p ?b ?d { ?p obd:@occupation obe:@novelist ; obd:@date_of_birth ?b OPTIONAL { ?p obd:@date_of_death ?d } }",
+   "expect": [["@solen", "1921-03-14", "1998-11-02"], ["@varga", "1958-07", null], ["@bell", "1902", "1971"], ["@orlu", "1975-05-21", null]]},
   {"id": "not-in-the-data", "topic": "says that it cannot", "question": "What was the average July temperature in Estergard?",
    "query": null, "expect": null}
 ]

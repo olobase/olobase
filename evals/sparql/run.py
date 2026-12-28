@@ -164,7 +164,7 @@ class Server:
     def expected(self, q):
         if not isinstance(q["expect"], list):
             return q["expect"]
-        value = lambda v: self.ids[v[1:]] if isinstance(v, str) and v.startswith("@") else plain({"type": "literal", "value": str(v)})
+        value = lambda v: None if v is None else self.ids[v[1:]] if isinstance(v, str) and v.startswith("@") else plain({"type": "literal", "value": str(v)})
         return [tuple(map(value, row)) for row in q["expect"]]
 
 
