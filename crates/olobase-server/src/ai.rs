@@ -1515,6 +1515,8 @@ const VOCABULARY: &str = r#"You help people query an Olobase knowledge graph wit
 - obd:P1 goes from an entity straight to its best-ranked values. Use this unless qualifiers, references or ranks matter.
 - obp:P1 goes to the statement node. On that node: obv:P1 main value, obq:P2 qualifier value, ob:rank (ob:PreferredRank, ob:NormalRank, ob:DeprecatedRank), ob:reference to a node with obr:P3 values, obvn:P1 to a quantity's node with ob:amount, ob:unit (an item), ob:lowerBound, ob:upperBound. The numbers belong together: `?item obp:P1 ?s . ?s obv:P1 ?value`.
 - A property goes from the items of the schemas that list it to the value, not back. For what is true "at", "in" or "as" something (a date, a role), look for a qualifier.
+- Languages. Showing a name in a language is not a condition: `OPTIONAL { ?item rdfs:label ?name . FILTER(LANG(?name) = "fr") }` keeps items without a French name. "Items with a French name" is a condition: the same without OPTIONAL. "Without a French name": FILTER NOT EXISTS. For "French, else English", put one OPTIONAL after the other with the same variable. Without a language in the request, do not filter by language.
+- To search in a name, look at rdfs:label and skos:altLabel in all languages and ignore case: `FILTER(CONTAINS(LCASE(STR(?name)), "text in small letters"))`. Use SELECT DISTINCT then, as an item has several names.
 - Only what is listed as a type is a type. A word like "doctor" may instead be the value of another property, such as an occupation.
 - An unknown value is a blank node.
 - Missing and "no value" are different. Missing, the usual case: nobody has entered anything. Find it with `FILTER NOT EXISTS { ?item obp:P1 ?s }`. "No value", rare: someone recorded that there is none, as the class obno: with the ID of the property that has none, on the entity and on its statement node. `?item a obno:P7, ob:Item` finds the entities without a P7.
@@ -1533,6 +1535,8 @@ SELECT ?film ?length { ?film obd:P901 obe:E901 ; obd:P911 ?date . FILTER(YEAR(?d
 SELECT DISTINCT ?film { ?film obd:P904/obd:P905* obe:E902 }
 - Who played Hamlet, and in which film? The character is a qualifier of the cast member:
 SELECT ?actor ?film { ?film obp:P906 ?s . ?s obv:P906 ?actor ; obq:P907 obe:E903 }
+- Films with a French title, showing it:
+SELECT ?film ?title { ?film obd:P901 obe:E901 ; rdfs:label ?title . FILTER(LANG(?title) = "fr") }
 - Who headed the studio in 1995? Former values are statements with dates:
 SELECT ?person { obe:E904 obp:P910 ?s . ?s obv:P910 ?person ; obq:P908 ?from . FILTER(YEAR(?from) <= 1995) OPTIONAL { ?s obq:P909 ?to } FILTER(!BOUND(?to) || YEAR(?to) >= 1995) }
 - Films with no director in the data, then films recorded as having none:
