@@ -92,6 +92,20 @@ pub fn diff(before: Option<&EntityDoc>, after: &EntityDoc) -> Vec<Change> {
         &before.applies_to,
         &after.applies_to,
     );
+    let yes = |b: bool| b.then_some(true);
+    field(
+        &mut out,
+        "include_subtypes",
+        &yes(before.include_subtypes),
+        &yes(after.include_subtypes),
+    );
+    let some = |l: &Vec<_>| (!l.is_empty()).then(|| l.clone());
+    field(
+        &mut out,
+        "languages",
+        &some(&before.languages),
+        &some(&after.languages),
+    );
     if before.fields != after.fields {
         let wrap = |f: &Vec<_>| (!f.is_empty()).then(|| json(f));
         out.push(Change {

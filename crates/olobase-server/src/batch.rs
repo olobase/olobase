@@ -283,7 +283,15 @@ async fn try_write(
             .zip(&docs)
             .map(|(e, d)| (Some(e.id), d))
             .collect();
-        for (n, w) in store::all_schema_warnings(&mut tx, &schemas, type_property, &all).await? {
+        let mut types = store::Types::new(type_property, &schemas);
+        if types.with_subtypes {
+            types.subtype_property = match declared.get(state.catalog.subtype_key()) {
+                Some(id) => Some(*id),
+                None => store::subtype_property(&mut tx, &state.catalog, new_properties).await?,
+            };
+            types.written(&all);
+        }
+        for (n, w) in store::all_schema_warnings(&mut tx, &schemas, &mut types, &all).await? {
             warnings.push(at_entry(n, w, &WrittenKeys::default()));
         }
     }

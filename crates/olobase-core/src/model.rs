@@ -458,6 +458,14 @@ pub struct EntityDoc {
     /// Schemas only: the items the schema applies to, by type.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub applies_to: Option<TypeFilter>,
+    /// Schemas only: `applies_to` and the fields' `target` also match the
+    /// subtypes of the types they list (by the subtype property, one per
+    /// installation).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub include_subtypes: bool,
+    /// Schemas only: the languages a label is expected in.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub languages: Vec<LangTag>,
     /// Schemas only: the expected fields, in form order.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub fields: Vec<SchemaField>,
@@ -481,6 +489,8 @@ impl EntityDoc {
             formatter_url: None,
             equivalent_iri: None,
             applies_to: None,
+            include_subtypes: false,
+            languages: Vec::new(),
             fields: Vec::new(),
             labels: BTreeMap::new(),
             descriptions: BTreeMap::new(),
@@ -510,6 +520,10 @@ pub struct SchemaField {
     /// `false`: at most one value is expected (one per language for `text`).
     #[serde(default = "yes", skip_serializing_if = "is_true")]
     pub multiple: bool,
+    /// Every value is expected to name its source (a reference). Not for
+    /// qualifiers: they have no references of their own.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub reference: bool,
     /// `item` fields only: the expected types of the linked items.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target: Option<TypeFilter>,

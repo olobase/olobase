@@ -193,7 +193,7 @@ pub async fn run(
     let validation = ValidationConfig {
         languages: config.languages.clone(),
     };
-    let catalog = Catalog::new(&config.type_property);
+    let catalog = Catalog::new(&config.type_property, &config.subtype_property);
     catalog.reload(pool).await?;
 
     let names = read_names(pool, config, &catalog, file).await?;

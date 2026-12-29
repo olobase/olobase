@@ -146,6 +146,7 @@ async fn env() -> Option<Env> {
         ai_hourly: 60,
         create_properties: true,
         type_property: "instance_of".into(),
+        subtype_property: "subclass_of".into(),
         cors_origins: vec!["http://localhost:4200".into()],
         trusted_proxies: vec![],
         admin: None,

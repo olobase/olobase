@@ -12,8 +12,9 @@ use axum::routing::{get, post, put};
 use axum::{Json, Router};
 use olobase_core::lang::{fallback_chain, pick};
 use olobase_core::rdf::{RdfContext, entity_triples, to_jsonld, to_ntriples, to_rdfxml, to_turtle};
+use olobase_core::schema::Supertypes;
 use olobase_core::{
-    Entity, EntityDoc, EntityId, EntityKind, LangTag, PropertyId, ValidationConfig,
+    Entity, EntityDoc, EntityId, EntityKind, ItemId, LangTag, PropertyId, ValidationConfig,
     ValidationError, referenced_ids,
 };
 use serde::Deserialize;
@@ -25,6 +26,7 @@ use crate::auth::{Actor, AuthError};
 use crate::batch;
 use crate::error::ApiError;
 use crate::keys::{self, NewProperty, OnUnknown, ResolvedKeys};
+use crate::report;
 use crate::store::{self, NewProperties, WriteInput};
 
 pub fn router(state: Arc<AppState>) -> Router {
@@ -83,6 +85,9 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/entities/{id}/revisions/{rev}", get(revision))
         .route("/entities/{id}/diff", get(diff))
         .route("/entities/{id}/links", get(links))
+        .route("/entities/{id}/report", get(report::read).post(report::run))
+        .route("/entities/{id}/report/items", get(report::items))
+        .route("/supertypes", get(supertypes))
         .route("/recent-changes", get(recent_changes))
         .route("/search", get(search))
         .route("/search/complete", get(complete))
@@ -234,7 +239,7 @@ pub(crate) fn key_label_lang(validation: &ValidationConfig, fallback: &[LangTag]
         .unwrap_or_else(|| "en".parse().expect("valid language tag"))
 }
 
-fn parse_id(s: &str) -> Result<EntityId, ApiError> {
+pub(crate) fn parse_id(s: &str) -> Result<EntityId, ApiError> {
     s.parse().map_err(|_| ApiError::NotFound(s.to_owned()))
 }
 
@@ -1696,6 +1701,9 @@ async fn sparql_model(
                 "applies_to": s.doc.applies_to,
                 "fields": s.doc.fields,
             });
+            if s.doc.include_subtypes {
+                v["include_subtypes"] = json!(true);
+            }
             if let Some(k) = &s.doc.key {
                 v["key"] = json!(k);
             }
@@ -2125,6 +2133,9 @@ struct SearchParams {
     /// `E4,E5`: only items of these types (by the type property).
     #[serde(rename = "type")]
     type_ids: Option<String>,
+    /// With `type`: also items of their subtypes.
+    #[serde(default)]
+    subtypes: bool,
     lang: Option<String>,
     limit: Option<i64>,
     offset: Option<i64>,
@@ -2151,7 +2162,7 @@ fn search_text(q: Option<String>) -> Result<String, ApiError> {
 }
 
 /// The `type` parameter: `E4,E5`.
-fn item_ids(list: &str) -> Result<Vec<String>, ApiError> {
+fn item_ids(list: &str, param: &str) -> Result<Vec<String>, ApiError> {
     list.split(',')
         .map(|t| {
             t.trim()
@@ -2159,7 +2170,46 @@ fn item_ids(list: &str) -> Result<Vec<String>, ApiError> {
                 .map(|i| i.to_string())
         })
         .collect::<Result<_, _>>()
-        .map_err(|e| ApiError::BadRequest(format!("`type`: {e}")))
+        .map_err(|e| ApiError::BadRequest(format!("`{param}`: {e}")))
+}
+
+#[derive(Deserialize)]
+struct SupertypesParams {
+    /// `E4,E5`; none: only the property.
+    ids: Option<String>,
+}
+
+/// `GET /supertypes?ids=E4,E5`: what these types are subtypes of, directly
+/// or not, by the subtype property. Types without any are left out.
+async fn supertypes(
+    State(state): State<Arc<AppState>>,
+    Query(params): Query<SupertypesParams>,
+) -> Result<Response, ApiError> {
+    let list = params.ids.unwrap_or_default();
+    let ids = match list.trim() {
+        "" => Vec::new(),
+        list => item_ids(list, "ids")?,
+    };
+    if ids.len() > LABELS_MAX {
+        return Err(ApiError::BadRequest(format!(
+            "at most {LABELS_MAX} IDs per request"
+        )));
+    }
+    let mut out = BTreeMap::new();
+    if let (Some(p), false) = (state.catalog.subtype_property(), ids.is_empty()) {
+        let types: BTreeSet<ItemId> = ids.iter().filter_map(|i| i.parse().ok()).collect();
+        let mut known = Supertypes::default();
+        let mut conn = state.pool.acquire().await?;
+        store::load_supertypes(&mut conn, p, &mut known, types.clone()).await?;
+        for t in types {
+            let mut up = known.with_supertypes(&[t].into());
+            up.remove(&t);
+            if !up.is_empty() {
+                out.insert(t.to_string(), up);
+            }
+        }
+    }
+    Ok(Json(json!({ "property": state.catalog.subtype_key(), "supertypes": out })).into_response())
 }
 
 #[derive(Deserialize)]
@@ -2185,7 +2235,11 @@ async fn complete(
             "`limit` must be 1 to {COMPLETE_MAX}"
         )));
     }
-    let ids = params.type_ids.as_deref().map(item_ids).transpose()?;
+    let ids = params
+        .type_ids
+        .as_deref()
+        .map(|t| item_ids(t, "type"))
+        .transpose()?;
     let type_property = state.catalog.type_property().map(|p| p.to_string());
     let query = crate::search::SearchQuery {
         kind: parse_kind(params.kind.as_deref())?,
@@ -2237,7 +2291,10 @@ async fn search(
     let types = match params.type_ids.as_deref() {
         None => None,
         Some(list) => {
-            let ids = item_ids(list)?;
+            let mut ids = item_ids(list, "type")?;
+            if let (true, Some(p)) = (params.subtypes, state.catalog.subtype_property()) {
+                ids = store::with_subtypes(&state.pool, p, &ids).await?;
+            }
             match state.catalog.type_property() {
                 Some(p) => Some((p.to_string(), ids)),
                 // No type property yet: nothing has a type.

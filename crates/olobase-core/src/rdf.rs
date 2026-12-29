@@ -283,6 +283,20 @@ impl Gen<'_> {
         if let Some(filter) = &doc.applies_to {
             self.type_filter(subject, &format!("{OB}appliesTo"), filter);
         }
+        if doc.include_subtypes {
+            self.add(
+                subject,
+                &format!("{OB}includeSubtypes"),
+                Term::typed("true", "boolean"),
+            );
+        }
+        for lang in &doc.languages {
+            self.add(
+                subject,
+                &format!("{OB}language"),
+                Term::typed(lang.as_str(), "language"),
+            );
+        }
         for (i, field) in doc.fields.iter().enumerate() {
             let node = Term::Blank(format!("{id}-f{i}"));
             self.add(subject, &format!("{OB}field"), node.clone());
@@ -321,6 +335,13 @@ impl Gen<'_> {
             &format!("{OB}multiple"),
             Term::typed(field.multiple.to_string(), "boolean"),
         );
+        if field.reference {
+            self.add(
+                node,
+                &format!("{OB}referenceExpected"),
+                Term::typed("true", "boolean"),
+            );
+        }
         if let Some(target) = &field.target {
             self.type_filter(node, &format!("{OB}target"), target);
         }

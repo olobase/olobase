@@ -444,6 +444,35 @@ async fn responses_fit_the_document() {
         fits(&spec, "post", "/ai/sparql", s, &b);
     }
 
+    // Schema report.
+    let (s, schema) = app
+        .post(
+            "/entities",
+            json!({"kind":"schema","key":"checked","labels":{"en":"Checked"},
+                   "applies_to":{"instance_of":["E1"]},"include_subtypes":true,"languages":["en","tr"],
+                   "fields":[{"property":"checked_on","type":"time","required":true,"reference":true}]}),
+        )
+        .await;
+    fits(&spec, "post", "/entities", s, &schema);
+    let path = format!("/entities/{}/report", schema["id"].as_str().unwrap());
+    let (s, b) = app.post(&path, json!({})).await;
+    assert_eq!(s, StatusCode::ACCEPTED, "{b}");
+    fits(&spec, "post", "/entities/{id}/report", s, &b);
+    let report = loop {
+        let (s, b) = app.get(&path).await;
+        fits(&spec, "get", "/entities/{id}/report", s, &b);
+        if b.get("running").is_none() {
+            break b;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    };
+    let finding = &report["result"]["findings"][0]["id"];
+    let (s, b) = app.get(&format!("{path}/items?finding={finding}")).await;
+    assert!(!b["items"].as_array().unwrap().is_empty(), "{b}");
+    fits(&spec, "get", "/entities/{id}/report/items", s, &b);
+    let (s, b) = app.get("/supertypes?ids=E1").await;
+    fits(&spec, "get", "/supertypes", s, &b);
+
     // Refused: another entity links to it.
     let r = app
         .http

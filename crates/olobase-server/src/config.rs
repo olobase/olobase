@@ -45,6 +45,9 @@ pub struct Config {
     pub create_properties: bool,
     /// Key of the type property: schemas apply to items by its values.
     pub type_property: String,
+    /// Key of the property that says a type is a subtype of another; for
+    /// schemas that include subtypes.
+    pub subtype_property: String,
     /// Origins allowed by CORS (`https://panel.example.org`); `["*"]` for any.
     pub cors_origins: Vec<String>,
     /// Reverse proxies whose `X-Forwarded-For` header is believed.
@@ -187,6 +190,19 @@ impl Default for LoginLimits {
             lockout_secs: 300,
             per_minute: 10,
         }
+    }
+}
+
+/// A setting that names a property by its key.
+fn key_var(value: Option<String>, var: &'static str, default: &str) -> Result<String, ConfigError> {
+    let key = value.as_deref().map_or(default, str::trim);
+    if olobase_core::validate::is_valid_key(key) {
+        Ok(key.to_owned())
+    } else {
+        Err(ConfigError::Invalid {
+            var,
+            message: format!("expected a property key, e.g. `{default}`"),
+        })
     }
 }
 
@@ -404,16 +420,16 @@ impl Config {
                     }
                 })
                 .collect::<Result<_, _>>()?,
-            type_property: match var("OLOBASE_TYPE_PROPERTY") {
-                None => "instance_of".into(),
-                Some(k) if olobase_core::validate::is_valid_key(k.trim()) => k.trim().to_owned(),
-                Some(_) => {
-                    return Err(ConfigError::Invalid {
-                        var: "OLOBASE_TYPE_PROPERTY",
-                        message: "expected a property key, e.g. `instance_of`".into(),
-                    });
-                }
-            },
+            type_property: key_var(
+                var("OLOBASE_TYPE_PROPERTY"),
+                "OLOBASE_TYPE_PROPERTY",
+                "instance_of",
+            )?,
+            subtype_property: key_var(
+                var("OLOBASE_SUBTYPE_PROPERTY"),
+                "OLOBASE_SUBTYPE_PROPERTY",
+                "subclass_of",
+            )?,
             public_url: match var("OLOBASE_PUBLIC_URL")
                 .map(|u| u.trim().trim_end_matches('/').to_owned())
             {

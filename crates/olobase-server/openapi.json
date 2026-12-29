@@ -1305,6 +1305,254 @@
         "security": []
       }
     },
+    "/entities/{id}/report": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/id"
+        }
+      ],
+      "get": {
+        "tags": [
+          "Entities"
+        ],
+        "summary": "Schema report",
+        "operationId": "schemaReport",
+        "description": "What the last check of all items found, and how far a running one is. Schemas only.",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SchemaReport"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Error. `code`: `bad_request`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Error. `code`: `not_found`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "410": {
+            "description": "Error. `code`: `entity_deleted`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "security": []
+      },
+      "post": {
+        "tags": [
+          "Entities"
+        ],
+        "summary": "Check all items against a schema",
+        "operationId": "runSchemaReport",
+        "description": "Starts the check in the background and answers at once. The last result stays until the new one is there. One check runs at a time.",
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "responses": {
+          "202": {
+            "description": "Started",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SchemaReport"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Error. `code`: `bad_request`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Error. `code`: `unauthorized`, `invalid_credentials`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Error. `code`: `not_found`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Error. `code`: `report_running`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "410": {
+            "description": "Error. `code`: `entity_deleted`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/entities/{id}/report/items": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/id"
+        }
+      ],
+      "get": {
+        "tags": [
+          "Entities"
+        ],
+        "summary": "Items of a finding",
+        "operationId": "schemaReportItems",
+        "parameters": [
+          {
+            "name": "finding",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "integer"
+            },
+            "description": "The `id` of a finding of the report."
+          },
+          {
+            "name": "after",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "pattern": "^E[1-9][0-9]*$",
+              "example": "E2"
+            },
+            "description": "Next page: the `next` of the previous answer."
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 500,
+              "default": 50
+            }
+          },
+          {
+            "$ref": "#/components/parameters/lang"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "items": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/ReportItem"
+                      }
+                    },
+                    "next": {
+                      "oneOf": [
+                        {
+                          "type": "string"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    }
+                  },
+                  "required": [
+                    "items",
+                    "next"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Error. `code`: `bad_request`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Error. `code`: `not_found`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "410": {
+            "description": "Error. `code`: `entity_deleted`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "description": "In ID order. At most 10,000 items per finding are kept; the count in the report is complete. Items deleted since are left out.",
+        "security": []
+      }
+    },
     "/recent-changes": {
       "get": {
         "tags": [
@@ -1385,6 +1633,15 @@
             },
             "description": "Comma-separated item types.",
             "example": "E4,E5"
+          },
+          {
+            "name": "subtypes",
+            "in": "query",
+            "schema": {
+              "type": "boolean",
+              "default": false
+            },
+            "description": "With `type`: also items of their subtypes."
           },
           {
             "$ref": "#/components/parameters/lang"
@@ -1520,6 +1777,74 @@
           },
           "503": {
             "description": "Error. `code`: `unavailable`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "security": []
+      }
+    },
+    "/supertypes": {
+      "get": {
+        "tags": [
+          "Search"
+        ],
+        "summary": "Supertypes of types",
+        "operationId": "supertypes",
+        "description": "What types are subtypes of, directly or not, by the subtype property (`OLOBASE_SUBTYPE_PROPERTY`).",
+        "parameters": [
+          {
+            "name": "ids",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            },
+            "description": "Comma-separated types, at most 500.",
+            "example": "E4,E5"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "property": {
+                      "type": "string",
+                      "description": "Key of the subtype property.",
+                      "example": "subclass_of"
+                    },
+                    "supertypes": {
+                      "type": "object",
+                      "additionalProperties": {
+                        "type": "array",
+                        "items": {
+                          "type": "string",
+                          "pattern": "^E[1-9][0-9]*$",
+                          "example": "E2"
+                        }
+                      },
+                      "description": "Type → its supertypes. Types without any are left out."
+                    }
+                  },
+                  "required": [
+                    "property",
+                    "supertypes"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Error. `code`: `bad_request`",
             "content": {
               "application/json": {
                 "schema": {
@@ -4544,6 +4869,11 @@
             "type": "boolean",
             "default": true
           },
+          "reference": {
+            "type": "boolean",
+            "default": false,
+            "description": "Every value is expected to have a reference. Not for qualifiers."
+          },
           "target": {
             "$ref": "#/components/schemas/TypeFilter"
           },
@@ -4584,6 +4914,18 @@
           },
           "applies_to": {
             "$ref": "#/components/schemas/TypeFilter"
+          },
+          "include_subtypes": {
+            "type": "boolean",
+            "default": false,
+            "description": "Schemas: `applies_to` and the fields' `target` also match subtypes of the types they list."
+          },
+          "languages": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/LangTag"
+            },
+            "description": "Schemas: a label is expected in these languages."
           },
           "fields": {
             "type": "array",
@@ -5829,6 +6171,10 @@
           "applies_to": {
             "$ref": "#/components/schemas/TypeFilter"
           },
+          "include_subtypes": {
+            "type": "boolean",
+            "description": "Also for items of subtypes; left out if not."
+          },
           "fields": {
             "type": "array",
             "items": {
@@ -6573,6 +6919,178 @@
         "required": [
           "ms",
           "text"
+        ],
+        "additionalProperties": false
+      },
+      "SchemaReport": {
+        "type": "object",
+        "description": "The last finished check of all items a schema applies to, and the running one.",
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^S[1-9][0-9]*$",
+            "description": "The schema.",
+            "example": "S1"
+          },
+          "running": {
+            "type": "object",
+            "description": "There while a check is running.",
+            "properties": {
+              "started_at": {
+                "type": "string",
+                "format": "date-time"
+              },
+              "seen": {
+                "type": "integer",
+                "description": "Items looked at so far."
+              },
+              "total": {
+                "type": "integer",
+                "description": "Items to look at."
+              }
+            },
+            "required": [
+              "started_at",
+              "seen",
+              "total"
+            ],
+            "additionalProperties": false
+          },
+          "failed_at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "The last check, started then, did not finish."
+          },
+          "result": {
+            "type": "object",
+            "description": "Left out until a check has finished.",
+            "properties": {
+              "finished_at": {
+                "type": "string",
+                "format": "date-time"
+              },
+              "schema_rev": {
+                "type": "integer",
+                "description": "The revision of the schema that was checked."
+              },
+              "outdated": {
+                "type": "boolean",
+                "description": "The schema has changed since."
+              },
+              "checked": {
+                "type": "integer",
+                "description": "Items the schema applies to."
+              },
+              "with_findings": {
+                "type": "integer",
+                "description": "Items with at least one finding."
+              },
+              "findings": {
+                "type": "array",
+                "items": {
+                  "$ref": "#/components/schemas/ReportFinding"
+                }
+              }
+            },
+            "required": [
+              "finished_at",
+              "schema_rev",
+              "outdated",
+              "checked",
+              "with_findings",
+              "findings"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "required": [
+          "id"
+        ],
+        "additionalProperties": false
+      },
+      "ReportFinding": {
+        "type": "object",
+        "description": "One kind of problem at one place in the schema.",
+        "properties": {
+          "id": {
+            "type": "integer",
+            "description": "For `/entities/{id}/report/items`; valid until the next check is done."
+          },
+          "code": {
+            "type": "string",
+            "enum": [
+              "required_missing",
+              "too_many_values",
+              "wrong_target_type",
+              "target_type_unknown",
+              "reference_missing",
+              "label_missing",
+              "duplicate_external_id"
+            ]
+          },
+          "property": {
+            "type": "string",
+            "pattern": "^P[1-9][0-9]*$"
+          },
+          "qualifier": {
+            "type": "string",
+            "pattern": "^P[1-9][0-9]*$",
+            "description": "Set if it is about a qualifier of `property`."
+          },
+          "lang": {
+            "$ref": "#/components/schemas/LangTag"
+          },
+          "items": {
+            "type": "integer",
+            "description": "How many items have it."
+          }
+        },
+        "required": [
+          "id",
+          "code",
+          "items"
+        ],
+        "additionalProperties": false
+      },
+      "ReportItem": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^E[1-9][0-9]*$",
+            "example": "E2"
+          },
+          "label": {
+            "$ref": "#/components/schemas/Label"
+          },
+          "value": {
+            "type": "string",
+            "description": "`duplicate_external_id`: the ID."
+          },
+          "same_as": {
+            "type": "array",
+            "description": "`duplicate_external_id`: other items with it, at most 5.",
+            "items": {
+              "type": "object",
+              "properties": {
+                "id": {
+                  "type": "string",
+                  "pattern": "^E[1-9][0-9]*$",
+                  "example": "E2"
+                },
+                "label": {
+                  "$ref": "#/components/schemas/Label"
+                }
+              },
+              "required": [
+                "id"
+              ],
+              "additionalProperties": false
+            }
+          }
+        },
+        "required": [
+          "id"
         ],
         "additionalProperties": false
       }

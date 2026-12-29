@@ -5,6 +5,8 @@
 //! validation errors. Like validation, the checks are pure; the server
 //! collects what they need, fetches it, and passes it in:
 //!
+//! 0. [`Supertypes`]: what the types are subtypes of; only needed when a
+//!    schema has `include_subtypes`;
 //! 1. [`applicable`]: the schemas whose `applies_to` types the item has;
 //! 2. [`target_items`]: the linked items whose types the `target` rules need;
 //!    the server looks up their types with one query;
@@ -20,8 +22,47 @@ use crate::lang::LangTag;
 use crate::model::*;
 use crate::validate::ValidationError;
 
+/// Which types each type is directly a subtype of (`concert` → `event`).
+/// Schemas with `include_subtypes` see an item's types through it.
+#[derive(Debug, Clone, Default)]
+pub struct Supertypes(HashMap<ItemId, BTreeSet<ItemId>>);
+
+impl Supertypes {
+    /// Sets what `item` is a subtype of, replacing what was known.
+    pub fn set(&mut self, item: ItemId, supertypes: BTreeSet<ItemId>) {
+        self.0.insert(item, supertypes);
+    }
+
+    /// Whether the supertypes of `item` were set (also to none).
+    pub fn knows(&self, item: ItemId) -> bool {
+        self.0.contains_key(&item)
+    }
+
+    /// `types` with all their supertypes, however far up. A circle
+    /// (A of B, B of A) is no problem.
+    pub fn with_supertypes(&self, types: &BTreeSet<ItemId>) -> BTreeSet<ItemId> {
+        let mut out = types.clone();
+        let mut open: Vec<ItemId> = types.iter().copied().collect();
+        while let Some(t) = open.pop() {
+            for up in self.0.get(&t).into_iter().flatten() {
+                if out.insert(*up) {
+                    open.push(*up);
+                }
+            }
+        }
+        out
+    }
+
+    /// Whether one of `types` is one of `wanted`, seen the way `schema` asks.
+    fn matches(&self, schema: &EntityDoc, types: &BTreeSet<ItemId>, wanted: &TypeFilter) -> bool {
+        let any = |types: &BTreeSet<ItemId>| wanted.values().flatten().any(|t| types.contains(t));
+        any(types) || (schema.include_subtypes && any(&self.with_supertypes(types)))
+    }
+}
+
 /// The types of an item: the item values of its non-deprecated
-/// type-property statements.
+/// type-property statements. With the subtype property: what a type is
+/// directly a subtype of.
 pub fn types_of(doc: &EntityDoc, type_property: PropertyId) -> BTreeSet<ItemId> {
     let mut types = BTreeSet::new();
     for statement in doc.statements.get(&type_property).into_iter().flatten() {
@@ -41,6 +82,7 @@ pub fn applicable<'a>(
     doc: &EntityDoc,
     type_property: PropertyId,
     schemas: &'a [Entity],
+    supertypes: &Supertypes,
 ) -> Vec<&'a Entity> {
     if doc.kind != EntityKind::Item {
         return Vec::new();
@@ -52,11 +94,8 @@ pub fn applicable<'a>(
     schemas
         .iter()
         .filter(|s| {
-            s.doc
-                .applies_to
-                .iter()
-                .flat_map(|f| f.values().flatten())
-                .any(|t| types.contains(t))
+            let filter = s.doc.applies_to.as_ref();
+            filter.is_some_and(|f| supertypes.matches(&s.doc, &types, f))
         })
         .collect()
 }
@@ -95,9 +134,11 @@ pub fn warnings(
     doc: &EntityDoc,
     schemas: &[&Entity],
     target_types: &HashMap<ItemId, BTreeSet<ItemId>>,
+    supertypes: &Supertypes,
 ) -> Vec<ValidationError> {
     let mut c = Check {
         target_types,
+        supertypes,
         out: Vec::new(),
         schema: None,
     };
@@ -105,7 +146,10 @@ pub fn warnings(
         let EntityId::Schema(id) = schema.id else {
             continue;
         };
-        c.schema = Some(id);
+        c.schema = Some((id, &schema.doc));
+        for lang in &schema.doc.languages {
+            c.label(doc, lang);
+        }
         for field in &schema.doc.fields {
             let base = format!("statements.{}", field.property);
             let statements: Vec<_> = live(doc.statements.get(&field.property)).collect();
@@ -118,6 +162,16 @@ pub fn warnings(
                     .map(|(i, s)| (format!("{base}[{i}].value"), &s.value)),
             );
             for (i, statement) in &statements {
+                if field.reference && statement.references.is_empty() {
+                    let property = field.property.to_string();
+                    c.warn(
+                        format!("{base}[{i}].references"),
+                        statement.id,
+                        "reference_missing",
+                        format!("a source is expected for {property}"),
+                        BTreeMap::from([("property", serde_json::json!(property))]),
+                    );
+                }
                 let base = format!("{base}[{i}].qualifiers");
                 for qualifier in &field.qualifiers {
                     let base = format!("{base}.{}", qualifier.property);
@@ -151,8 +205,9 @@ fn live(statements: Option<&Vec<Statement>>) -> impl Iterator<Item = (usize, &St
 
 struct Check<'a> {
     target_types: &'a HashMap<ItemId, BTreeSet<ItemId>>,
+    supertypes: &'a Supertypes,
     out: Vec<ValidationError>,
-    schema: Option<SchemaId>,
+    schema: Option<(SchemaId, &'a EntityDoc)>,
 }
 
 impl Check<'_> {
@@ -164,7 +219,7 @@ impl Check<'_> {
         message: String,
         mut params: BTreeMap<&'static str, serde_json::Value>,
     ) {
-        if let Some(schema) = self.schema {
+        if let Some((schema, _)) = self.schema {
             params.insert("schema", serde_json::json!(schema.to_string()));
         }
         self.out.push(ValidationError {
@@ -174,6 +229,22 @@ impl Check<'_> {
             message,
             params,
         });
+    }
+
+    /// A label in one of the expected languages; said once, also when several
+    /// schemas expect it.
+    fn label(&mut self, doc: &EntityDoc, lang: &LangTag) {
+        let path = format!("labels.{lang}");
+        if doc.labels.contains_key(lang) || self.out.iter().any(|w| w.path == path) {
+            return;
+        }
+        self.warn(
+            path,
+            None,
+            "label_missing",
+            format!("a label in `{lang}` is expected"),
+            BTreeMap::from([("lang", serde_json::json!(lang.as_str()))]),
+        );
     }
 
     /// One field at one place: the values given there, each with its path.
@@ -227,6 +298,9 @@ impl Check<'_> {
             }
         }
         let Some(target) = &field.target else { return };
+        let Some((_, schema)) = self.schema else {
+            return;
+        };
         let expected: BTreeSet<ItemId> = target.values().flatten().copied().collect();
         let expected_list: Vec<String> = expected.iter().map(ToString::to_string).collect();
         for (path, v) in values {
@@ -235,7 +309,7 @@ impl Check<'_> {
             };
             match self.target_types.get(value) {
                 Some(types) if !types.is_empty() => {
-                    if types.is_disjoint(&expected) {
+                    if !self.supertypes.matches(schema, types, target) {
                         self.warn(
                             path,
                             statement_id,

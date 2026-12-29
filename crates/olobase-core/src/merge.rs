@@ -93,6 +93,26 @@ pub fn merge(
         &theirs.applies_to,
         &ours.applies_to,
     );
+    let yes = |b: bool| b.then_some(true);
+    out.include_subtypes = m
+        .one(
+            "include_subtypes",
+            None,
+            &yes(base.include_subtypes),
+            &yes(theirs.include_subtypes),
+            &yes(ours.include_subtypes),
+        )
+        .unwrap_or_default();
+    let some = |l: &Vec<crate::LangTag>| (!l.is_empty()).then(|| l.clone());
+    out.languages = m
+        .one(
+            "languages",
+            None,
+            &some(&base.languages),
+            &some(&theirs.languages),
+            &some(&ours.languages),
+        )
+        .unwrap_or_default();
     let some = |f: &Vec<_>| (!f.is_empty()).then(|| f.clone());
     out.fields = m
         .one(

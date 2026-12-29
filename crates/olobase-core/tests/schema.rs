@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeSet, HashMap};
 
-use olobase_core::schema::{applicable, target_items, warnings};
+use olobase_core::schema::{Supertypes, applicable, target_items, warnings};
 use olobase_core::*;
 use serde_json::json;
 
@@ -164,7 +164,7 @@ fn item_warnings() {
     let schemas = vec![schema_entity()];
     let other = doc(json!({ "kind": "item", "statements": {
         "P1": [{ "value": { "type": "item", "value": "E3" } }] } }));
-    assert!(applicable(&other, p(1), &schemas).is_empty());
+    assert!(applicable(&other, p(1), &schemas, &Supertypes::default()).is_empty());
 
     let item = doc(json!({ "kind": "item", "statements": {
         "P1": [{ "value": { "type": "item", "value": "E1" } }],
@@ -180,7 +180,7 @@ fn item_warnings() {
             { "value": { "type": "text", "text": "C", "lang": "en" } }
         ]
     } }));
-    let apply = applicable(&item, p(1), &schemas);
+    let apply = applicable(&item, p(1), &schemas, &Supertypes::default());
     assert_eq!(apply.len(), 1);
     assert_eq!(
         target_items(&item, &apply),
@@ -191,7 +191,7 @@ fn item_warnings() {
         (i(11), BTreeSet::from([i(3)])),
         (i(13), BTreeSet::new()),
     ]);
-    let w = warnings(&item, &apply, &types);
+    let w = warnings(&item, &apply, &types, &Supertypes::default());
     assert_eq!(
         codes(&w),
         [
@@ -213,8 +213,145 @@ fn item_warnings() {
             { "value": { "type": "somevalue" } }
         ]
     } }));
-    let w = warnings(&two, &applicable(&two, p(1), &schemas), &HashMap::new());
+    let w = warnings(
+        &two,
+        &applicable(&two, p(1), &schemas, &Supertypes::default()),
+        &HashMap::new(),
+        &Supertypes::default(),
+    );
     assert_eq!(codes(&w), [("statements.P2", "too_many_values")]);
+}
+
+#[test]
+fn sources_and_languages() {
+    let mut schema = schema_entity();
+    schema.doc = doc(json!({
+        "kind": "schema", "key": "event", "labels": { "en": "Event" },
+        "applies_to": { "P1": ["E1"] },
+        "languages": ["en", "tr"],
+        "fields": [{ "property": "P2", "type": "time", "reference": true }]
+    }));
+    let mut second = schema.clone();
+    second.id = "S2".parse().unwrap();
+    second.doc.fields.clear();
+    let schemas = vec![schema, second];
+    let time =
+        json!({ "type": "time", "value": "2026", "precision": "year", "calendar": "gregorian" });
+    let item = doc(
+        json!({ "kind": "item", "labels": { "en": "Concert" }, "statements": {
+        "P1": [{ "value": { "type": "item", "value": "E1" } }],
+        "P2": [
+            { "value": time },
+            { "value": time, "references": [{ "P5": [{ "type": "string", "value": "Programme" }] }] },
+            { "value": time, "rank": "deprecated" }
+        ]
+    } }),
+    );
+    let none = Supertypes::default();
+    let apply = applicable(&item, p(1), &schemas, &none);
+    assert_eq!(apply.len(), 2);
+    let w = warnings(&item, &apply, &HashMap::new(), &none);
+    // Said once, although both schemas expect a Turkish label.
+    assert_eq!(
+        codes(&w),
+        [
+            ("labels.tr", "label_missing"),
+            ("statements.P2[0].references", "reference_missing"),
+        ]
+    );
+    assert_eq!(w[0].params["lang"], "tr");
+    assert_eq!(w[1].params["property"], "P2");
+}
+
+#[test]
+fn subtypes() {
+    // E4 concert → E5 performance → E1 event → E4 (a circle); E6 opera
+    // house → E2 venue.
+    let mut up = Supertypes::default();
+    up.set(i(4), [i(5)].into());
+    up.set(i(5), [i(1)].into());
+    up.set(i(1), [i(4)].into());
+    up.set(i(6), [i(2)].into());
+    assert_eq!(
+        up.with_supertypes(&[i(4)].into()),
+        [i(1), i(4), i(5)].into()
+    );
+    let item = doc(json!({ "kind": "item", "statements": {
+        "P1": [{ "value": { "type": "item", "value": "E4" } }],
+        "P2": [{ "value": { "type": "somevalue" } }],
+        "P3": [{ "value": { "type": "item", "value": "E10" }, "qualifiers": { "P5": [{ "type": "somevalue" }] } }]
+    } }));
+    let types = HashMap::from([(i(10), BTreeSet::from([i(6)]))]);
+
+    // Only schemas that ask for it see subtypes.
+    let mut schemas = vec![schema_entity()];
+    assert!(applicable(&item, p(1), &schemas, &up).is_empty());
+    schemas[0].doc.include_subtypes = true;
+    let apply = applicable(&item, p(1), &schemas, &up);
+    assert_eq!(apply.len(), 1);
+    assert_eq!(codes(&warnings(&item, &apply, &types, &up)), []);
+    assert_eq!(
+        codes(&warnings(&item, &apply, &types, &Supertypes::default())),
+        [("statements.P3[0].value", "wrong_target_type")]
+    );
+}
+
+#[test]
+fn new_settings_are_checked_and_kept() {
+    let mut s = event_schema();
+    let v = serde_json::to_value(&s).unwrap();
+    for left_out in ["languages", "include_subtypes"] {
+        assert!(v.get(left_out).is_none());
+    }
+    assert!(v["fields"][0].get("reference").is_none());
+    s = doc(json!({
+        "kind": "schema", "key": "event", "labels": { "en": "Event" },
+        "applies_to": { "P1": ["E1"] },
+        "include_subtypes": true,
+        "languages": ["en", "tr", "en"],
+        "fields": [{ "property": "P3", "type": "item", "reference": true,
+                     "qualifiers": [{ "property": "P5", "type": "string", "reference": true }] }]
+    }));
+    let only = |langs: &[&str]| ValidationConfig {
+        languages: langs.iter().map(|l| l.parse().unwrap()).collect(),
+    };
+    let errs = check_structure(&s, &only(&["en"]));
+    assert_eq!(
+        codes(&errs),
+        [
+            ("languages[1]", "language_not_allowed"),
+            ("languages[2]", "duplicate_value"),
+            ("fields[0].qualifiers[0].reference", "unexpected_field"),
+        ]
+    );
+    let item = doc(json!({ "kind": "item", "include_subtypes": true, "languages": ["en"] }));
+    assert_eq!(
+        codes(&check_structure(&item, &ValidationConfig::default())),
+        [
+            ("include_subtypes", "unexpected_field"),
+            ("languages", "unexpected_field"),
+        ]
+    );
+
+    // History and merging know them.
+    let before = event_schema();
+    let mut ours = before.clone();
+    ours.include_subtypes = true;
+    let mut theirs = before.clone();
+    theirs.languages = vec!["tr".parse().unwrap()];
+    let paths: Vec<String> = diff(Some(&before), &ours)
+        .into_iter()
+        .map(|c| c.path)
+        .collect();
+    assert_eq!(paths, ["include_subtypes"]);
+    let paths: Vec<String> = diff(Some(&before), &theirs)
+        .into_iter()
+        .map(|c| c.path)
+        .collect();
+    assert_eq!(paths, ["languages"]);
+    let merged = merge(&before, &theirs, &ours).unwrap();
+    assert!(merged.include_subtypes);
+    assert_eq!(merged.languages, theirs.languages);
 }
 
 #[test]

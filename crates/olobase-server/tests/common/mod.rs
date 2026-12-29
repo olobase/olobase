@@ -243,6 +243,7 @@ async fn start(
         search_timeout_secs: 30,
         create_properties,
         type_property: "instance_of".into(),
+        subtype_property: "subclass_of".into(),
         cors_origins: vec!["http://localhost:4200".into()],
         // Tests have no connection info (peer 0.0.0.0): act as the proxy.
         trusted_proxies: vec![olobase_server::proxy::Net::parse("0.0.0.0").unwrap()],

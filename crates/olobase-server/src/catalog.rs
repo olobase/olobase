@@ -31,18 +31,21 @@ pub struct Catalog {
     schemas: RwLock<Arc<Vec<Entity>>>,
     /// Key of the type property (`OLOBASE_TYPE_PROPERTY`).
     type_key: String,
+    /// Key of the subtype property (`OLOBASE_SUBTYPE_PROPERTY`).
+    subtype_key: String,
     /// One reload at a time: a reload that started before a commit must not
     /// finish after one that started after it and overwrite the newer state.
     reloading: tokio::sync::Mutex<()>,
 }
 
 impl Catalog {
-    pub fn new(type_key: &str) -> Self {
+    pub fn new(type_key: &str, subtype_key: &str) -> Self {
         Self {
             properties: Default::default(),
             keys: Default::default(),
             schemas: Default::default(),
             type_key: type_key.to_owned(),
+            subtype_key: subtype_key.to_owned(),
             reloading: Default::default(),
         }
     }
@@ -55,6 +58,17 @@ impl Catalog {
     /// The type property, if it exists (in this copy's cache).
     pub fn type_property(&self) -> Option<PropertyId> {
         self.resolve_key(&self.type_key)
+    }
+
+    /// Key of the property that makes a type a subtype of another, e.g.
+    /// `subclass_of`.
+    pub fn subtype_key(&self) -> &str {
+        &self.subtype_key
+    }
+
+    /// The subtype property, if it exists (in this copy's cache).
+    pub fn subtype_property(&self) -> Option<PropertyId> {
+        self.resolve_key(&self.subtype_key)
     }
 
     pub fn schemas(&self) -> Arc<Vec<Entity>> {

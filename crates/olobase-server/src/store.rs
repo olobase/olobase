@@ -50,6 +50,8 @@ impl NewProperties<'_> {
             formatter_url: None,
             equivalent_iri: None,
             applies_to: None,
+            include_subtypes: false,
+            languages: Vec::new(),
             fields: Vec::new(),
             labels: [(self.lang.clone(), key_label(&p.key))].into(),
             descriptions: Default::default(),
@@ -1048,8 +1050,25 @@ pub(crate) async fn type_property(
     catalog: &Catalog,
     new: NewProperties<'_>,
 ) -> Result<Option<PropertyId>, ApiError> {
-    let key = catalog.type_key();
-    if let Some(id) = catalog.type_property() {
+    property_named(tx, catalog, catalog.type_key(), new).await
+}
+
+/// The subtype property (`OLOBASE_SUBTYPE_PROPERTY`), found the same way.
+pub(crate) async fn subtype_property(
+    tx: &mut Transaction<'_, Postgres>,
+    catalog: &Catalog,
+    new: NewProperties<'_>,
+) -> Result<Option<PropertyId>, ApiError> {
+    property_named(tx, catalog, catalog.subtype_key(), new).await
+}
+
+async fn property_named(
+    tx: &mut Transaction<'_, Postgres>,
+    catalog: &Catalog,
+    key: &str,
+    new: NewProperties<'_>,
+) -> Result<Option<PropertyId>, ApiError> {
+    if let Some(id) = catalog.resolve_key(key) {
         return Ok(Some(id));
     }
     if let Some(p) = new.list.iter().find(|p| p.key == key) {
@@ -1078,8 +1097,150 @@ async fn schema_warnings(
         return Ok(Vec::new());
     };
     let docs = [(self_id, doc)];
-    let warnings = all_schema_warnings(tx, &catalog.schemas(), type_property, &docs).await?;
+    let schemas = catalog.schemas();
+    let mut types = Types::new(type_property, &schemas);
+    if types.with_subtypes {
+        types.subtype_property = subtype_property(tx, catalog, new).await?;
+        types.written(&docs);
+    }
+    let warnings = all_schema_warnings(tx, &schemas, &mut types, &docs).await?;
     Ok(warnings.into_iter().map(|(_, w)| w).collect())
+}
+
+/// What schema checks need to know about types.
+pub(crate) struct Types {
+    pub type_property: PropertyId,
+    pub subtype_property: Option<PropertyId>,
+    /// Whether a schema looks at subtypes at all.
+    pub with_subtypes: bool,
+    supertypes: schema::Supertypes,
+}
+
+impl Types {
+    pub fn new(type_property: PropertyId, schemas: &[Entity]) -> Self {
+        Self {
+            type_property,
+            subtype_property: None,
+            with_subtypes: schemas.iter().any(|s| s.doc.include_subtypes),
+            supertypes: Default::default(),
+        }
+    }
+
+    /// Types among documents that are being written count as they are now.
+    pub fn written(&mut self, docs: &[(Option<EntityId>, &EntityDoc)]) {
+        let Some(p) = self.subtype_property else {
+            return;
+        };
+        for (id, doc) in docs {
+            if let Some(EntityId::Item(id)) = id {
+                self.supertypes.set(*id, schema::types_of(doc, p));
+            }
+        }
+    }
+
+    /// Whether one of `schemas` applies, once [`all_schema_warnings`] has
+    /// looked up what it needs.
+    pub fn applies(&self, doc: &EntityDoc, schemas: &[Entity]) -> bool {
+        !schema::applicable(doc, self.type_property, schemas, &self.supertypes).is_empty()
+    }
+
+    /// Fetches the supertypes of `types`, all the way up, where not known.
+    async fn load(
+        &mut self,
+        conn: &mut PgConnection,
+        types: BTreeSet<ItemId>,
+    ) -> Result<(), ApiError> {
+        if let (true, Some(p)) = (self.with_subtypes, self.subtype_property) {
+            load_supertypes(conn, p, &mut self.supertypes, types).await?;
+        }
+        Ok(())
+    }
+}
+
+/// A list of statements as stored (`doc->'statements'->'P1'`): the items it
+/// names, like [`schema::types_of`].
+fn items_of(property: PropertyId, statements: Option<serde_json::Value>) -> BTreeSet<ItemId> {
+    let mut doc = EntityDoc::empty(EntityKind::Item);
+    if let Some(list) = statements.and_then(|s| serde_json::from_value::<Vec<Statement>>(s).ok()) {
+        doc.statements.insert(property, list);
+    }
+    schema::types_of(&doc, property)
+}
+
+/// Adds the supertypes of `types` to `known`, and theirs, up to the top.
+pub(crate) async fn load_supertypes(
+    conn: &mut PgConnection,
+    subtype_property: PropertyId,
+    known: &mut schema::Supertypes,
+    types: BTreeSet<ItemId>,
+) -> Result<(), ApiError> {
+    // More than one round only if a type that is being written leads on.
+    let mut start = types;
+    loop {
+        let missing: Vec<String> = known
+            .with_supertypes(&start)
+            .into_iter()
+            .filter(|t| !known.knows(*t))
+            .map(|t| t.to_string())
+            .collect();
+        if missing.is_empty() {
+            return Ok(());
+        }
+        let rows: Vec<(String, Option<serde_json::Value>)> = sqlx::query_as(
+            "WITH RECURSIVE up(id) AS (
+               SELECT unnest($1::text[])
+               UNION
+               SELECT s->'value'->>'value'
+                 FROM up
+                 JOIN entity e ON e.id = up.id AND NOT e.deleted
+                CROSS JOIN LATERAL jsonb_array_elements(coalesce(e.doc->'statements'->$2, '[]')) s
+                WHERE s->>'rank' IS DISTINCT FROM 'deprecated' AND s->'value'->>'type' = 'item'
+             )
+             SELECT up.id, e.doc->'statements'->$2
+               FROM up LEFT JOIN entity e ON e.id = up.id AND NOT e.deleted",
+        )
+        .bind(&missing)
+        .bind(subtype_property.to_string())
+        .fetch_all(&mut *conn)
+        .await?;
+        for (id, statements) in rows {
+            if let Ok(id) = id.parse::<ItemId>()
+                && !known.knows(id)
+            {
+                known.set(id, items_of(subtype_property, statements));
+            }
+        }
+        start.extend(missing.iter().filter_map(|t| t.parse::<ItemId>().ok()));
+    }
+}
+
+/// `types` and all their subtypes, however far down.
+pub async fn with_subtypes(
+    pool: &PgPool,
+    subtype_property: PropertyId,
+    types: &[String],
+) -> Result<Vec<String>, ApiError> {
+    // The index `entity_item_property` finds the types that have supertypes.
+    Ok(sqlx::query_scalar(
+        "WITH RECURSIVE edge AS MATERIALIZED (
+           SELECT e.id, s->'value'->>'value' AS up
+             FROM entity e
+            CROSS JOIN LATERAL jsonb_array_elements(e.doc->'statements'->$2) s
+            WHERE e.kind = 'item' AND NOT e.deleted
+              AND jsonb_path_query_array(e.doc, '$.statements.keyvalue().key') ? $2
+              AND s->>'rank' IS DISTINCT FROM 'deprecated' AND s->'value'->>'type' = 'item'
+         ),
+         down(id) AS (
+           SELECT unnest($1::text[])
+           UNION
+           SELECT edge.id FROM down JOIN edge ON edge.up = down.id
+         )
+         SELECT id FROM down",
+    )
+    .bind(types)
+    .bind(subtype_property.to_string())
+    .fetch_all(pool)
+    .await?)
 }
 
 /// Schema warnings for the items among `docs`, each with the index of its
@@ -1087,16 +1248,28 @@ async fn schema_warnings(
 /// the items its `target` fields link to (one query; items in `docs` count
 /// as they are written now).
 pub(crate) async fn all_schema_warnings(
-    tx: &mut Transaction<'_, Postgres>,
+    conn: &mut PgConnection,
     schemas: &[Entity],
-    type_property: PropertyId,
+    types: &mut Types,
     docs: &[(Option<EntityId>, &EntityDoc)],
 ) -> Result<Vec<(usize, ValidationError)>, ApiError> {
+    let type_property = types.type_property;
+    if types.with_subtypes {
+        let all = docs
+            .iter()
+            .filter(|(_, d)| d.kind == EntityKind::Item)
+            .flat_map(|(_, d)| schema::types_of(d, type_property))
+            .collect();
+        types.load(conn, all).await?;
+    }
     let applicable: Vec<(usize, &EntityDoc, Vec<&Entity>)> = docs
         .iter()
         .enumerate()
         .filter(|(_, (_, d))| d.kind == EntityKind::Item)
-        .map(|(n, (_, d))| (n, *d, schema::applicable(d, type_property, schemas)))
+        .map(|(n, (_, d))| {
+            let found = schema::applicable(d, type_property, schemas, &types.supertypes);
+            (n, *d, found)
+        })
         .filter(|(.., s)| !s.is_empty())
         .collect();
     let targets: BTreeSet<ItemId> = applicable
@@ -1111,19 +1284,12 @@ pub(crate) async fn all_schema_warnings(
         )
         .bind(&ids)
         .bind(type_property.to_string())
-        .fetch_all(&mut **tx)
+        .fetch_all(&mut *conn)
         .await?;
         for (id, statements) in rows {
-            let Ok(id) = id.parse::<ItemId>() else {
-                continue;
-            };
-            let mut target = EntityDoc::empty(EntityKind::Item);
-            if let Some(list) =
-                statements.and_then(|s| serde_json::from_value::<Vec<Statement>>(s).ok())
-            {
-                target.statements.insert(type_property, list);
+            if let Ok(id) = id.parse::<ItemId>() {
+                target_types.insert(id, items_of(type_property, statements));
             }
-            target_types.insert(id, schema::types_of(&target, type_property));
         }
         for (id, doc) in docs {
             if let Some(EntityId::Item(me)) = id
@@ -1132,11 +1298,14 @@ pub(crate) async fn all_schema_warnings(
                 target_types.insert(*me, schema::types_of(doc, type_property));
             }
         }
+        let all = target_types.values().flatten().copied().collect();
+        types.load(conn, all).await?;
     }
+    let types = &*types;
     Ok(applicable
         .into_iter()
         .flat_map(|(n, doc, schemas)| {
-            schema::warnings(doc, &schemas, &target_types)
+            schema::warnings(doc, &schemas, &target_types, &types.supertypes)
                 .into_iter()
                 .map(move |w| (n, w))
         })

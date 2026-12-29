@@ -434,6 +434,20 @@ impl Checker<'_> {
             if !doc.fields.is_empty() {
                 self.error("fields", "unexpected_field", "only schemas have `fields`");
             }
+            if doc.include_subtypes {
+                self.error(
+                    "include_subtypes",
+                    "unexpected_field",
+                    "only schemas have `include_subtypes`",
+                );
+            }
+            if !doc.languages.is_empty() {
+                self.error(
+                    "languages",
+                    "unexpected_field",
+                    "only schemas have `languages`",
+                );
+            }
             return;
         }
         if !doc.statements.is_empty() {
@@ -450,6 +464,18 @@ impl Checker<'_> {
                 "a schema must say which items it applies to",
             ),
             Some(filter) => self.type_filter("applies_to", filter),
+        }
+        let mut seen = HashSet::new();
+        for (i, lang) in doc.languages.iter().enumerate() {
+            let path = format!("languages[{i}]");
+            self.language(&path, lang);
+            if !seen.insert(lang) {
+                self.error(
+                    path,
+                    "duplicate_value",
+                    format!("`{lang}` is listed more than once"),
+                );
+            }
         }
         self.schema_fields("fields", &doc.fields, true);
     }
@@ -502,6 +528,13 @@ impl Checker<'_> {
                         "`target` is only allowed on `item` fields",
                     );
                 }
+            }
+            if field.reference && !top {
+                self.error(
+                    format!("{path}.reference"),
+                    "unexpected_field",
+                    "qualifiers have no references",
+                );
             }
             if !field.qualifiers.is_empty() {
                 if top {

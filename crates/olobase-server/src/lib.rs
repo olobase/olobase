@@ -21,6 +21,7 @@ pub mod proxy;
 pub mod qlever;
 pub mod qlever_search;
 pub mod rank;
+pub mod report;
 pub mod search;
 pub mod search_sync;
 pub mod secret_box;
@@ -195,7 +196,10 @@ pub async fn build_with_pool(pool: PgPool, config: &Config) -> Result<axum::Rout
         Arc::new(suggest::WordIndex { pool: pool.clone() }),
         config.type_property.clone(),
     ));
-    let catalog = Arc::new(Catalog::new(&config.type_property));
+    let catalog = Arc::new(Catalog::new(
+        &config.type_property,
+        &config.subtype_property,
+    ));
     catalog.reload(&pool).await?;
 
     let admin = config.admin.as_ref().map(|a| {

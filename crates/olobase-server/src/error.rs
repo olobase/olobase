@@ -97,6 +97,9 @@ pub enum ApiError {
     /// retries, so clients see this only if it keeps happening.
     #[error("the property key `{0}` was created by another write; try again")]
     KeyConflict(String),
+    /// 409: one schema report is made at a time.
+    #[error("another check of all items is running; try again when it is done")]
+    ReportRunning,
     #[error("internal error")]
     Internal(#[from] InternalError),
 }
@@ -259,6 +262,10 @@ impl IntoResponse for ApiError {
             ApiError::TooLarge(_) => (
                 StatusCode::PAYLOAD_TOO_LARGE,
                 json!({ "code": "too_large", "message": message }),
+            ),
+            ApiError::ReportRunning => (
+                StatusCode::CONFLICT,
+                json!({ "code": "report_running", "message": message }),
             ),
             ApiError::KeyConflict(_) => (
                 StatusCode::CONFLICT,
