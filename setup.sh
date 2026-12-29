@@ -179,9 +179,15 @@ if $INSTALL_PANEL; then
   ask PANEL_PORT "Panel port on this machine" "8081"
   PANEL_BIND=${PANEL_BIND:-$OLOBASE_BIND}
   ask PANEL_URL "Panel address as browsers reach it" "http://localhost:${PANEL_PORT}"
+  [[ "$PANEL_URL" =~ ^(https?://[^/[:space:]]+)(/[A-Za-z0-9._~/-]*)?$ ]] \
+    || fail "The panel address must be like https://panel.example.org or https://example.org/olobase."
+  PANEL_ORIGIN=${BASH_REMATCH[1]}
+  # https://example.org/olobase: the panel has to know its path.
+  PANEL_PATH=${BASH_REMATCH[2]:-}
+  PANEL_PATH=${PANEL_PATH%/}
   ask OLOBASE_API_URL "API address as browsers reach it" "http://localhost:${OLOBASE_PORT}"
   # The panel calls the API from the browser: allow its origin.
-  OLOBASE_CORS_ORIGINS=${OLOBASE_CORS_ORIGINS:-${PANEL_URL%/}}
+  OLOBASE_CORS_ORIGINS=${OLOBASE_CORS_ORIGINS:-$PANEL_ORIGIN}
 else
   ask OLOBASE_CORS_ORIGINS "Address of a control panel served elsewhere (empty = none)" ""
 fi
@@ -288,7 +294,7 @@ OLOBASE_FALLBACK=$OLOBASE_FALLBACK
 OLOBASE_CORS_ORIGINS=$OLOBASE_CORS_ORIGINS
 OLOBASE_TRUSTED_PROXIES=$OLOBASE_TRUSTED_PROXIES
 COMPOSE_PROFILES=$PROFILES
-$( $INSTALL_PANEL && printf 'PANEL_PORT=%s\nPANEL_BIND=%s\nOLOBASE_API_URL=%s\n' "$PANEL_PORT" "$PANEL_BIND" "$OLOBASE_API_URL" )
+$( $INSTALL_PANEL && printf 'PANEL_PORT=%s\nPANEL_BIND=%s\nOLOBASE_PANEL_PATH=%s\nOLOBASE_API_URL=%s\n' "$PANEL_PORT" "$PANEL_BIND" "$PANEL_PATH" "$OLOBASE_API_URL" )
 OLOBASE_SEARCH=$SEARCH_ENGINE
 OLOBASE_SEARCH_URL=$SEARCH_URL
 OLOBASE_SEARCH_KEY=$SEARCH_KEY
@@ -351,6 +357,9 @@ echo
 bold "Olobase is running."
 info "API:          $URL   (public address: $OLOBASE_BASE_IRI)"
 $INSTALL_PANEL && info "Panel:        $PANEL_URL   (sign in as admin)"
+if $INSTALL_PANEL && [[ -n "$PANEL_PATH" ]]; then
+  info "              Your reverse proxy must send $PANEL_PATH/ to port $PANEL_PORT, without that path."
+fi
 info "Health:       $URL/health"
 info "SPARQL:       $URL/sparql"
 info "Search:       $SEARCH_ENGINE"

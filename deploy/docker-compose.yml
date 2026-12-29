@@ -86,6 +86,9 @@ services:
     environment:
       # The API address as browsers reach it.
       OLOBASE_API_URL: ${OLOBASE_API_URL:-http://localhost:8080}
+      # The path of the panel's address, if it has one: "/olobase/" for
+      # https://example.org/olobase/. Empty: the panel has its own address.
+      OLOBASE_PANEL_PATH: ${OLOBASE_PANEL_PATH:-}
       # Map tiles of the coordinate picker: a {z}/{x}/{y} URL template, or
       # "off". Empty: OpenStreetMap (light use only; see its tile policy).
       OLOBASE_MAP_TILES: ${OLOBASE_MAP_TILES:-}

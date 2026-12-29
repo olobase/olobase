@@ -2054,6 +2054,42 @@ async fn server_sign_in() {
     assert!(cookie.contains("HttpOnly"), "{cookie}");
     let cookie = cookie.split(';').next().unwrap().to_owned();
 
+    // At the root of its address the cookie is for `/auth/oidc`. Behind a
+    // proxy that serves the API under a path, browsers see that path first.
+    assert!(
+        r.headers()["set-cookie"]
+            .to_str()
+            .unwrap()
+            .contains("; Path=/auth/oidc;")
+    );
+    let mut config = app.config.clone();
+    config.public_url = Some("https://example.org/olobase-api".into());
+    let router = olobase_server::build(&config).await.unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let prefixed = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let r = browser
+        .get(format!("{prefixed}/auth/oidc/{id}/start"))
+        .query(&[("return_to", back)])
+        .send()
+        .await
+        .unwrap();
+    let set = r.headers()["set-cookie"].to_str().unwrap();
+    assert!(set.contains("; Path=/olobase-api/auth/oidc;"), "{set}");
+    let query = r.headers()["location"].to_str().unwrap();
+    assert_eq!(
+        param(query.split_once('?').unwrap().1, "redirect_uri").as_deref(),
+        Some("https://example.org/olobase-api/auth/oidc/callback")
+    );
+    let r = as_admin(app.http.post(format!("{prefixed}/entities")))
+        .json(&json!({ "kind": "item", "labels": { "en": "Under a path" } }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::CREATED);
+    let to = r.headers()["location"].to_str().unwrap();
+    assert!(to.starts_with("/olobase-api/entities/E"), "{to}");
+
     let callback = |query: String, cookie: Option<String>| {
         let mut r = browser.get(format!("{}/auth/oidc/callback?{query}", app.url));
         if let Some(c) = cookie {

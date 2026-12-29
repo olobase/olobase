@@ -236,6 +236,13 @@ pub enum ConfigError {
     Invalid { var: &'static str, message: String },
 }
 
+/// The origin of a panel's address: `https://example.org` of
+/// `https://example.org/olobase/`. Browsers send only that.
+fn origin(address: &str) -> Option<String> {
+    let url = reqwest::Url::parse(address).ok()?;
+    matches!(url.scheme(), "http" | "https").then(|| url.origin().ascii_serialization())
+}
+
 impl Config {
     pub fn from_env() -> Result<Self, ConfigError> {
         let var = |name| std::env::var(name).ok().filter(|v| !v.trim().is_empty());
@@ -408,16 +415,13 @@ impl Config {
                 .map(|o| o.trim().trim_end_matches('/').to_owned())
                 .filter(|o| !o.is_empty())
                 .map(|o| {
-                    if o == "*" || o.starts_with("http://") || o.starts_with("https://") {
-                        Ok(o)
-                    } else {
-                        Err(ConfigError::Invalid {
-                            var: "OLOBASE_CORS_ORIGINS",
-                            message: format!(
-                                "`{o}` is not an origin like https://panel.example.org"
-                            ),
-                        })
+                    if o == "*" {
+                        return Ok(o);
                     }
+                    origin(&o).ok_or_else(|| ConfigError::Invalid {
+                        var: "OLOBASE_CORS_ORIGINS",
+                        message: format!("`{o}` is not an origin like https://panel.example.org"),
+                    })
                 })
                 .collect::<Result<_, _>>()?,
             type_property: key_var(
@@ -465,5 +469,24 @@ impl Config {
                 }
             },
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::origin;
+
+    #[test]
+    fn origin_of_a_panel_address() {
+        for (address, expected) in [
+            ("https://example.org", Some("https://example.org")),
+            ("https://example.org/olobase/", Some("https://example.org")),
+            ("https://Example.org:443/a/b", Some("https://example.org")),
+            ("http://localhost:8081", Some("http://localhost:8081")),
+            ("example.org/olobase", None),
+            ("ftp://example.org", None),
+        ] {
+            assert_eq!(origin(address).as_deref(), expected, "{address}");
+        }
     }
 }

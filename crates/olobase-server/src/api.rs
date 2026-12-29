@@ -690,6 +690,20 @@ fn callback_url(state: &AppState, headers: &HeaderMap) -> String {
     format!("{}/auth/oidc/callback", public_base(state, headers))
 }
 
+/// The path of an address, without a slash at the end: `/api` of
+/// `https://example.org/api/`, empty for `https://example.org`.
+fn url_path(url: &str) -> &str {
+    let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
+    rest.find('/')
+        .map_or("", |i| rest[i..].trim_end_matches('/'))
+}
+
+/// The path browsers see before this server's own paths, behind a proxy that
+/// serves it under one (`OLOBASE_PUBLIC_URL`).
+fn public_path(state: &AppState) -> &str {
+    state.public_url.as_deref().map_or("", url_path)
+}
+
 const LOGIN_COOKIE: &str = "olobase_login";
 const NO_SESSIONS: &str = "signing in through the server is not set up: it needs \
     OLOBASE_ADMIN_PASSWORD_HASH and OLOBASE_SESSION_SECRET (./setup.sh admin-password)";
@@ -734,7 +748,8 @@ async fn oidc_start(
         ""
     };
     let cookie = format!(
-        "{LOGIN_COOKIE}={cookie}; Path=/auth/oidc; HttpOnly; SameSite=Lax; Max-Age=600{secure}"
+        "{LOGIN_COOKIE}={cookie}; Path={}/auth/oidc; HttpOnly; SameSite=Lax; Max-Age=600{secure}",
+        public_path(&state)
     );
     Ok((
         StatusCode::FOUND,
@@ -854,7 +869,10 @@ async fn oidc_callback(
         "{}#{fragment}",
         login.r.split('#').next().unwrap_or(&login.r)
     );
-    let clear = format!("{LOGIN_COOKIE}=; Path=/auth/oidc; HttpOnly; SameSite=Lax; Max-Age=0");
+    let clear = format!(
+        "{LOGIN_COOKIE}=; Path={}/auth/oidc; HttpOnly; SameSite=Lax; Max-Age=0",
+        public_path(&state)
+    );
     Ok((
         StatusCode::FOUND,
         [
@@ -1167,7 +1185,8 @@ async fn create(
         Json(entity_body(&entity, &created, warnings, &state, &params)?),
     )
         .into_response();
-    if let Ok(v) = HeaderValue::from_str(&format!("/entities/{}", entity.id)) {
+    if let Ok(v) = HeaderValue::from_str(&format!("{}/entities/{}", public_path(&state), entity.id))
+    {
         res.headers_mut().insert(header::LOCATION, v);
     }
     Ok(res)
@@ -2600,6 +2619,23 @@ async fn run_sparql(
         out.headers_mut().insert(header::CONTENT_TYPE, ct);
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod path_tests {
+    use super::url_path;
+
+    #[test]
+    fn path_of_an_address() {
+        for (url, path) in [
+            ("https://example.org", ""),
+            ("https://example.org/", ""),
+            ("https://example.org/api", "/api"),
+            ("https://example.org/a/api/", "/a/api"),
+        ] {
+            assert_eq!(url_path(url), path, "{url}");
+        }
+    }
 }
 
 #[cfg(test)]
