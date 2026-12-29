@@ -398,6 +398,53 @@ async fn writes_a_query() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tells_the_model_about_subtypes() {
+    let Some((app, provider)) = ready().await else {
+        return;
+    };
+    // The stand-in engine always names E1 as the type in use.
+    let ask = json!({ "task": "write", "question": "all living things", "lang": "en" });
+    let system = async || {
+        provider.will_say("```sparql\nSELECT ?item WHERE { ?item obd:P1 obe:E1 }\n```\nx");
+        let (s, b) = app.post("/ai/sparql", ask.clone()).await;
+        assert_eq!(s, StatusCode::OK, "{b}");
+        let asked = provider.requests();
+        let body = &asked.last().unwrap().2;
+        body["system"][0]["text"].as_str().unwrap().to_owned()
+    };
+    // Nothing about subtypes where there are none.
+    assert!(!system().await.contains("subtype"));
+
+    let new = async |doc: Value| {
+        let (s, b) = app.post("/entities", doc).await;
+        assert_eq!(s, StatusCode::CREATED, "{b}");
+        b["id"].as_str().unwrap().to_owned()
+    };
+    let sub = new(
+        json!({ "kind": "property", "datatype": "item", "key": "subclass_of",
+                          "labels": { "en": "subclass of" } }),
+    )
+    .await;
+    let being = new(json!({ "kind": "item", "labels": { "en": "living thing" } })).await;
+    let (_, mut human) = app.get("/entities/E1").await;
+    human["statements"][&sub] = json!([{ "value": { "type": "item", "value": being } }]);
+    human["base_rev"] = human["rev"].clone();
+    let (s, b) = app.put("/entities/E1", human).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    new(json!({ "kind": "schema", "labels": { "en": "Being" }, "include_subtypes": true,
+                "applies_to": { "P1": [being] }, "fields": [{ "property": "P1", "type": "item" }] }))
+    .await;
+    let text = system().await;
+    for part in [
+        format!("obe:E1 \"human\" (subtype of obe:{being} \"living thing\");"),
+        format!("`?item obd:P1/obd:{sub}* obe:E…`"),
+        format!("items with obd:P1/obd:{sub}* obe:{being} \"living thing\""),
+    ] {
+        assert!(text.contains(&part), "{part} in {text}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn does_not_trust_the_model() {
     let Some((app, provider)) = ready().await else {
         return;

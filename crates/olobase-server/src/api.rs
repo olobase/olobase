@@ -12,9 +12,8 @@ use axum::routing::{get, post, put};
 use axum::{Json, Router};
 use olobase_core::lang::{fallback_chain, pick};
 use olobase_core::rdf::{RdfContext, entity_triples, to_jsonld, to_ntriples, to_rdfxml, to_turtle};
-use olobase_core::schema::Supertypes;
 use olobase_core::{
-    Entity, EntityDoc, EntityId, EntityKind, ItemId, LangTag, PropertyId, ValidationConfig,
+    Entity, EntityDoc, EntityId, EntityKind, LangTag, PropertyId, ValidationConfig,
     ValidationError, referenced_ids,
 };
 use serde::Deserialize;
@@ -1732,9 +1731,11 @@ async fn sparql_model(
             v
         })
         .collect();
-    Ok(Json(
-        json!({ "properties": properties, "schemas": schemas }),
-    ))
+    let mut model = json!({ "properties": properties, "schemas": schemas });
+    if let Some(p) = state.catalog.subtype_property() {
+        model["subtype_property"] = json!(p);
+    }
+    Ok(Json(model))
 }
 
 /// One label per entity, chosen along `chain`: `{ "E5": { "lang", "value" } }`.
@@ -2216,17 +2217,8 @@ async fn supertypes(
     }
     let mut out = BTreeMap::new();
     if let (Some(p), false) = (state.catalog.subtype_property(), ids.is_empty()) {
-        let types: BTreeSet<ItemId> = ids.iter().filter_map(|i| i.parse().ok()).collect();
-        let mut known = Supertypes::default();
-        let mut conn = state.pool.acquire().await?;
-        store::load_supertypes(&mut conn, p, &mut known, types.clone()).await?;
-        for t in types {
-            let mut up = known.with_supertypes(&[t].into());
-            up.remove(&t);
-            if !up.is_empty() {
-                out.insert(t.to_string(), up);
-            }
-        }
+        let types = ids.iter().filter_map(|i| i.parse().ok()).collect();
+        out = store::supertypes_of(&state.pool, p, types).await?;
     }
     Ok(Json(json!({ "property": state.catalog.subtype_key(), "supertypes": out })).into_response())
 }

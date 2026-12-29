@@ -1167,6 +1167,26 @@ fn items_of(property: PropertyId, statements: Option<serde_json::Value>) -> BTre
     schema::types_of(&doc, property)
 }
 
+/// What each of `types` is a subtype of, directly or not. Types without any
+/// are left out.
+pub(crate) async fn supertypes_of(
+    pool: &PgPool,
+    subtype_property: PropertyId,
+    types: BTreeSet<ItemId>,
+) -> Result<BTreeMap<ItemId, BTreeSet<ItemId>>, ApiError> {
+    let mut known = schema::Supertypes::default();
+    let mut conn = pool.acquire().await?;
+    load_supertypes(&mut conn, subtype_property, &mut known, types.clone()).await?;
+    Ok(types
+        .into_iter()
+        .filter_map(|t| {
+            let mut up = known.with_supertypes(&[t].into());
+            up.remove(&t);
+            (!up.is_empty()).then_some((t, up))
+        })
+        .collect())
+}
+
 /// Adds the supertypes of `types` to `known`, and theirs, up to the top.
 pub(crate) async fn load_supertypes(
     conn: &mut PgConnection,

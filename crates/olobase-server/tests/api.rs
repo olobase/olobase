@@ -2380,4 +2380,16 @@ async fn sparql_model() {
     assert_eq!(schema["label"]["value"], "Person");
     assert_eq!(schema["applies_to"], json!({"P1": ["E1"]}));
     assert_eq!(schema["fields"][0]["property"], "P1");
+
+    // The subtype property, once there is one.
+    assert!(b.get("subtype_property").is_none(), "{b}");
+    let (s, p) = app
+        .post(
+            "/entities",
+            json!({"kind":"property","datatype":"item","key":"subclass_of","labels":{"en":"subclass of"}}),
+        )
+        .await;
+    assert_eq!(s, StatusCode::CREATED, "{p}");
+    let (_, b) = app.get("/sparql/model").await;
+    assert_eq!(b["subtype_property"], p["id"]);
 }

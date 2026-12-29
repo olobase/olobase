@@ -27,6 +27,7 @@ use crate::AppState;
 use crate::api::{labels_in, lang_chain, parse_json, require_actor, require_admin};
 use crate::auth::Actor;
 use crate::error::ApiError;
+use crate::store;
 
 // ---------------------------------------------------------------------------
 // Model providers
@@ -1603,8 +1604,21 @@ async fn system_prompt(state: &AppState, chain: &[LangTag]) -> Result<String, Ap
         Some(p) => shape(state, p, &listed).await,
         None => Arc::default(),
     };
+    let subtype_property = state.catalog.subtype_property();
+    let supertypes = match subtype_property {
+        Some(p) => {
+            let types = types.iter().filter_map(|t| t.parse().ok()).collect();
+            store::supertypes_of(&state.pool, p, types).await?
+        }
+        None => BTreeMap::new(),
+    };
+    let supertypes: BTreeMap<String, Vec<String>> = supertypes
+        .into_iter()
+        .map(|(t, up)| (t.to_string(), up.iter().map(ToString::to_string).collect()))
+        .collect();
     let mut ids: Vec<String> = listed.iter().map(ToString::to_string).collect();
     ids.extend(types.iter().cloned());
+    ids.extend(supertypes.values().flatten().cloned());
     ids.extend(shape.types().map(str::to_owned));
     for s in schemas.iter() {
         ids.push(s.id.to_string());
@@ -1634,9 +1648,26 @@ async fn system_prompt(state: &AppState, chain: &[LangTag]) -> Result<String, Ap
         if !types.is_empty() {
             out += "Types in use, most used first:";
             for t in &types {
-                out += &format!(" obe:{t}{};", label_of(&labels, t));
+                out += &format!(" obe:{t}{}", label_of(&labels, t));
+                for (i, up) in supertypes.get(t).into_iter().flatten().enumerate() {
+                    out += if i == 0 { " (subtype of" } else { "," };
+                    out += &format!(" obe:{up}{}", label_of(&labels, up));
+                }
+                out += if supertypes.contains_key(t) {
+                    ");"
+                } else {
+                    ";"
+                };
             }
             out.push('\n');
+        }
+        // Said only where it matters: a longer path costs time.
+        if let Some(sub) = subtype_property
+            && (!supertypes.is_empty() || schemas.iter().any(|s| s.doc.include_subtypes))
+        {
+            out += &format!(
+                "A type can be a subtype of others: obd:{sub} goes from the type to the more general one. An item of a subtype usually has only the subtype as its type. So for items of a type that has subtypes, write `?item obd:{p}/obd:{sub}* obe:E…`, with SELECT DISTINCT or COUNT(DISTINCT ?item), unless the request wants only the exact type.\n"
+            );
         }
     }
     out += &shape.text(&labels);
@@ -1648,7 +1679,11 @@ async fn system_prompt(state: &AppState, chain: &[LangTag]) -> Result<String, Ap
             for (p, items) in s.doc.applies_to.iter().flatten() {
                 for e in items {
                     let e = e.to_string();
-                    out += &format!(" obd:{p} obe:{e}{}", label_of(&labels, &e));
+                    let path = match subtype_property.filter(|_| s.doc.include_subtypes) {
+                        Some(sub) => format!("/obd:{sub}*"),
+                        None => String::new(),
+                    };
+                    out += &format!(" obd:{p}{path} obe:{e}{}", label_of(&labels, &e));
                 }
             }
             out += "; fields";

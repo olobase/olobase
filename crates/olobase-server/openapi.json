@@ -6202,6 +6202,12 @@
             "items": {
               "$ref": "#/components/schemas/ModelSchema"
             }
+          },
+          "subtype_property": {
+            "type": "string",
+            "pattern": "^P[1-9][0-9]*$",
+            "description": "The property that makes a type a subtype of another, for schemas with `include_subtypes`; left out until it exists.",
+            "example": "P18"
           }
         },
         "required": [
