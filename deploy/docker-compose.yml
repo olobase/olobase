@@ -90,6 +90,9 @@ services:
       # "off". Empty: OpenStreetMap (light use only; see its tile policy).
       OLOBASE_MAP_TILES: ${OLOBASE_MAP_TILES:-}
       OLOBASE_MAP_ATTRIBUTION: ${OLOBASE_MAP_ATTRIBUTION:-}
+      # Where the Feedback button sends messages, or "off" to hide it.
+      # Empty: to the Olobase project.
+      OLOBASE_FEEDBACK_URL: ${OLOBASE_FEEDBACK_URL:-}
     ports:
       - "${PANEL_BIND:-127.0.0.1}:${PANEL_PORT:-8081}:8080"
 

@@ -131,3 +131,8 @@ list what changed.
 ## License
 
 Copyright 2026 Ersin Güvenç. Licensed under the [Apache License 2.0](LICENSE). See [NOTICE](NOTICE).
+
+## AI usage
+
+Olobase is developed with the assistance of Claude (Anthropic). The project
+maintainers make the architectural decisions and are responsible for the code.
