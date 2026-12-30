@@ -859,3 +859,91 @@ async fn users_choose_the_model() {
     let (s, _) = call(&app, "PUT", &path, &admin, input).await;
     assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn explains_the_open_page() {
+    let Some((app, provider)) = ready().await else {
+        return;
+    };
+    let schema = json!({ "kind": "schema", "labels": { "en": "Person" },
+        "applies_to": { "instance_of": ["E1"] }, "include_subtypes": true, "languages": ["en"],
+        "fields": [{ "property": "born", "type": "time", "required": true, "reference": true }] });
+    let (s, b) = app.post("/entities", schema).await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+
+    let say = |text: &str| json!({ "role": "user", "text": text });
+    let mut ask = json!({ "lang": "en", "messages": [say("Why is born red?")], "page": {
+        "name": "Ada · editing",
+        "document": { "kind": "item", "labels": { "en": "Ada" }, "statements": { "instance_of": [
+            { "id": "f76666fc-01f0-4163-8fc2-cffeb03a1e9b", "value": { "type": "item", "value": "E1" } }] } },
+        "notes": ["born (P2) is\nexpected"] } });
+
+    // Not without a sign-in: it costs money.
+    let url = format!("{}/ai/chat", app.url);
+    let r = app.http.post(&url).json(&ask).send().await.unwrap();
+    assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
+    assert!(provider.requests().is_empty());
+
+    provider.will_say(" The schema **Person** expects it.\n");
+    let (s, b) = app.post("/ai/chat", ask.clone()).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert_eq!(b["text"], "The schema **Person** expects it.");
+    assert_eq!(
+        b["usage"],
+        json!({ "input_tokens": 100, "output_tokens": 10 })
+    );
+    let first = provider.requests().remove(0);
+    assert_eq!(first.1, KEY, "the user's own key");
+    let system = first.2["system"][0]["text"].as_str().unwrap();
+    assert!(
+        system.contains("for items of type E1 \"human\", subtypes included; labels expected in en. Fields:\n- P2 \"born\", required, source expected"),
+        "{system}"
+    );
+    let asked = last(&first.2);
+    assert!(asked.contains("\"Ada · editing\""), "{asked}");
+    assert!(
+        asked.contains("P1 \"instance of\", datatype item, written as instance_of"),
+        "{asked}"
+    );
+    assert!(asked.contains("E1 \"human\""), "{asked}");
+    assert!(asked.contains("- born (P2) is expected\n"), "{asked}");
+    assert!(!asked.contains("f76666fc"), "statement IDs: {asked}");
+    assert!(asked.ends_with("# Question\nWhy is born red?"), "{asked}");
+
+    // The next question brings the conversation along, and no page if the
+    // user does not want it.
+    ask["messages"] = json!([say("Why is born red?"), { "role": "assistant", "text": "Expected." }, say("And now?")]);
+    ask.as_object_mut().unwrap().remove("page");
+    provider.will_say("Fill it in.");
+    let (s, b) = app.post("/ai/chat", ask.clone()).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    let second = provider.requests().remove(0).2;
+    assert_eq!(second["system"], first.2["system"], "cacheable");
+    assert_eq!(second["messages"].as_array().unwrap().len(), 3);
+    assert!(!second.to_string().contains("Ada"), "{second}");
+    assert!(last(&second).contains("chose not to send"));
+
+    // A very long page is cut, not refused.
+    ask["page"] = json!({ "name": "long", "document": { "labels": { "en": "ı".repeat(60_000) } } });
+    provider.will_say("ok");
+    let (s, b) = app.post("/ai/chat", ask.clone()).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    let long = provider.requests().remove(0).2;
+    assert!(last(&long).contains("the rest is cut off"));
+    assert!(last(&long).chars().count() < 41_000);
+
+    // Mistakes in the request reach no model.
+    for (field, bad) in [
+        ("messages", json!([])),
+        ("messages", json!([say(" ")])),
+        ("messages", json!([say(&"x".repeat(2001))])),
+        ("messages", json!([{ "role": "system", "text": "x" }])),
+        ("model", json!("a\nb")),
+    ] {
+        let mut body = json!({ "messages": [say("x")] });
+        body[field] = bad;
+        let (s, b) = app.post("/ai/chat", body).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{b}");
+    }
+    assert!(provider.requests().is_empty());
+}

@@ -103,6 +103,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         )
         .route("/ai/keys/test", post(ai::test_key))
         .route("/ai/sparql", post(ai::sparql))
+        .route("/ai/chat", post(ai::chat))
         .with_state(state)
 }
 

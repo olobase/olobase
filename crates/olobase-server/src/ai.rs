@@ -1,5 +1,6 @@
 //! Help with SPARQL from a language model: writes a query from a question,
-//! corrects one, or explains it (API reference: ai).
+//! corrects one, or explains it; and answers about the control panel (`chat`).
+//! API reference: ai.
 //!
 //! The admin chooses the providers; everyone chooses a model there and uses it
 //! with an API key of their own, encrypted in the database and never given back. The model gets the RDF
@@ -28,6 +29,9 @@ use crate::api::{labels_in, lang_chain, parse_json, require_actor, require_admin
 use crate::auth::Actor;
 use crate::error::ApiError;
 use crate::store;
+
+mod chat;
+pub use chat::chat;
 
 // ---------------------------------------------------------------------------
 // Model providers
@@ -1134,6 +1138,36 @@ async fn enabled_provider(state: &AppState, id: Option<Uuid>) -> Result<AiProvid
     }
 }
 
+/// The provider `id` (or the default one), set to the model the user named, if
+/// the admin allows it.
+async fn provider_with_model(
+    state: &AppState,
+    id: Option<Uuid>,
+    model: Option<&str>,
+) -> Result<AiProvider, ApiError> {
+    let mut provider = enabled_provider(state, id).await?;
+    if let Some(m) = model.map(str::trim).filter(|m| !m.is_empty()) {
+        let allowed = provider
+            .models
+            .as_ref()
+            .is_none_or(|l| l.iter().any(|x| x == m));
+        if !allowed || !model_name_ok(m) {
+            return Err(ApiError::BadRequest(format!(
+                "the model `{}` is not available here; choose another",
+                m.chars().take(200).collect::<String>()
+            )));
+        }
+        provider.model = m.to_owned();
+    }
+    if provider.model.is_empty() {
+        return Err(ApiError::BadRequest(format!(
+            "{} has no default model: choose one",
+            provider.name
+        )));
+    }
+    Ok(provider)
+}
+
 #[derive(Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
 #[serde(rename_all = "lowercase")]
 enum Task {
@@ -1204,23 +1238,7 @@ pub async fn sparql(
     }
     let chain = lang_chain(&state, &input.lang)?;
 
-    let mut provider = enabled_provider(&state, input.provider).await?;
-    if let Some(m) = given(&input.model) {
-        let allowed = provider.models.as_ref().is_none_or(|l| l.contains(&m));
-        if !allowed || !model_name_ok(&m) {
-            return Err(ApiError::BadRequest(format!(
-                "the model `{}` is not available here; choose another",
-                m.chars().take(200).collect::<String>()
-            )));
-        }
-        provider.model = m;
-    }
-    if provider.model.is_empty() {
-        return Err(ApiError::BadRequest(format!(
-            "{} has no default model: choose one",
-            provider.name
-        )));
-    }
+    let provider = provider_with_model(&state, input.provider, input.model.as_deref()).await?;
     let key = key_for(&state, &actor, &provider).await?;
     state
         .ai_limit

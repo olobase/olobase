@@ -443,6 +443,15 @@ async fn responses_fit_the_document() {
         assert_eq!(s, status, "{b}");
         fits(&spec, "post", "/ai/sparql", s, &b);
     }
+    let question = json!([{ "role": "user", "text": "What is this?" }]);
+    for (body, status) in [
+        (json!({ "messages": question }), StatusCode::OK),
+        (json!({ "messages": [] }), StatusCode::BAD_REQUEST),
+    ] {
+        let (s, b) = app.post("/ai/chat", body).await;
+        assert_eq!(s, status, "{b}");
+        fits(&spec, "post", "/ai/chat", s, &b);
+    }
 
     // Schema report.
     let (s, schema) = app
