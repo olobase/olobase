@@ -7244,6 +7244,33 @@
             "type": "string",
             "description": "Plain text with simple Markdown: paragraphs, lists, bold, code."
           },
+          "sources": {
+            "type": "array",
+            "description": "Sections of the documentation that the model read for this answer.",
+            "items": {
+              "type": "object",
+              "properties": {
+                "path": {
+                  "type": "string",
+                  "description": "Address below the documentation site, such as `guide/concepts/schemas#subtypes`."
+                },
+                "page": {
+                  "type": "string",
+                  "description": "Title of the page."
+                },
+                "title": {
+                  "type": "string",
+                  "description": "Title of the section; that of the page for its beginning."
+                }
+              },
+              "required": [
+                "path",
+                "page",
+                "title"
+              ],
+              "additionalProperties": false
+            }
+          },
           "provider": {
             "type": "object",
             "properties": {
@@ -7283,6 +7310,7 @@
         },
         "required": [
           "text",
+          "sources",
           "provider",
           "model",
           "usage"

@@ -894,6 +894,7 @@ async fn explains_the_open_page() {
     let (s, b) = app.post("/ai/chat", ask.clone()).await;
     assert_eq!(s, StatusCode::OK, "{b}");
     assert_eq!(b["text"], "The schema **Person** expects it.");
+    assert_eq!(b["sources"], json!([]), "read nothing");
     assert_eq!(
         b["usage"],
         json!({ "input_tokens": 100, "output_tokens": 10 })
@@ -932,6 +933,37 @@ async fn explains_the_open_page() {
     assert_eq!(second["messages"].as_array().unwrap().len(), 3);
     assert!(!second.to_string().contains("Ada"), "{second}");
     assert!(last(&second).contains("chose not to send"));
+
+    // It may read the documentation first; the answer names what it read.
+    let system = second["system"][0]["text"].as_str().unwrap();
+    assert!(
+        system.contains("\nguide/concepts/schemas (Schemas. "),
+        "{system}"
+    );
+    provider.will_say("READ: guide/concepts/schemas#subtypes\nREAD: guide/nothing");
+    provider.will_say("A concert is an event.");
+    let (s, b) = app.post("/ai/chat", ask.clone()).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert_eq!(b["text"], "A concert is an event.");
+    assert_eq!(
+        b["sources"],
+        json!([{ "path": "guide/concepts/schemas#subtypes", "page": "Schemas", "title": "Subtypes" }])
+    );
+    assert_eq!(b["usage"]["input_tokens"], 200, "both requests");
+    let read = provider.requests().remove(1).2;
+    assert_eq!(read["system"], first.2["system"], "cacheable");
+    assert!(last(&read).contains("subclass_of"), "{read}");
+    assert!(last(&read).contains("There is no section \"guide/nothing\""));
+
+    // Not for ever: after two rounds it has to answer.
+    for _ in 0..3 {
+        provider.will_say("READ: guide/wikidata");
+    }
+    let (s, b) = app.post("/ai/chat", ask.clone()).await;
+    assert_eq!(s, StatusCode::BAD_GATEWAY, "{b}");
+    let asked = provider.requests();
+    assert_eq!(asked.len(), 3);
+    assert!(last(&asked[2].2).contains("You cannot read more"));
 
     // A very long page is cut, not refused.
     ask["page"] = json!({ "name": "long", "document": { "labels": { "en": "ı".repeat(60_000) } } });

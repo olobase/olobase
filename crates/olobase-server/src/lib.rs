@@ -10,6 +10,7 @@ pub mod auth;
 pub mod batch;
 pub mod catalog;
 pub mod config;
+pub mod documentation;
 pub mod error;
 pub mod import;
 pub mod keys;

@@ -1,8 +1,10 @@
 //! `POST /ai/chat`: explains the control panel and the open page. It gets the
 //! page only from the request, so it knows no more than the user sees, and it
-//! has no way to change anything: the answer is text.
+//! has no way to change anything: the answer is text. For what the short
+//! guide does not say, the model can ask for sections of the documentation.
 
 use super::*;
+use crate::documentation;
 
 /// How the panel and the terms work; the same for everyone.
 const GUIDE: &str = include_str!("guide.md");
@@ -19,6 +21,11 @@ const SCHEMAS: usize = 50;
 /// Subtypes looked at in all, and named for one type.
 const SUBTYPES: usize = 500;
 const SUBTYPES_NAMED: usize = 30;
+/// How often the model may ask for sections of the documentation, how many
+/// at a time, and the characters it gets of each.
+const READ_ROUNDS: usize = 2;
+const READS: usize = 4;
+const READ_MAX: usize = 8_000;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -97,7 +104,11 @@ pub async fn chat(
         .take(&actor.id, Instant::now())
         .map_err(ApiError::TooManyRequests)?;
 
-    let system = format!("{GUIDE}{}", schemas_text(&state, &chain).await?);
+    let system = format!(
+        "{GUIDE}{}\n{}",
+        documentation::outline(),
+        schemas_text(&state, &chain).await?
+    );
     let mut turns: Vec<Turn> = input
         .messages
         .into_iter()
@@ -122,26 +133,104 @@ pub async fn chat(
             question.text
         ),
     };
-    let asked = state
-        .ai
-        .ask(&provider, key.as_deref(), &system, &turns, &Log::new())
-        .await;
-    let (text, usage) = asked.map_err(|e| {
+    let asked = answer(&state, &provider, key.as_deref(), &system, turns).await;
+    let (text, usage, sources) = asked.map_err(|e| {
         tracing::warn!(provider = %provider.name, model = %provider.model, error = %e, "language model failed");
         e.public(key.is_some())
     })?;
     tracing::info!(
         actor = %actor.id, provider = %provider.name, model = %provider.model,
         input_tokens = usage.input_tokens, output_tokens = usage.output_tokens,
-        "chat"
+        sections = sources.len(), "chat"
     );
     Ok(Json(json!({
-        "text": text.trim(),
+        "text": text,
+        "sources": sources.iter().map(|s| json!({
+            "path": s.path, "page": s.page, "title": s.title,
+        })).collect::<Vec<_>>(),
         "provider": { "id": provider.id, "name": provider.name },
         "model": provider.model,
         "usage": usage,
     }))
     .into_response())
+}
+
+/// Asks, and hands over the sections of the documentation that the model
+/// wants to read. Returns the answer, its cost and those sections.
+async fn answer(
+    state: &AppState,
+    provider: &AiProvider,
+    key: Option<&str>,
+    system: &str,
+    mut turns: Vec<Turn>,
+) -> Result<(String, Usage, Vec<&'static documentation::Section>), ModelError> {
+    let mut total = Usage::default();
+    let mut sources: Vec<&documentation::Section> = Vec::new();
+    for round in 0.. {
+        let (text, usage) = state
+            .ai
+            .ask(provider, key, system, &turns, &Log::new())
+            .await?;
+        total.input_tokens += usage.input_tokens;
+        total.output_tokens += usage.output_tokens;
+        let (wanted, rest) = wants_to_read(&text);
+        if wanted.is_empty() || round == READ_ROUNDS {
+            if rest.is_empty() {
+                return Err(ModelError::Empty);
+            }
+            return Ok((rest, total, sources));
+        }
+        let mut found = String::from("# From the documentation\n");
+        for path in wanted {
+            match documentation::read(&path, READ_MAX) {
+                Some((s, text)) => {
+                    if !sources.iter().any(|x| x.path == s.path) {
+                        sources.push(s);
+                    }
+                    found += &format!("\n({path})\n{text}");
+                }
+                None => found += &format!("\nThere is no section {}.\n", quoted(&path)),
+            }
+        }
+        found += if round + 1 == READ_ROUNDS {
+            "\n(Now answer the question. You cannot read more; if something is still missing, say so.)"
+        } else {
+            "\n(Now answer the question, in its language.)"
+        };
+        turns.push(Turn {
+            role: "assistant",
+            text,
+        });
+        turns.push(Turn {
+            role: "user",
+            text: found,
+        });
+    }
+    unreachable!("the loop returns")
+}
+
+/// The sections named in lines like `READ: guide/concepts/schemas#subtypes`,
+/// and the text without these lines.
+fn wants_to_read(text: &str) -> (Vec<String>, String) {
+    let mut wanted: Vec<String> = Vec::new();
+    let mut rest = String::new();
+    for line in text.lines() {
+        let start = line.trim_start_matches(['-', '*', '`', ' ']);
+        if let Some(path) = start.strip_prefix("READ:") {
+            let path: String = path
+                .trim_matches([' ', '"', '`', '*', '/'])
+                .chars()
+                .take(200)
+                .collect();
+            if !path.is_empty() && !wanted.contains(&path) && wanted.len() < READS {
+                wanted.push(path);
+            }
+        } else {
+            rest += line;
+            rest.push('\n');
+        }
+    }
+    (wanted, rest.trim().to_owned())
 }
 
 /// What each schema expects, in words. The same text for the same schemas and
@@ -363,6 +452,20 @@ mod tests {
             text: "x".into(),
         };
         roles.chars().map(one).collect()
+    }
+
+    #[test]
+    fn finds_what_to_read() {
+        let (wanted, rest) = wants_to_read(
+            "Let me look.\n- READ: `guide/wikidata`\n**READ:** guide/index\nREAD: /api/search#a\nREAD: api/search#a\nREAD:",
+        );
+        assert_eq!(wanted, ["guide/wikidata", "guide/index", "api/search#a"]);
+        assert_eq!(rest, "Let me look.");
+        let text = "**Read** the page.\n\nThe READ: part.";
+        assert_eq!(wants_to_read(text), (vec![], text.to_owned()));
+        assert_eq!(wants_to_read(&"READ: a\n".repeat(9)).0.len(), 1);
+        let many: String = (0..9).map(|i| format!("READ: p{i}\n")).collect();
+        assert_eq!(wants_to_read(&many).0.len(), READS);
     }
 
     #[test]
