@@ -116,8 +116,9 @@ Layout:
 
 ## Documentation
 
-The user guide and API reference live in
-[olobase-docs](https://github.com/olobase/olobase-docs).
+The user guide and the API reference are at
+[docs.olobase.org](https://docs.olobase.org/)
+(source: [olobase-docs](https://github.com/olobase/olobase-docs)).
 
 ## Status
 
@@ -125,7 +126,7 @@ Olobase is in early development: the API and the RDF vocabulary may still
 change. v0.1 (headless core), v0.2 (control panel) and v0.3 (search at scale,
 performance, help with SPARQL) are released. v0.4 is about working together:
 roles, approval and watchlists. The
-[release notes](https://github.com/olobase/olobase-docs/blob/main/docs-guide/release-notes.md)
+[release notes](https://docs.olobase.org/guide/release-notes)
 list what changed.
 
 ## License
