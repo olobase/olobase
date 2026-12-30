@@ -17,6 +17,7 @@ pub mod members;
 pub mod notify;
 pub mod oidc;
 pub mod opensearch;
+pub mod preferences;
 pub mod proxy;
 pub mod qlever;
 pub mod qlever_search;

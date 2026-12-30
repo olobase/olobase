@@ -367,6 +367,7 @@ async fn responses_fit_the_document() {
     db.close().await.unwrap();
     for (path, doc_path) in [
         ("/auth/whoami", "/auth/whoami"),
+        ("/auth/preferences", "/auth/preferences"),
         ("/admin/members", "/admin/members"),
         ("/admin/ai-providers", "/admin/ai-providers"),
         ("/ai/providers", "/ai/providers"),

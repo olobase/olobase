@@ -25,6 +25,7 @@ use crate::auth::{Actor, AuthError};
 use crate::batch;
 use crate::error::ApiError;
 use crate::keys::{self, NewProperty, OnUnknown, ResolvedKeys};
+use crate::preferences;
 use crate::report;
 use crate::store::{self, NewProperties, WriteInput};
 
@@ -38,6 +39,11 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/auth/config", get(auth_config))
         .route("/auth/oidc/{id}/start", get(oidc_start))
         .route("/auth/oidc/callback", get(oidc_callback))
+        .route("/auth/preferences", get(preferences::list))
+        .route(
+            "/auth/preferences/{name}",
+            axum::routing::put(preferences::put),
+        )
         .route(
             "/admin/oidc-providers",
             get(list_providers).post(create_provider),
@@ -986,6 +992,7 @@ async fn delete_member(
             .await?
             .ok_or_else(|| ApiError::NotFound(format!("member {id}")))?;
     ai::forget_keys(&mut tx, &identity).await?;
+    preferences::forget(&mut tx, &identity).await?;
     notify(&mut tx, crate::members::CHANNEL).await?;
     tx.commit().await?;
     state.oidc.members.reload().await?;
@@ -1100,7 +1107,9 @@ async fn delete_api_token(
         .await?
         .ok_or_else(|| ApiError::NotFound(format!("API key {id}")))?;
     // Another key of this name would otherwise inherit them.
-    ai::forget_keys(&mut tx, &format!("token:{name}")).await?;
+    let actor = format!("token:{name}");
+    ai::forget_keys(&mut tx, &actor).await?;
+    preferences::forget(&mut tx, &actor).await?;
     sqlx::query("SELECT pg_notify($1, '')")
         .bind(crate::api_tokens::CHANNEL)
         .execute(&mut *tx)

@@ -2393,3 +2393,84 @@ async fn sparql_model() {
     let (_, b) = app.get("/sparql/model").await;
     assert_eq!(b["subtype_property"], p["id"]);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn preferences_belong_to_a_person() {
+    let Some(app) = app().await else { return };
+    let r = app.http.get(format!("{}/auth/preferences", app.url));
+    assert_eq!(r.send().await.unwrap().status(), StatusCode::UNAUTHORIZED);
+
+    let (_, b) = app
+        .post(
+            "/auth/login",
+            json!({ "username": "admin", "password": ADMIN_PASSWORD }),
+        )
+        .await;
+    let admin = b["token"].as_str().unwrap().to_owned();
+    let call = async |method: &str, path: &str, token: &str, body: Value| {
+        let r = app
+            .http
+            .request(method.parse().unwrap(), format!("{}{path}", app.url))
+            .bearer_auth(token)
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        (r.status(), r.json::<Value>().await.unwrap_or_default())
+    };
+    let put = async |name: &str, token: &str, value: Value| {
+        let path = format!("/auth/preferences/{name}");
+        call("PUT", &path, token, json!({ "value": value })).await.0
+    };
+    let mine = async |token: &str| {
+        let (s, b) = call("GET", "/auth/preferences", token, json!({})).await;
+        assert_eq!(s, StatusCode::OK, "{b}");
+        b["preferences"].clone()
+    };
+    assert_eq!(mine(TOKEN).await, json!({}));
+    assert_eq!(put("theme", TOKEN, json!("light")).await, 204);
+    assert_eq!(put("theme", TOKEN, json!("dark")).await, 204);
+    assert_eq!(put("columns", TOKEN, json!(["a", 1])).await, 204);
+    assert_eq!(put("theme", &admin, json!("auto")).await, 204);
+    assert_eq!(
+        mine(TOKEN).await,
+        json!({ "theme": "dark", "columns": ["a", 1] })
+    );
+    assert_eq!(mine(&admin).await, json!({ "theme": "auto" }));
+    assert_eq!(put("columns", TOKEN, Value::Null).await, 204);
+    assert_eq!(mine(TOKEN).await, json!({ "theme": "dark" }));
+
+    for (name, value) in [
+        ("Theme", json!(1)),
+        (&*"x".repeat(65), json!(1)),
+        ("theme", json!("x".repeat(2000))),
+        ("theme", json!("\0")),
+    ] {
+        assert_eq!(put(name, TOKEN, value).await, 400, "{name}");
+    }
+    // No endless store; what is there can still be changed.
+    for i in 1..50 {
+        assert_eq!(put(&format!("p{i}"), TOKEN, json!(i)).await, 204);
+    }
+    assert_eq!(put("one-more", TOKEN, json!(1)).await, 400);
+    assert_eq!(put("theme", TOKEN, json!("light")).await, 204);
+
+    // They go with the person.
+    let (_, b) = call(
+        "POST",
+        "/admin/api-tokens",
+        &admin,
+        json!({ "name": "bot" }),
+    )
+    .await;
+    let bot = b["token"].as_str().unwrap();
+    assert_eq!(put("theme", bot, json!("dark")).await, 204);
+    let path = format!("/admin/api-tokens/{}", b["id"].as_str().unwrap());
+    assert_eq!(call("DELETE", &path, &admin, json!({})).await.0, 204);
+    let pool = sqlx::PgPool::connect(&app.db_url).await.unwrap();
+    let left: i64 = sqlx::query_scalar("SELECT count(*) FROM preference WHERE actor = 'token:bot'")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(left, 0);
+}
