@@ -16,6 +16,9 @@ const DOCUMENT_MAX: usize = 40_000;
 const NAMES: usize = 300;
 const NOTES: usize = 50;
 const SCHEMAS: usize = 50;
+/// Subtypes looked at in all, and named for one type.
+const SUBTYPES: usize = 500;
+const SUBTYPES_NAMED: usize = 30;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -159,6 +162,9 @@ async fn schemas_text(state: &AppState, chain: &[LangTag]) -> Result<String, Api
         }
         ids.extend(s.doc.applies_to.iter().flat_map(items_of));
     }
+    let types: Vec<String> = ids.iter().filter(|i| i.starts_with('E')).cloned().collect();
+    let subtypes = subtypes_of(state, &types).await?;
+    ids.extend(subtypes.values().flatten().take(NAMES).cloned());
     let ids: Vec<String> = ids.into_iter().collect();
     let labels = labels_in(state, &ids, chain).await?;
     let named = |id: &str| format!("{id}{}", label_of(&labels, id));
@@ -203,6 +209,48 @@ async fn schemas_text(state: &AppState, chain: &[LangTag]) -> Result<String, Api
     }
     if schemas.len() > SCHEMAS {
         out += &format!("… and {} more.\n", schemas.len() - SCHEMAS);
+    }
+    if !types.is_empty() {
+        out += "\n# The types in these schemas and their subtypes, direct or not\n";
+    }
+    for t in &types {
+        let below = subtypes.get(t).map(Vec::as_slice).unwrap_or_default();
+        let mut l: Vec<String> = below
+            .iter()
+            .take(SUBTYPES_NAMED)
+            .map(|i| named(i))
+            .collect();
+        if below.len() > SUBTYPES_NAMED {
+            l.push(format!("and {} more", below.len() - SUBTYPES_NAMED));
+        }
+        let l = if l.is_empty() {
+            "none".to_owned()
+        } else {
+            l.join(", ")
+        };
+        out += &format!("- {}: {l}\n", named(t));
+    }
+    Ok(out)
+}
+
+/// The subtypes of each of `types`; those without any are left out.
+async fn subtypes_of(
+    state: &AppState,
+    types: &[String],
+) -> Result<BTreeMap<String, Vec<String>>, ApiError> {
+    let mut out: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let Some(property) = state.catalog.subtype_property() else {
+        return Ok(out);
+    };
+    let below = store::with_subtypes(&state.pool, property, types).await?;
+    let below: BTreeSet<_> = below.iter().filter_map(|t| t.parse().ok()).collect();
+    let below = below.into_iter().take(SUBTYPES).collect();
+    for (t, above) in store::supertypes_of(&state.pool, property, below).await? {
+        for up in above.iter().map(ToString::to_string) {
+            if types.contains(&up) {
+                out.entry(up).or_default().push(t.to_string());
+            }
+        }
     }
     Ok(out)
 }

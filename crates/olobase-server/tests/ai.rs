@@ -871,6 +871,12 @@ async fn explains_the_open_page() {
     let (s, b) = app.post("/entities", schema).await;
     assert_eq!(s, StatusCode::CREATED, "{b}");
 
+    let baby = json!({ "kind": "item", "labels": { "en": "baby" }, "statements": {
+        "subclass_of": [{ "value": { "type": "item", "value": "E1" } }] } });
+    let (s, b) = app.post("/entities", baby).await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+    let baby = b["id"].as_str().unwrap().to_owned();
+
     let say = |text: &str| json!({ "role": "user", "text": text });
     let mut ask = json!({ "lang": "en", "messages": [say("Why is born red?")], "page": {
         "name": "Ada · editing",
@@ -897,6 +903,10 @@ async fn explains_the_open_page() {
     let system = first.2["system"][0]["text"].as_str().unwrap();
     assert!(
         system.contains("for items of type E1 \"human\", subtypes included; labels expected in en. Fields:\n- P2 \"born\", required, source expected"),
+        "{system}"
+    );
+    assert!(
+        system.contains(&format!("- E1 \"human\": {baby} \"baby\"\n")),
         "{system}"
     );
     let asked = last(&first.2);
