@@ -106,7 +106,7 @@
         ],
         "summary": "List entities, or find by external ID",
         "operationId": "listEntities",
-        "description": "Items, then properties, then schemas, each by ID number. Deleted entities are not listed. With `external`, finds entities by an external ID instead and answers `{property, value, entities}`.",
+        "description": "Items, then properties, then schemas, each by ID number, or sorted with `sort`. Deleted entities are not listed. With `external`, finds entities by an external ID instead and answers `{property, value, entities}`.",
         "parameters": [
           {
             "$ref": "#/components/parameters/kind"
@@ -131,7 +131,35 @@
             "schema": {
               "$ref": "#/components/schemas/EntityId"
             },
-            "description": "Next page: the `next` of the previous answer."
+            "description": "Next page: the `next` of the previous answer, with the same `sort`, `order` and `lang`."
+          },
+          {
+            "name": "sort",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "id",
+                "label",
+                "description",
+                "key",
+                "datatype"
+              ],
+              "default": "id"
+            },
+            "description": "Sort by this. `label` and `description` are sorted as they are shown, in the alphabet of `lang`. Entities without the value come last."
+          },
+          {
+            "name": "order",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "asc",
+                "desc"
+              ],
+              "default": "asc"
+            }
           },
           {
             "name": "external",
@@ -163,6 +191,16 @@
           },
           "400": {
             "description": "Error. `code`: `bad_request`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Error. `code`: `sort_timeout`",
             "content": {
               "application/json": {
                 "schema": {

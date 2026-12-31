@@ -14,7 +14,7 @@ use olobase_core::{
     validate,
 };
 use serde::Serialize;
-use sqlx::{PgConnection, PgPool, Postgres, Transaction};
+use sqlx::{PgConnection, PgPool, Postgres, QueryBuilder, Transaction};
 use uuid::Uuid;
 
 use crate::auth::Actor;
@@ -231,6 +231,30 @@ pub struct ListQuery {
     pub limit: i64,
 }
 
+/// What a list can be sorted by. Entities without the value come last.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SortBy {
+    /// Kind, then ID number: the order of the list without sorting.
+    Id,
+    Label,
+    Description,
+    Key,
+    Datatype,
+}
+
+/// The order of a list (`sort` and `order` of `GET /entities`).
+pub struct Sort {
+    pub by: SortBy,
+    pub descending: bool,
+    /// Languages of the label or description to sort by, as it is shown.
+    pub chain: Vec<LangTag>,
+}
+
+/// How long sorting a list may take. Labels depend on the language chain of
+/// the request, so no index helps: every entity of the list is read.
+const SORT_TIMEOUT_MS: u32 = 10_000;
+
 /// The rows a [`ListQuery`] selects, in kind and ID number order
 /// (`P2 < P10`), with keyset pagination. `columns` is fixed SQL.
 async fn list_rows<T>(pool: &PgPool, columns: &str, q: &ListQuery) -> Result<Vec<T>, sqlx::Error>
@@ -285,19 +309,170 @@ pub async fn entity_page(pool: &PgPool, q: &ListQuery) -> Result<Vec<Entity>, Ap
         .collect()
 }
 
-/// Lists entities that are not deleted, in kind and ID number order
-/// (`P2 < P10`), with keyset pagination.
-pub async fn list_entities(pool: &PgPool, q: &ListQuery) -> Result<Vec<ListRow>, ApiError> {
-    type Row = (
-        String,
-        i64,
-        Option<String>,
-        Option<String>,
-        Option<serde_json::Value>,
-        Option<serde_json::Value>,
-    );
-    let columns = "id, rev, datatype, doc->>'key', doc->'labels', doc->'descriptions'";
-    let rows: Vec<Row> = list_rows(pool, columns, q).await?;
+/// The columns of a [`ListRow`].
+const LIST_COLUMNS: &str = "id, rev, datatype, doc->>'key', doc->'labels', doc->'descriptions'";
+type ListColumns = (
+    String,
+    i64,
+    Option<String>,
+    Option<String>,
+    Option<serde_json::Value>,
+    Option<serde_json::Value>,
+);
+
+/// The rows of a sorted list. The cursor is still an entity: the page goes on
+/// after its place in the order.
+async fn sorted_rows(
+    pool: &PgPool,
+    q: &ListQuery,
+    sort: &Sort,
+) -> Result<Vec<ListColumns>, ApiError> {
+    let mut tx = pool.begin().await?;
+    sqlx::query("SELECT set_config('statement_timeout', $1, true)")
+        .bind(SORT_TIMEOUT_MS.to_string())
+        .execute(&mut *tx)
+        .await?;
+    let collation = match sort.by {
+        SortBy::Label | SortBy::Description => sort_collation(&mut tx, &sort.chain).await?,
+        _ => "\"C\"".to_owned(),
+    };
+    let value = |b: &mut QueryBuilder<'_, Postgres>| match sort.by {
+        // Every entity has the same value: the ID number decides.
+        SortBy::Id => {
+            b.push("''::text");
+        }
+        SortBy::Key => {
+            b.push("doc->>'key'");
+        }
+        SortBy::Datatype => {
+            b.push("datatype");
+        }
+        SortBy::Label => push_term(b, "labels", &sort.chain),
+        SortBy::Description => push_term(b, "descriptions", &sort.chain),
+    };
+
+    // Where the cursor stands: the value it is sorted by.
+    let after = match q.after {
+        None => None,
+        Some(id) => {
+            let mut b = QueryBuilder::new("SELECT ");
+            value(&mut b);
+            b.push(" FROM entity WHERE id = ").push_bind(id.to_string());
+            let row: Option<(Option<String>,)> =
+                b.build_query_as().fetch_optional(&mut *tx).await?;
+            let Some((v,)) = row else {
+                return Err(ApiError::BadRequest(format!("after: no entity {id}")));
+            };
+            Some((id, v))
+        }
+    };
+
+    let (cmp, dir) = if sort.descending {
+        ("<", "DESC")
+    } else {
+        (">", "ASC")
+    };
+    // Equal values are in ID order; the order by ID itself can be turned.
+    let (id_cmp, id_dir) = match sort.by {
+        SortBy::Id => (cmp, dir),
+        _ => (">", "ASC"),
+    };
+    let mut b = QueryBuilder::new(format!("SELECT {LIST_COLUMNS} FROM (SELECT *, ("));
+    value(&mut b);
+    b.push(format!(
+        ") COLLATE {collation} AS sort_value, substring(id FROM 2)::bigint AS num
+         FROM entity WHERE NOT deleted"
+    ));
+    if let Some(kind) = q.kind {
+        b.push(" AND kind = ").push_bind(kind_str(kind));
+    }
+    if let Some((property, item)) = q.type_filter {
+        b.push(" AND kind = 'item' AND jsonb_path_exists(coalesce(doc->'statements'->")
+            .push_bind(property.to_string())
+            .push(", '[]'), '$[*] ? (@.value.value == $v && @.rank != \"deprecated\")', jsonb_build_object('v', ")
+            .push_bind(item.to_string())
+            .push("::text))");
+    }
+    b.push(") e");
+    if let Some((id, v)) = after {
+        b.push(" WHERE (");
+        match v {
+            Some(v) => {
+                b.push(format!("sort_value {cmp} "))
+                    .push_bind(v.clone())
+                    .push(" OR sort_value IS NULL OR (sort_value = ")
+                    .push_bind(v);
+            }
+            None => {
+                b.push("(sort_value IS NULL");
+            }
+        }
+        b.push(format!(" AND (kind, num) {id_cmp} ("))
+            .push_bind(kind_str(id.kind()))
+            .push(", ")
+            .push_bind(entity_number(id) as i64)
+            .push(")))");
+    }
+    b.push(format!(
+        " ORDER BY sort_value {dir} NULLS LAST, kind {id_dir}, num {id_dir} LIMIT "
+    ))
+    .push_bind(q.limit);
+    let rows = b.build_query_as().fetch_all(&mut *tx).await.map_err(|e| {
+        match e.as_database_error().and_then(|e| e.code()).as_deref() {
+            // query_canceled
+            Some("57014") => ApiError::SortTimeout,
+            _ => e.into(),
+        }
+    })?;
+    tx.commit().await?;
+    Ok(rows)
+}
+
+/// The label or description in the first language of the chain that has one,
+/// otherwise in any: what `lang::pick` finds.
+fn push_term(b: &mut QueryBuilder<'_, Postgres>, field: &'static str, chain: &[LangTag]) {
+    b.push("coalesce(");
+    for tag in chain {
+        b.push(format!("doc->'{field}'->>"))
+            .push_bind(tag.to_string())
+            .push(", ");
+    }
+    b.push(format!(
+        "(SELECT t.value FROM jsonb_each_text(doc->'{field}') t ORDER BY t.key COLLATE \"C\" LIMIT 1))"
+    ));
+}
+
+/// The alphabet of the first language (`ç` after `c` in Turkish), a general
+/// one if PostgreSQL does not know it.
+async fn sort_collation(conn: &mut PgConnection, chain: &[LangTag]) -> Result<String, ApiError> {
+    let lang = chain
+        .first()
+        .and_then(|t| t.as_str().split('-').next())
+        .unwrap_or("und");
+    let known: Option<(String,)> = sqlx::query_as(
+        "SELECT quote_ident(collname) FROM pg_collation
+         WHERE collnamespace = 'pg_catalog'::regnamespace
+           AND collname IN ($1 || '-x-icu', 'und-x-icu')
+         ORDER BY collname = 'und-x-icu' LIMIT 1",
+    )
+    .bind(lang)
+    .fetch_optional(conn)
+    .await?;
+    // PostgreSQL built without ICU: the order of the database.
+    Ok(known.map_or_else(|| "\"default\"".to_owned(), |(name,)| name))
+}
+
+/// Lists entities that are not deleted, with keyset pagination: in kind and
+/// ID number order (`P2 < P10`), or sorted.
+pub async fn list_entities(
+    pool: &PgPool,
+    q: &ListQuery,
+    sort: Option<&Sort>,
+) -> Result<Vec<ListRow>, ApiError> {
+    let rows: Vec<ListColumns> = match sort {
+        None => list_rows(pool, LIST_COLUMNS, q).await?,
+        Some(sort) => sorted_rows(pool, q, sort).await?,
+    };
     let mut out = Vec::with_capacity(rows.len());
     for (id, rev, datatype, key, labels, descriptions) in rows {
         let Ok(id) = id.parse::<EntityId>() else {

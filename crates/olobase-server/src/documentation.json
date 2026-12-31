@@ -571,7 +571,7 @@
   "page": "Backup and restore",
   "title": "Restore on a new machine",
   "level": 2,
-  "text": "1. Get the same version of Olobase, and put the saved settings back:\n\n   ```bash\n   git clone https://github.com/olobase/olobase.git && cd olobase\n   git checkout v0.3.1        # the version you wrote down\n   cp /path/to/olobase-2026-12-30.env deploy/.env\n   ```\n\n2. Start PostgreSQL alone, and load the backup into the empty database:\n\n   ```bash\n   docker compose -f deploy/docker-compose.yml up -d --wait postgres\n   docker compose -f deploy/docker-compose.yml exec -T postgres \\\n     pg_restore -U olobase -d olobase --exit-on-error \\\n     < /path/to/olobase-2026-12-30.dump\n   ```\n\n3. Tell Olobase to fill QLever from the start, then start everything:\n\n   ```bash\n   docker compose -f deploy/docker-compose.yml \\\n     run --rm --no-deps olobase sync-reset 0\n   docker compose -f deploy/docker-compose.yml up -d\n   ```\n\nSPARQL is complete when `sync_lag` in `GET /health` is `0`. With a search\nengine other than PostgreSQL, also run\n`olobase search reindex`.\n\nA newer version of Olobase can read the backup too: it updates the database when it\nstarts. An older one cannot."
+  "text": "1. Get the same version of Olobase, and put the saved settings back:\n\n   ```bash\n   git clone https://github.com/olobase/olobase.git && cd olobase\n   git checkout v0.3.2        # the version you wrote down\n   cp /path/to/olobase-2026-12-30.env deploy/.env\n   ```\n\n2. Start PostgreSQL alone, and load the backup into the empty database:\n\n   ```bash\n   docker compose -f deploy/docker-compose.yml up -d --wait postgres\n   docker compose -f deploy/docker-compose.yml exec -T postgres \\\n     pg_restore -U olobase -d olobase --exit-on-error \\\n     < /path/to/olobase-2026-12-30.dump\n   ```\n\n3. Tell Olobase to fill QLever from the start, then start everything:\n\n   ```bash\n   docker compose -f deploy/docker-compose.yml \\\n     run --rm --no-deps olobase sync-reset 0\n   docker compose -f deploy/docker-compose.yml up -d\n   ```\n\nSPARQL is complete when `sync_lag` in `GET /health` is `0`. With a search\nengine other than PostgreSQL, also run\n`olobase search reindex`.\n\nA newer version of Olobase can read the backup too: it updates the database when it\nstarts. An older one cannot."
  },
  {
   "path": "guide/operations/backup#go-back-to-a-backup-in-the-same-place",
@@ -1055,6 +1055,20 @@
   "title": "Upgrading from 0.3",
   "level": 3,
   "text": "- The first start builds an index over all items: a few seconds per million.\n  The server answers when it is done."
+ },
+ {
+  "path": "guide/release-notes#032",
+  "page": "Release notes",
+  "title": "0.3.2",
+  "level": 2,
+  "text": "The lists of the control panel can be sorted.\n\n- **Sorting:** click the title of a column under **Items**, **Properties** or\n  **Schemas**: ascending, descending, and back to the order of the IDs. API:\n  `sort` and `order` in List entities."
+ },
+ {
+  "path": "guide/release-notes#upgrading-from-031",
+  "page": "Release notes",
+  "title": "Upgrading from 0.3.1",
+  "level": 3,
+  "text": "In the folder of your installation:\n\n```bash\ngit fetch --tags\ngit checkout v0.3.2\ndocker compose -f deploy/docker-compose.yml up -d --build\n```\n\nIf you build the panel yourself, use its tag `v0.3.2`."
  },
  {
   "path": "guide/release-notes#031",
@@ -1761,28 +1775,35 @@
   "page": "List entities",
   "title": "List entities",
   "level": 1,
-  "text": "GET /entities: entities in ID order, by kind or type, one page at a time.\n\nGET `/entities`\n\nLists entities in order: items, then properties, then schemas, each by ID\nnumber (`E2` before `E10`). Each entry has one label and one description, not\nthe whole document. Deleted entities are not listed. To get whole documents,\nuse the export.\n\n```bash\ncurl -s 'http://localhost:8080/entities?kind=property&lang=tr'\n```\n\n```json\n{\n  \"entities\": [\n    { \"id\": \"P1\", \"kind\": \"property\", \"rev\": 1, \"key\": \"instance_of\", \"datatype\": \"item\",\n      \"label\": { \"lang\": \"tr\", \"value\": \"örneği\" } },\n    { \"id\": \"P2\", \"kind\": \"property\", \"rev\": 3, \"key\": \"start_time\", \"datatype\": \"time\",\n      \"label\": { \"lang\": \"en\", \"value\": \"start time\" },\n      \"description\": { \"lang\": \"en\", \"value\": \"when it begins\" } }\n  ],\n  \"next\": null\n}\n```"
+  "text": "GET /entities: entities by kind or type, in ID order or sorted, one page at a time.\n\nGET `/entities`\n\nLists entities in order: items, then properties, then schemas, each by ID\nnumber (`E2` before `E10`), or sorted. Each entry has one label and one description, not\nthe whole document. Deleted entities are not listed. To get whole documents,\nuse the export.\n\n```bash\ncurl -s 'http://localhost:8080/entities?kind=property&lang=tr'\n```\n\n```json\n{\n  \"entities\": [\n    { \"id\": \"P1\", \"kind\": \"property\", \"rev\": 1, \"key\": \"instance_of\", \"datatype\": \"item\",\n      \"label\": { \"lang\": \"tr\", \"value\": \"örneği\" } },\n    { \"id\": \"P2\", \"kind\": \"property\", \"rev\": 3, \"key\": \"start_time\", \"datatype\": \"time\",\n      \"label\": { \"lang\": \"en\", \"value\": \"start time\" },\n      \"description\": { \"lang\": \"en\", \"value\": \"when it begins\" } }\n  ],\n  \"next\": null\n}\n```"
  },
  {
   "path": "api/entities/list#query-parameters",
   "page": "List entities",
   "title": "Query parameters",
   "level": 2,
-  "text": "| Parameter | Example | |\n|---|---|---|\n| `kind` | `item` | Only `item`, `property` or `schema`. |\n| `type` | `E5` | Only items of this type: items whose type property (`instance_of` by default) has this value. Deprecated statements do not count. |\n| `lang` | `tr` | Language of `label` and `description`, along the fallback chain. The `lang` in each shows the language found. |\n| `limit` | `100` | Entries per page, 1–500. Default 50. |\n| `after` | `E50` | The next page: pass the `next` of the previous answer. |\n\n`key` and `datatype` are present for properties (and `key` for schemas)."
+  "text": "| Parameter | Example | |\n|---|---|---|\n| `kind` | `item` | Only `item`, `property` or `schema`. |\n| `type` | `E5` | Only items of this type: items whose type property (`instance_of` by default) has this value. Deprecated statements do not count. |\n| `lang` | `tr` | Language of `label` and `description`, along the fallback chain. The `lang` in each shows the language found. |\n| `limit` | `100` | Entries per page, 1–500. Default 50. |\n| `after` | `E50` | The next page: pass the `next` of the previous answer. |\n| `sort` | `label` | Sort by `id` (default), `label`, `description`, `key` or `datatype`. |\n| `order` | `desc` | `asc` (default) or `desc`. |\n\n`key` and `datatype` are present for properties (and `key` for schemas)."
  },
  {
   "path": "api/entities/list#pages",
   "page": "List entities",
   "title": "Pages",
   "level": 2,
-  "text": "`next` is the ID to continue after; `null` on the last page. Pages are\nstable while entities are added: a new entity appears at the end of its\nkind, never shifting entries between pages.\n\n```bash\ncurl -s 'http://localhost:8080/entities?type=E5&limit=100'\ncurl -s 'http://localhost:8080/entities?type=E5&limit=100&after=E812'\n```\n\nWith `?external=` the same path [finds entities by external\nID](./find-by-external-id.md) instead."
+  "text": "`next` is the ID to continue after; `null` on the last page. Pages are\nstable while entities are added: a new entity appears at the end of its\nkind, never shifting entries between pages.\n\n```bash\ncurl -s 'http://localhost:8080/entities?type=E5&limit=100'\ncurl -s 'http://localhost:8080/entities?type=E5&limit=100&after=E812'\n```"
+ },
+ {
+  "path": "api/entities/list#sorting",
+  "page": "List entities",
+  "title": "Sorting",
+  "level": 2,
+  "text": "```bash\ncurl -s 'http://localhost:8080/entities?kind=property&sort=label&lang=tr'\ncurl -s 'http://localhost:8080/entities?kind=property&sort=label&lang=tr&after=P12'\n```\n\n- Labels and descriptions are sorted as they are shown: in `lang`, or in the\n  fallback language if there is none, by the alphabet of `lang`.\n- Entities without the value come last, in both directions. Equal values are\n  in ID order.\n- For the next page, repeat `sort`, `order` and `lang` with `after`. If an\n  entry changes its place while you page, it can be missed or appear twice.\n- Without sorting, a page takes the same short time however many entities there\n  are. Sorting reads every entity of the list: about 2 seconds with a million.\n  After 10 seconds it is stopped with `503 sort_timeout`.\n\nWith `?external=` the same path [finds entities by external\nID](./find-by-external-id.md) instead."
  },
  {
   "path": "api/entities/list#errors",
   "page": "List entities",
   "title": "Errors",
   "level": 2,
-  "text": "| Status | `code` | When |\n|---|---|---|\n| 400 | `bad_request` | An unknown `kind`, a `limit` outside 1–500, a malformed `after` or `type`. |"
+  "text": "| Status | `code` | When |\n|---|---|---|\n| 400 | `bad_request` | An unknown `kind`, a `limit` outside 1–500, a malformed `after` or `type`, an unknown `sort` or `order`. |\n| 503 | `sort_timeout` | Too many entities to sort within 10 seconds. |"
  },
  {
   "path": "api/entities/read",
@@ -1894,7 +1915,7 @@
   "page": "Errors",
   "title": "Status codes",
   "level": 2,
-  "text": "| Status | `code` | When |\n|---|---|---|\n| 400 | `bad_request` | Not JSON, an unknown field, a wrong field type, a bad parameter. |\n| 400 | `update_not_allowed`, `service_not_allowed` | Refused SPARQL requests. |\n| 400 | `confirmation_required` | Delete all without the exact `confirm` phrase. |\n| 401 | `unauthorized` | A write without a token. |\n| 401 | `invalid_credentials` | An unknown, malformed or expired token; a wrong password at login. |\n| 403 | `admin_only` | Managing members, sign-in providers, API keys or model providers without being an admin. |\n| 403 | `membership_pending` | A valid sign-in of someone whose membership waits for an admin's approval. |\n| 403 | `member_suspended` | A valid sign-in of a suspended member. |\n| 403 | `wrong_password` | Changing the admin password: the current one is wrong. |\n| 403 | `ai_key_required` | The model provider needs an API key of your own, and you have stored none, or it cannot be read any more. |\n| 404 | `not_found` | No such entity, revision, sign-in provider, member, API key or model provider. |\n| 404 | `login_disabled` | Admin login without an admin password configured. |\n| 409 | `edit_conflict` | The entity changed since `base_rev` and the changes could not be merged. Has `current_rev` and `conflicts`; for a batch, `entries`. |\n| 409 | `entity_in_use` | Delete: other entities link to it. Has `linked_from`. |\n| 409 | `not_deleted` | Restore of an entity that is not deleted. |\n| 409 | `report_running` | Schema report: another check of all items is running. Try again when it is done. |\n| 409 | `key_conflict` | Other writes kept creating the same new property key. Send the request again. |\n| 410 | `entity_deleted` | The entity was deleted. Has `rev`, `deleted_by`, `deleted_at`. |\n| 413 | `too_large` | A batch with too many entities or a too large body. |\n| 422 | `validation_failed` | The document is invalid. Has `violations`. |\n| 429 | `too_many_attempts` | Too many failed or too frequent logins from one address. Has `retry_after`. |\n| 429 | `too_many_requests` | Too many requests for AI help within an hour. Has `retry_after`. |\n| 500 | `internal` | A server error; details are in the server log. |\n| 502 | `model_error` | The language model or its provider failed. |\n| 503 | `search_timeout` | A search in PostgreSQL took too long and was stopped. |\n| 503 | `unavailable` | SPARQL is not configured or not reachable, or no language model is set up. |"
+  "text": "| Status | `code` | When |\n|---|---|---|\n| 400 | `bad_request` | Not JSON, an unknown field, a wrong field type, a bad parameter. |\n| 400 | `update_not_allowed`, `service_not_allowed` | Refused SPARQL requests. |\n| 400 | `confirmation_required` | Delete all without the exact `confirm` phrase. |\n| 401 | `unauthorized` | A write without a token. |\n| 401 | `invalid_credentials` | An unknown, malformed or expired token; a wrong password at login. |\n| 403 | `admin_only` | Managing members, sign-in providers, API keys or model providers without being an admin. |\n| 403 | `membership_pending` | A valid sign-in of someone whose membership waits for an admin's approval. |\n| 403 | `member_suspended` | A valid sign-in of a suspended member. |\n| 403 | `wrong_password` | Changing the admin password: the current one is wrong. |\n| 403 | `ai_key_required` | The model provider needs an API key of your own, and you have stored none, or it cannot be read any more. |\n| 404 | `not_found` | No such entity, revision, sign-in provider, member, API key or model provider. |\n| 404 | `login_disabled` | Admin login without an admin password configured. |\n| 409 | `edit_conflict` | The entity changed since `base_rev` and the changes could not be merged. Has `current_rev` and `conflicts`; for a batch, `entries`. |\n| 409 | `entity_in_use` | Delete: other entities link to it. Has `linked_from`. |\n| 409 | `not_deleted` | Restore of an entity that is not deleted. |\n| 409 | `report_running` | Schema report: another check of all items is running. Try again when it is done. |\n| 409 | `key_conflict` | Other writes kept creating the same new property key. Send the request again. |\n| 410 | `entity_deleted` | The entity was deleted. Has `rev`, `deleted_by`, `deleted_at`. |\n| 413 | `too_large` | A batch with too many entities or a too large body. |\n| 422 | `validation_failed` | The document is invalid. Has `violations`. |\n| 429 | `too_many_attempts` | Too many failed or too frequent logins from one address. Has `retry_after`. |\n| 429 | `too_many_requests` | Too many requests for AI help within an hour. Has `retry_after`. |\n| 500 | `internal` | A server error; details are in the server log. |\n| 502 | `model_error` | The language model or its provider failed. |\n| 503 | `search_timeout` | A search in PostgreSQL took too long and was stopped. |\n| 503 | `sort_timeout` | A sorted list took too long and was stopped. |\n| 503 | `unavailable` | SPARQL is not configured or not reachable, or no language model is set up. |"
  },
  {
   "path": "api/errors#validation-errors",

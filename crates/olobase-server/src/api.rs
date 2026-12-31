@@ -1919,6 +1919,38 @@ struct ListParams {
     limit: Option<i64>,
     /// Language of `label` and `description`, along the fallback chain.
     lang: Option<String>,
+    /// `id`, `label`, `description`, `key` or `datatype`.
+    sort: Option<String>,
+    /// `asc` or `desc`.
+    order: Option<String>,
+}
+
+/// The order asked for with `sort` and `order`; `None`: by ID.
+fn list_sort(params: &ListParams, chain: &[LangTag]) -> Result<Option<store::Sort>, ApiError> {
+    let by = match params.sort.as_deref() {
+        None => store::SortBy::Id,
+        Some(s) => serde_json::from_value(json!(s)).map_err(|_| {
+            ApiError::BadRequest(format!(
+                "unknown sort `{s}`: expected id, label, description, key or datatype"
+            ))
+        })?,
+    };
+    let descending = match params.order.as_deref() {
+        None | Some("asc") => false,
+        Some("desc") => true,
+        Some(o) => {
+            return Err(ApiError::BadRequest(format!(
+                "unknown order `{o}`: expected asc or desc"
+            )));
+        }
+    };
+    Ok(
+        (by != store::SortBy::Id || descending).then(|| store::Sort {
+            by,
+            descending,
+            chain: chain.to_vec(),
+        }),
+    )
 }
 
 const LIST_LIMIT: i64 = 50;
@@ -2034,7 +2066,8 @@ async fn export(
         .into_response())
 }
 
-/// `GET /entities`: lists entities (not deleted) in kind and ID order, one
+/// `GET /entities`: lists entities (not deleted) in kind and ID order or
+/// sorted (`sort`, `order`), one
 /// label and description each; `?external=` finds by external id.
 async fn list(
     State(state): State<Arc<AppState>>,
@@ -2044,13 +2077,14 @@ async fn list(
         return find_external(&state, external).await;
     }
     let limit = parse_limit(params.limit)?;
+    let chain = lang_chain(&state, &params.lang)?;
+    let sort = list_sort(&params, &chain)?;
     let Some(query) = list_query(&state, &params.kind, &params.type_id, &params.after, limit)?
     else {
         return Ok(Json(json!({ "entities": [], "next": null })).into_response());
     };
-    let rows = store::list_entities(&state.pool, &query).await?;
+    let rows = store::list_entities(&state.pool, &query, sort.as_ref()).await?;
 
-    let chain = lang_chain(&state, &params.lang)?;
     let term = |map: &BTreeMap<LangTag, String>| {
         pick(map, &chain).map(|(l, v)| json!({ "lang": l, "value": v }))
     };

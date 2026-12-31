@@ -186,6 +186,7 @@ async fn responses_fit_the_document() {
         ),
         (format!("/entities/{id}/links"), "/entities/{id}/links"),
         ("/entities?kind=property&lang=en".into(), "/entities"),
+        ("/entities?sort=label&order=desc".into(), "/entities"),
         ("/entities?external=wikidata:Q7259".into(), "/entities"),
         ("/recent-changes?limit=3".into(), "/recent-changes"),
         ("/search?q=ada&facets=kind,type".into(), "/search"),

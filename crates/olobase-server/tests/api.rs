@@ -1230,6 +1230,94 @@ async fn list_entities() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn list_entities_sorted() {
+    let Some(app) = app().await else { return };
+    app.seed().await; // P1 instance_of, E1 human
+    // E2..E8. E5 has only a German label, E6 none at all, E7 repeats E2's.
+    for labels in [
+        json!({"en":"dog","tr":"köpek"}),
+        json!({"en":"Cat","tr":"çakal"}),
+        json!({"en":"apple","tr":"cam"}),
+        json!({"de":"Birne"}),
+        json!({}),
+        json!({"en":"dog","tr":"ırmak"}),
+        json!({"en":"éclair","tr":"inek"}),
+    ] {
+        let (s, b) = app
+            .post(
+                "/entities",
+                json!({"kind":"item","labels":labels,"statements":{
+                    "instance_of":[{"value":{"type":"item","value":"E1"}}]}}),
+            )
+            .await;
+        assert_eq!(s, StatusCode::CREATED, "{b}");
+    }
+    for (key, datatype) in [
+        ("weight", "quantity"),
+        ("born", "time"),
+        ("area", "quantity"),
+    ] {
+        let (s, b) = app
+            .post(
+                "/entities",
+                json!({"kind":"property","datatype":datatype,"key":key,"labels":{"en":key}}),
+            )
+            .await;
+        assert_eq!(s, StatusCode::CREATED, "{b}");
+    }
+
+    // Every page size gives the same order, without gaps or repeats.
+    for (query, expected) in [
+        // Case and accents do not matter; no label last, equal ones by ID.
+        ("type=E1&sort=label&lang=en", "E4 E5 E3 E2 E7 E8 E6"),
+        (
+            "type=E1&sort=label&order=desc&lang=en",
+            "E8 E2 E7 E3 E5 E4 E6",
+        ),
+        // The Turkish alphabet: c ç, ı i.
+        ("type=E1&sort=label&lang=tr", "E5 E4 E3 E7 E8 E2 E6"),
+        // No description anywhere: by ID.
+        ("kind=item&sort=description", "E1 E2 E3 E4 E5 E6 E7 E8"),
+        ("kind=item&order=desc", "E8 E7 E6 E5 E4 E3 E2 E1"),
+        ("kind=item&sort=id", "E1 E2 E3 E4 E5 E6 E7 E8"),
+        ("kind=property&sort=key", "P4 P3 P1 P2"),
+        ("kind=property&sort=datatype", "P1 P2 P4 P3"),
+        ("kind=property&sort=datatype&order=desc", "P3 P2 P4 P1"),
+        // All kinds: those without a key last.
+        ("sort=key", "P4 P3 P1 P2 E1 E2 E3 E4 E5 E6 E7 E8"),
+    ] {
+        for limit in [1, 2, 3, 100] {
+            let mut ids = Vec::new();
+            let mut after = String::new();
+            loop {
+                let (s, b) = app
+                    .get(&format!("/entities?{query}&limit={limit}{after}"))
+                    .await;
+                assert_eq!(s, StatusCode::OK, "{query}: {b}");
+                for e in b["entities"].as_array().unwrap() {
+                    ids.push(e["id"].as_str().unwrap().to_owned());
+                }
+                match b["next"].as_str() {
+                    Some(n) => after = format!("&after={n}"),
+                    None => break,
+                }
+            }
+            assert_eq!(ids.join(" "), expected, "{query}, pages of {limit}");
+        }
+    }
+
+    for bad in [
+        "sort=age",
+        "order=up",
+        "sort=label&after=E99",
+        "sort=label&after=X",
+    ] {
+        let (s, _) = app.get(&format!("/entities?{bad}")).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{bad}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn recent_changes() {
     let Some(app) = app().await else { return };
     app.seed().await; // P1 (rev 1), E1 (rev 1)
