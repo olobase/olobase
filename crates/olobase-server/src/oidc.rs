@@ -16,6 +16,9 @@
 //!
 //! Either way the server stays stateless.
 //!
+//! One issuer is one provider, except at Microsoft, where every organisation
+//! (tenant) is an issuer of its own: see [`Tenants`].
+//!
 //! Providers live in the `oidc_provider` table and are managed by the
 //! built-in admin. A change is announced with `NOTIFY olobase_oidc`; every
 //! server copy reloads. Keys are refetched every hour, and at once (at most
@@ -42,6 +45,14 @@ pub const GITHUB_ISSUER: &str = "https://github.com";
 const LOGIN_TIMEOUT_SECS: u64 = 600;
 /// Subject prefix of session tokens from external sign-ins.
 const EXTERNAL_SUBJECT: &str = "ext-";
+
+/// Microsoft's tenant of all personal accounts (outlook.com, hotmail.com, …).
+const PERSONAL_TENANT: &str = "9188040d-6c67-4c5b-b112-36a304b66dad";
+/// Why another ID claim is refused with [`Tenants`].
+pub const TENANTS_ID_CLAIM: &str =
+    "with accounts of many organisations, only `sub` identifies a person safely";
+/// What stands for the tenant in the issuer of a [`Tenants`] provider.
+const TENANT: &str = "{tenantid}";
 
 /// Channel announcing provider changes.
 pub const CHANNEL: &str = "olobase_oidc";
@@ -241,12 +252,109 @@ struct Endpoints {
     token: String,
 }
 
+/// Accounts of many organisations through one provider. With the issuer
+/// `https://login.microsoftonline.com/common/v2.0` (or `organizations`: no
+/// personal accounts) the discovery document names the issuer
+/// `https://login.microsoftonline.com/{tenantid}/v2.0`, and each token the
+/// issuer of the person's own tenant, whose ID is also in the claim `tid`.
+///
+/// Anyone can open a tenant and write what they like into its accounts, so
+/// only `sub`, which Microsoft assigns, may identify a person, and an e-mail
+/// address counts only if Microsoft has checked it.
+#[derive(Clone, Debug)]
+pub struct Tenants {
+    /// The issuer, with `{tenantid}` in place of the tenant.
+    template: String,
+    /// `organizations`: personal accounts are refused.
+    organizations_only: bool,
+    /// Which issuer each key (by `kid`) may sign for: the template, or one
+    /// tenant (the keys for personal accounts).
+    key_issuers: HashMap<String, String>,
+}
+
+impl Tenants {
+    /// The template that belongs to a configured issuer, if the discovery
+    /// document names exactly that one.
+    fn new(issuer: &str, named: &str) -> Option<Self> {
+        ["common", "organizations"].into_iter().find_map(|alias| {
+            (named.contains(TENANT) && named.replace(TENANT, alias) == issuer).then(|| Self {
+                template: named.to_owned(),
+                organizations_only: alias == "organizations",
+                key_issuers: HashMap::new(),
+            })
+        })
+    }
+
+    /// Whether a token's issuer has the form of the template.
+    fn covers(&self, iss: &str) -> bool {
+        self.template
+            .split_once(TENANT)
+            .and_then(|(before, after)| iss.strip_prefix(before)?.strip_suffix(after))
+            .is_some_and(is_tenant_id)
+    }
+
+    /// Checks what the signature alone does not say: that the issuer is the
+    /// tenant the token names, and that the key may sign for it.
+    fn check(
+        &self,
+        claims: &serde_json::Map<String, serde_json::Value>,
+        kid: Option<&str>,
+    ) -> Result<(), String> {
+        let text = |name: &str| claims.get(name).and_then(|v| v.as_str());
+        let tenant = text("tid")
+            .filter(|t| is_tenant_id(t))
+            .ok_or("the token does not name its tenant (tid)")?;
+        let issuer = self.template.replace(TENANT, tenant);
+        if text("iss") != Some(issuer.as_str()) {
+            return Err("the token's issuer is not its tenant".into());
+        }
+        if self.organizations_only && tenant == PERSONAL_TENANT {
+            return Err("personal accounts are not accepted, only those of organisations".into());
+        }
+        match kid.and_then(|k| self.key_issuers.get(k)) {
+            Some(i) if *i != self.template && *i != issuer => {
+                Err("signed with a key of another tenant".into())
+            }
+            _ => Ok(()),
+        }
+    }
+}
+
+/// `9188040d-6c67-4c5b-b112-36a304b66dad`: lower case, with hyphens.
+fn is_tenant_id(s: &str) -> bool {
+    Uuid::parse_str(s).is_ok_and(|u| u.to_string() == s)
+}
+
+/// What a provider publishes about itself.
+pub struct Fetched {
+    pub keys: JwkSet,
+    /// Set if the issuer stands for many tenants.
+    pub tenants: Option<Tenants>,
+    endpoints: Option<Endpoints>,
+}
+
 #[derive(Clone)]
 struct Loaded {
     provider: Provider,
     keys: Option<JwkSet>,
     endpoints: Option<Endpoints>,
+    tenants: Option<Tenants>,
     error: Option<String>,
+}
+
+impl Loaded {
+    /// Takes over what was fetched; after an error, what is there stays.
+    fn update(&mut self, result: Result<Fetched, String>) {
+        match result {
+            Ok(f) => {
+                self.keys = Some(f.keys);
+                self.endpoints = f.endpoints;
+                self.tenants = f.tenants;
+                self.error = None;
+            }
+            Err(e) => self.error = Some(e),
+        }
+    }
 }
 
 /// Enabled providers by issuer, with their keys.
@@ -282,26 +390,24 @@ impl Oidc {
                 .await?;
         let mut map = HashMap::new();
         for provider in rows {
-            let (keys, endpoints, error) = if provider.is_github() {
-                (None, Some(github_endpoints()), None)
-            } else {
-                match self.fetch(&provider.issuer).await {
-                    Ok((e, k)) => (Some(k), e, None),
-                    Err(e) => {
-                        tracing::warn!(issuer = %provider.issuer, error = %e, "OIDC keys not loaded");
-                        (None, None, Some(e))
-                    }
-                }
+            let mut loaded = Loaded {
+                provider,
+                keys: None,
+                endpoints: None,
+                tenants: None,
+                error: None,
             };
-            map.insert(
-                provider.issuer.clone(),
-                Loaded {
-                    provider,
-                    keys,
-                    endpoints,
-                    error,
-                },
-            );
+            let issuer = loaded.provider.issuer.clone();
+            if loaded.provider.is_github() {
+                loaded.endpoints = Some(github_endpoints());
+            } else {
+                let result = self.fetch(&issuer).await;
+                if let Err(e) = &result {
+                    tracing::warn!(%issuer, error = %e, "OIDC keys not loaded");
+                }
+                loaded.update(result);
+            }
+            map.insert(issuer, loaded);
         }
         let n = map.len();
         *self.providers.write().expect("oidc lock poisoned") = Arc::new(map);
@@ -327,12 +433,9 @@ impl Oidc {
     }
 
     /// The provider's discovery document, then its keys. Checks that the
-    /// document names the same issuer, as OpenID Connect Discovery requires.
-    pub async fn fetch_keys(&self, issuer: &str) -> Result<JwkSet, String> {
-        self.fetch(issuer).await.map(|(_, k)| k)
-    }
-
-    async fn fetch(&self, issuer: &str) -> Result<(Option<Endpoints>, JwkSet), String> {
+    /// document names the same issuer, as OpenID Connect Discovery requires
+    /// (or, for many tenants, its template).
+    pub async fn fetch(&self, issuer: &str) -> Result<Fetched, String> {
         #[derive(Deserialize)]
         struct Discovery {
             issuer: String,
@@ -349,16 +452,23 @@ impl Oidc {
             .get_json(&url)
             .await
             .map_err(|e| format!("discovery document {url}: {e}"))?;
-        if d.issuer != issuer {
+        let mut tenants = Tenants::new(issuer, &d.issuer);
+        if d.issuer != issuer && tenants.is_none() {
             return Err(format!(
                 "the discovery document names the issuer `{}`, not `{issuer}`",
                 d.issuer
             ));
         }
-        let keys: JwkSet = self
-            .get_json(&d.jwks_uri)
-            .await
-            .map_err(|e| format!("keys {}: {e}", d.jwks_uri))?;
+        let failed = |e: String| format!("keys {}: {e}", d.jwks_uri);
+        let json: serde_json::Value = self.get_json(&d.jwks_uri).await.map_err(failed)?;
+        if let Some(t) = &mut tenants {
+            for key in json["keys"].as_array().into_iter().flatten() {
+                if let (Some(kid), Some(issuer)) = (key["kid"].as_str(), key["issuer"].as_str()) {
+                    t.key_issuers.insert(kid.to_owned(), issuer.to_owned());
+                }
+            }
+        }
+        let keys: JwkSet = serde_json::from_value(json).map_err(|e| failed(e.to_string()))?;
         if keys.keys.is_empty() {
             return Err(format!("{} has no keys", d.jwks_uri));
         }
@@ -369,7 +479,11 @@ impl Oidc {
             }),
             _ => None,
         };
-        Ok((endpoints, keys))
+        Ok(Fetched {
+            keys,
+            tenants,
+            endpoints,
+        })
     }
 
     async fn get_json<T: serde::de::DeserializeOwned>(&self, url: &str) -> Result<T, String> {
@@ -403,14 +517,7 @@ impl Oidc {
             let mut guard = me.providers.write().expect("oidc lock poisoned");
             let mut map: HashMap<String, Loaded> = (**guard).clone();
             if let Some(l) = map.get_mut(&issuer) {
-                match result {
-                    Ok((e, k)) => {
-                        l.keys = Some(k);
-                        l.endpoints = e;
-                        l.error = None;
-                    }
-                    Err(e) => l.error = Some(e),
-                }
+                l.update(result);
             }
             *guard = Arc::new(map);
         });
@@ -428,9 +535,14 @@ impl Oidc {
             .and_then(|c| c.iss)
             .ok_or(AuthError::Invalid)?;
         let map = self.providers.read().expect("oidc lock poisoned").clone();
-        let Some(loaded) = map.get(&iss) else {
-            return Err(AuthError::Invalid);
-        };
+        // One tenant's own provider goes before one for all of them.
+        let loaded = map
+            .get(&iss)
+            .or_else(|| {
+                map.values()
+                    .find(|l| l.tenants.as_ref().is_some_and(|t| t.covers(&iss)))
+            })
+            .ok_or(AuthError::Invalid)?;
         let claims = self
             .decode(loaded, token, &loaded.provider.audience)
             .map_err(|_| AuthError::Invalid)?;
@@ -444,7 +556,7 @@ impl Oidc {
         self.members.sign_in_later(
             actor.id.clone(),
             actor.name.clone(),
-            verified_email(&claims),
+            verified_email(&claims, loaded.tenants.is_some()),
             p.id,
             p.signup.clone(),
         );
@@ -479,14 +591,24 @@ impl Oidc {
         };
         let key = DecodingKey::from_jwk(jwk).map_err(|e| e.to_string())?;
         let mut v = Validation::new(header.alg);
-        v.set_issuer(&[&p.issuer]);
+        if loaded.tenants.is_none() {
+            v.set_issuer(&[&p.issuer]);
+        }
         v.set_audience(&[audience]);
         v.set_required_spec_claims(&["exp", "iss", "aud"]);
         v.leeway = LEEWAY_SECS;
         v.validate_nbf = true;
-        jsonwebtoken::decode::<serde_json::Map<String, serde_json::Value>>(token, &key, &v)
-            .map(|d| d.claims)
-            .map_err(|e| e.to_string())
+        let claims =
+            jsonwebtoken::decode::<serde_json::Map<String, serde_json::Value>>(token, &key, &v)
+                .map_err(|e| e.to_string())?
+                .claims;
+        if let Some(t) = &loaded.tenants {
+            t.check(&claims, header.kid.as_deref())?;
+            if p.id_claim != "sub" {
+                return Err(TENANTS_ID_CLAIM.into());
+            }
+        }
+        Ok(claims)
     }
 
     /// An enabled provider by ID.
@@ -618,7 +740,7 @@ impl Oidc {
             }
             let actor =
                 actor_from_claims(p, &claims).ok_or("the ID token does not say who signed in")?;
-            (actor, verified_email(&claims))
+            (actor, verified_email(&claims, loaded.tenants.is_some()))
         };
         Ok(SignedIn {
             subject: external_subject(p.id, &actor),
@@ -669,9 +791,24 @@ pub struct SignedIn {
     pub subject: String,
 }
 
-/// The `email` claim, unless the provider says it is not verified.
-fn verified_email(claims: &serde_json::Map<String, serde_json::Value>) -> Option<String> {
+/// The `email` claim, unless the provider says it is not verified. With many
+/// tenants it must be known to be verified: a personal account's address, or
+/// one in a domain that the tenant has proved to own (`xms_edov`).
+fn verified_email(
+    claims: &serde_json::Map<String, serde_json::Value>,
+    tenants: bool,
+) -> Option<String> {
     if claims.get("email_verified") == Some(&serde_json::Value::Bool(false)) {
+        return None;
+    }
+    if tenants
+        && claims.get("tid").and_then(|t| t.as_str()) != Some(PERSONAL_TENANT)
+        && !claims.get("xms_edov").is_some_and(|v| {
+            matches!(v.as_bool(), Some(true))
+                || v.as_u64() == Some(1)
+                || matches!(v.as_str(), Some("1" | "true"))
+        })
+    {
         return None;
     }
     claims
@@ -877,6 +1014,70 @@ mod tests {
             "login.example.org"
         );
         assert_eq!(issuer_host("http://localhost:8180"), "localhost:8180");
+    }
+
+    #[test]
+    fn many_tenants() {
+        const TEMPLATE: &str = "https://login.example.org/{tenantid}/v2.0";
+        const UNI: &str = "72017495-09a5-4ccf-98e0-2760843e00fd";
+        let new = |issuer: &str| Tenants::new(issuer, TEMPLATE);
+        // Only the two shared addresses stand for the template.
+        assert!(new("https://login.example.org/consumers/v2.0").is_none());
+        assert!(new("https://evil.example/common/v2.0").is_none());
+        assert!(new(TEMPLATE).is_none());
+        let same = "https://login.example.org/common/v2.0";
+        assert!(Tenants::new(same, same).is_none());
+        let mut all = new(same).unwrap();
+        let organizations = new("https://login.example.org/organizations/v2.0").unwrap();
+
+        let iss = |t: &str| TEMPLATE.replace(TENANT, t);
+        assert!(all.covers(&iss(UNI)));
+        assert!(!all.covers(&iss("common")));
+        assert!(!all.covers(&iss(&format!("{UNI}/x"))));
+        assert!(!all.covers("https://evil.example/v2.0"));
+
+        let claims = |tid: &str, iss: String| {
+            serde_json::json!({ "tid": tid, "iss": iss })
+                .as_object()
+                .unwrap()
+                .clone()
+        };
+        assert!(all.check(&claims(UNI, iss(UNI)), None).is_ok());
+        // Another tenant's issuer, or a tenant that is not an ID.
+        assert!(all.check(&claims(UNI, iss(PERSONAL_TENANT)), None).is_err());
+        assert!(all.check(&claims("common", iss("common")), None).is_err());
+        assert!(all.check(&claims("", iss("")), None).is_err());
+        // Personal accounts.
+        let personal = claims(PERSONAL_TENANT, iss(PERSONAL_TENANT));
+        assert!(all.check(&personal, None).is_ok());
+        assert!(organizations.check(&personal, None).is_err());
+        // Keys of one tenant sign only for it.
+        all.key_issuers.insert("any".into(), TEMPLATE.into());
+        all.key_issuers
+            .insert("personal".into(), iss(PERSONAL_TENANT));
+        assert!(all.check(&claims(UNI, iss(UNI)), Some("any")).is_ok());
+        assert!(all.check(&personal, Some("personal")).is_ok());
+        assert!(all.check(&claims(UNI, iss(UNI)), Some("personal")).is_err());
+    }
+
+    #[test]
+    fn emails() {
+        let email = |extra: serde_json::Value, tenants: bool| {
+            let mut c = serde_json::json!({ "email": "a@example.org" })
+                .as_object()
+                .unwrap()
+                .clone();
+            c.extend(extra.as_object().unwrap().clone());
+            verified_email(&c, tenants).is_some()
+        };
+        use serde_json::json;
+        assert!(email(json!({}), false));
+        assert!(!email(json!({ "email_verified": false }), false));
+        // In a tenant of their own, anyone can enter any address.
+        assert!(!email(json!({}), true));
+        assert!(!email(json!({ "xms_edov": false }), true));
+        assert!(email(json!({ "xms_edov": true }), true));
+        assert!(email(json!({ "tid": PERSONAL_TENANT }), true));
     }
 
     #[test]

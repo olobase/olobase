@@ -537,11 +537,15 @@ async fn checked_provider(
         }
     }
     if p.enabled && !p.is_github() {
-        state
+        let fetched = state
             .oidc
-            .fetch_keys(&p.issuer)
+            .fetch(&p.issuer)
             .await
             .map_err(|e| ApiError::violation("issuer", "provider_unreachable", e))?;
+        if fetched.tenants.is_some() && p.id_claim != "sub" {
+            let message = crate::oidc::TENANTS_ID_CLAIM.into();
+            return Err(invalid(vec![("id_claim", message)]));
+        }
     }
     Ok((p, change))
 }
@@ -1132,8 +1136,8 @@ async fn test_provider(
         .ok_or_else(|| ApiError::BadRequest("expected `{ \"issuer\": … }`".into()))?
         .trim();
     crate::oidc::check_issuer(issuer).map_err(ApiError::BadRequest)?;
-    Ok(Json(match state.oidc.fetch_keys(issuer).await {
-        Ok(keys) => json!({ "ok": true, "keys": keys.keys.len() }),
+    Ok(Json(match state.oidc.fetch(issuer).await {
+        Ok(f) => json!({ "ok": true, "keys": f.keys.keys.len() }),
         Err(e) => json!({ "ok": false, "error": e }),
     })
     .into_response())

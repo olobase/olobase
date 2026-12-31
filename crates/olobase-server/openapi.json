@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "Olobase API",
-    "version": "0.4.1",
+    "version": "0.4.2",
     "description": "REST API of an Olobase knowledge graph server. Reading is public; writing needs a bearer token. JSON in and out; unknown fields are rejected. Errors: `{\"error\": {\"code\", \"message\"}}`.",
     "license": {
       "name": "Apache-2.0",

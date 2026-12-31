@@ -2033,6 +2033,155 @@ fn param(part: &str, name: &str) -> Option<String> {
     })
 }
 
+/// A provider like Microsoft: one address for the accounts of every
+/// organisation, whose tokens name the organisation as issuer. Returns its
+/// address, without `/common/v2.0`.
+async fn fake_tenants() -> String {
+    use axum::{Json, Router, routing::get};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let template = format!("{base}/{{tenantid}}/v2.0");
+    let doc = json!({ "issuer": template, "jwks_uri": format!("{base}/keys"),
+                      "authorization_endpoint": format!("{base}/authorize"),
+                      "token_endpoint": format!("{base}/token") });
+    let key = |kid: &str, issuer: String| {
+        json!({ "kty": "EC", "crv": "P-256", "kid": kid, "use": "sig", "alg": "ES256",
+                "x": OIDC_X, "y": OIDC_Y, "issuer": issuer })
+    };
+    let personal = template.replace("{tenantid}", PERSONAL);
+    let keys = json!({ "keys": [key("any", template), key("personal", personal)] });
+    let router = Router::new()
+        .route(
+            "/{alias}/v2.0/.well-known/openid-configuration",
+            get(move || async move { Json(doc) }),
+        )
+        .route("/keys", get(move || async move { Json(keys) }));
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    base
+}
+
+const PERSONAL: &str = "9188040d-6c67-4c5b-b112-36a304b66dad";
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn accounts_of_many_organisations() {
+    let Some(app) = app().await else { return };
+    let base = fake_tenants().await;
+    let (_, s) = app
+        .post(
+            "/auth/login",
+            json!({ "username": "admin", "password": ADMIN_PASSWORD }),
+        )
+        .await;
+    let admin = s["token"].as_str().unwrap().to_owned();
+    let provider = |alias: &str, id_claim: &str| {
+        json!({ "name": "Microsoft", "issuer": format!("{base}/{alias}/v2.0"),
+                "client_id": "panel", "audience": "panel", "signup": "open",
+                "id_claim": id_claim })
+    };
+    let create = |body: Value| {
+        app.http
+            .post(format!("{}/admin/oidc-providers", app.url))
+            .bearer_auth(&admin)
+            .json(&body)
+            .send()
+    };
+    // Another claim than `sub` could be set by any organisation.
+    let r = create(provider("common", "email")).await.unwrap();
+    assert_eq!(r.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    let e: Value = r.json().await.unwrap();
+    assert_eq!(e["error"]["violations"][0]["path"], "id_claim", "{e}");
+    // The template belongs to the shared addresses only.
+    let r = create(provider("elsewhere", "sub")).await.unwrap();
+    assert_eq!(r.status(), StatusCode::UNPROCESSABLE_ENTITY);
+
+    let r = create(provider("common", "sub")).await.unwrap();
+    assert_eq!(r.status(), StatusCode::CREATED);
+    let id = r.json::<Value>().await.unwrap()["id"].clone();
+
+    const UNI: &str = "72017495-09a5-4ccf-98e0-2760843e00fd";
+    let token = |kid: &str, tid: &str, iss: &str, sub: &str| {
+        jwt(
+            OIDC_KEY,
+            kid,
+            json!({ "iss": format!("{base}/{iss}/v2.0"), "tid": tid, "aud": "panel",
+                    "sub": sub, "name": "Ada", "email": "ada@example.org", "exp": now() + 300 }),
+        )
+    };
+    let write = |token: String| async {
+        app.http
+            .post(format!("{}/entities", app.url))
+            .bearer_auth(token)
+            .json(&json!({ "kind": "item", "labels": { "en": "x" } }))
+            .send()
+            .await
+            .unwrap()
+            .status()
+    };
+    assert_eq!(
+        write(token("any", UNI, UNI, "uni")).await,
+        StatusCode::CREATED
+    );
+    assert_eq!(
+        write(token("personal", PERSONAL, PERSONAL, "home")).await,
+        StatusCode::CREATED
+    );
+    for (why, t) in [
+        ("another issuer", token("any", UNI, PERSONAL, "a")),
+        ("not a tenant", token("any", "common", "common", "b")),
+        (
+            "a key for personal accounts",
+            token("personal", UNI, UNI, "c"),
+        ),
+    ] {
+        assert_eq!(write(t).await, StatusCode::UNAUTHORIZED, "{why}");
+    }
+
+    // An address that nobody has checked is not shown to admins.
+    let mut db = PgConnection::connect(&app.db_url).await.unwrap();
+    let mut members: Vec<(String, Option<String>)> = Vec::new();
+    for _ in 0..50 {
+        members = sqlx::query_as("SELECT identity, email FROM member ORDER BY identity DESC")
+            .fetch_all(&mut db)
+            .await
+            .unwrap();
+        if members.len() == 2 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    let host = base.strip_prefix("http://").unwrap();
+    assert_eq!(
+        members,
+        [
+            (format!("oidc:{host}:uni"), None),
+            (format!("oidc:{host}:home"), Some("ada@example.org".into())),
+        ]
+    );
+
+    // Only organisations.
+    let r = app
+        .http
+        .put(format!(
+            "{}/admin/oidc-providers/{}",
+            app.url,
+            id.as_str().unwrap()
+        ))
+        .bearer_auth(&admin)
+        .json(&provider("organizations", "sub"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    assert_eq!(
+        write(token("any", UNI, UNI, "uni")).await,
+        StatusCode::CREATED
+    );
+    assert_eq!(
+        write(token("personal", PERSONAL, PERSONAL, "home")).await,
+        StatusCode::UNAUTHORIZED
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn server_sign_in() {
     let Some(app) = app().await else { return };
