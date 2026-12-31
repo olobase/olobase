@@ -74,5 +74,11 @@ jobs:
 
           echo "$TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
           for tag in $tags; do
-            docker buildx imagetools create -t "$IMAGE:$tag" "$IMAGE:$version-amd64" "$IMAGE:$version-arm64"
+            done=
+            for wait in 10 20 40 80 0; do
+              if docker buildx imagetools create -t "$IMAGE:$tag" "$IMAGE:$version-amd64" "$IMAGE:$version-arm64"; then done=yes; break; fi
+              echo "Naming it $tag failed; next try in $wait s"
+              sleep "$wait"
+            done
+            [ -n "$done" ]
           done
