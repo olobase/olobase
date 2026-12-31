@@ -9,6 +9,11 @@ Olobase is headless, like a database: it serves data over HTTP and leaves the
 user interface to clients. [Olobase Panel](https://github.com/olobase/olobase-panel)
 is a wiki-like control panel built on the public API.
 
+**[Live demo](https://demo.olobase.org)**: composers, their works and the places
+where these were first performed. Browse and run SPARQL queries without an
+account; to edit, sign in with GitHub, Google or ORCID and wait for approval.
+Its API is at <https://demo-api.olobase.org>.
+
 ## What you get
 
 - **Wikibase-style data model:** items, properties and schemas; statements with
