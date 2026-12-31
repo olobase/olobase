@@ -19,6 +19,11 @@ pub enum ApiError {
     /// 503: PostgreSQL search was stopped at `OLOBASE_SEARCH_TIMEOUT`.
     #[error("the search took too long and was stopped; try a longer or less common word")]
     SearchTimeout,
+    /// 503: sorting a list was stopped after its time limit.
+    #[error(
+        "there are too many entries to sort in time; list them without sorting, or use the search"
+    )]
+    SortTimeout,
     #[error("authentication required")]
     Unauthorized,
     #[error("invalid credentials")]
@@ -164,6 +169,10 @@ impl IntoResponse for ApiError {
             ApiError::SearchTimeout => (
                 StatusCode::SERVICE_UNAVAILABLE,
                 json!({ "code": "search_timeout", "message": message }),
+            ),
+            ApiError::SortTimeout => (
+                StatusCode::SERVICE_UNAVAILABLE,
+                json!({ "code": "sort_timeout", "message": message }),
             ),
             ApiError::Unauthorized => (
                 StatusCode::UNAUTHORIZED,
