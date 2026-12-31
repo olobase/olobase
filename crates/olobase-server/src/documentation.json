@@ -522,7 +522,7 @@
   "page": "Installation",
   "title": "Before you enter data",
   "level": 3,
-  "text": "Two settings are hard to change once there is data:\n\n- **The public address** (`OLOBASE_BASE_IRI`), which the wizard asks for: it is\n  part of every entity IRI.\n- **The type property** (`OLOBASE_TYPE_PROPERTY`): the property that says what\n  an item is, for example \"Berlin `instance_of` city\".\n  Schemas select items by it. The\n  wizard does not ask for it and uses `instance_of`, which suits most projects.\n\nTo use another key, such as `is_a`, set it in `deploy/.env` and\nrun `up -d` again, before you create the first schema:\n\n```bash\nOLOBASE_TYPE_PROPERTY=is_a\n```\n\nYou do not have to create the property yourself: the first schema does."
+  "text": "Two settings are hard to change once there is data:\n\n- **The public address** (`OLOBASE_BASE_IRI`), which the wizard asks for: it is\n  part of every entity IRI.\n- **The type property** (`OLOBASE_TYPE_PROPERTY`): the property that says what\n  an item is, for example \"Berlin `instance_of` city\".\n  Schemas select items by it. The\n  wizard does not ask for it and uses `instance_of`, which suits most projects.\n\nTo use another key, such as `is_a`, set it in `deploy/.env` and\nrun `up -d` again, before you create the first schema:\n\n```bash\nOLOBASE_TYPE_PROPERTY=is_a\n```\n\nYou do not have to create the property yourself: the first schema does.\n\nConfiguration explains this and every other\nsetting in detail."
  },
  {
   "path": "guide/getting-started/installation#behind-a-reverse-proxy",
@@ -648,14 +648,308 @@
   "page": "Configuration",
   "title": "Configuration",
   "level": 1,
-  "text": "Environment variables, commands and running several servers.\n\nThe server is configured with environment variables.\n\n| Variable | Default | Meaning |\n|---|---|---|\n| `DATABASE_URL` | required | PostgreSQL connection string. |\n| `OLOBASE_LISTEN` | `0.0.0.0:8080` | HTTP listen address. |\n| `OLOBASE_BASE_IRI` | `http://localhost:8080` | Base of the installation's RDF IRIs (`{BASE}/entity/E42`). Choose it before loading real data: changing it later changes every IRI. |\n| `OLOBASE_LANGUAGES` | empty (all) | Accepted content languages, comma-separated BCP 47 tags. |\n| `OLOBASE_FALLBACK` | `en` | Default language fallback chain, comma-separated. |\n| `OLOBASE_TOKENS` | empty | Static write tokens (API keys in the control panel are the easier way), comma-separated: `name=sha256:<hex>` as printed by `olobase new-token <name>`, or `name=token` (16+ characters, development only). |\n| `OLOBASE_QLEVER_URL` | unset (no SPARQL) | QLever endpoint, e.g. `http://qlever:7019`. |\n| `OLOBASE_QLEVER_TOKEN` | unset (no worker) | QLever access token. When set, this process also runs the sync worker. |\n| `OLOBASE_SPARQL_TIMEOUT` | `60` | How long `/sparql` waits for the engine, in seconds: for the start of the answer, and then for each further piece of the result. |\n| `OLOBASE_CREATE_PROPERTIES` | `true` | Whether a write that uses an unknown property key creates the property. `false` rejects unknown keys. |\n| `OLOBASE_TYPE_PROPERTY` | `instance_of` | Key of the property schemas select items by. Choose it before you enter data: existing items and schemas keep the old property. |\n| `OLOBASE_SUBTYPE_PROPERTY` | `subclass_of` | Key of the property that says a type is a subtype of another. Used by schemas that include subtypes. Choose it before you enter data, too. |\n| `OLOBASE_TRUSTED_PROXIES` | empty (none) | Reverse proxies whose `X-Forwarded-For` header gives the client's address (for login protection): IP addresses or CIDR networks, comma-separated, e.g. `10.0.0.0/8,::1`. See Behind a reverse proxy. |\n| `OLOBASE_CORS_ORIGINS` | empty (no CORS) | Origins whose browser pages may call the API, comma-separated (`https://panel.example.org`), or `*`. Needed when a web client such as the control panel is served from another origin. |\n| `OLOBASE_ADMIN_PASSWORD_HASH` | unset (no admin login) | argon2id hash of the admin password, as printed by `olobase admin-password`. The setup wizard sets it. A password changed later is used instead, until this hash changes. |\n| `OLOBASE_SESSION_SECRET` | — | Signs session tokens (admin, and sign-ins through the server). Required with the admin password; at least 32 characters (`openssl rand -hex 32`). Changing it ends all sessions. |\n| `OLOBASE_SESSION_TTL` | `7200` (2 h) | How long a session lasts, in seconds (300 to 2592000). |\n| `OLOBASE_SECRET_KEY` | unset | Encrypts the client secrets of sign-in providers and the users' API keys for language models in the database; at least 32 characters. Keep it: if it changes, they have to be entered again. The setup wizard sets it. |\n| `OLOBASE_PUBLIC_URL` | from the `Host` header (`http://`) | This server's address as browsers reach it, e.g. `https://data.example.org`. Sign-in providers send people back to `<OLOBASE_PUBLIC_URL>/auth/oidc/callback`. Set it behind an https reverse proxy, with the path if the API is under one (`https://example.org/olobase-api`). |\n| `OLOBASE_ADMIN_NAME` | `admin` | Display name of the admin in revisions. |\n| `OLOBASE_LOGIN_MAX_FAILURES` | `5` | Wrong admin passwords in a row from one address before it is locked out (1 to 100). |\n| `OLOBASE_LOGIN_LOCKOUT` | `300` (5 min) | How long the lockout lasts, in seconds (10 to 86400). |\n| `OLOBASE_LOGIN_RATE` | `10` | Login attempts per minute from one address, right or wrong (1 to 600). |\n| `OLOBASE_SEARCH` | `postgres` | Search engine: `postgres`, `qlever` (experimental) or `opensearch`. |\n| `OLOBASE_SEARCH_URL` | — | Engine address, e.g. `http://qlever-search:7019` or `https://opensearch:9200`. Required with an engine. |\n| `OLOBASE_SEARCH_KEY` | unset | OpenSearch: `user:password`. QLever: its access token (required). |\n| `OLOBASE_SEARCH_INDEX` | `olobase` | Index name: lower-case letters, digits, `-` and `_`. |\n| `OLOBASE_SEARCH_TIMEOUT` | `10` | How long one search in PostgreSQL may take, in seconds (1 to 3600). See Time limit. |\n| `OLOBASE_AI_HOURLY` | `60` | Requests for help with SPARQL per user and hour (1 to 10000). |\n| `RUST_LOG` | `info,sqlx=warn` | Log filter (tracing syntax). |"
+  "text": "Every setting explained: what it does, an example, and what happens when you change it later.\n\nOlobase is configured with environment variables. This page explains each one:\nwhat it does, its default, an example, and what happens when you change it\nlater."
+ },
+ {
+  "path": "guide/operations/configuration#how-to-change-a-setting",
+  "page": "Configuration",
+  "title": "How to change a setting",
+  "level": 2,
+  "text": "With Docker Compose, the settings are in **`deploy/.env`**, one `NAME=value`\nper line. The setup wizard\nwrites this file. To change a setting, edit the line, or add it if it is\nmissing:\n\n```bash\nOLOBASE_LANGUAGES=en,de,tr\n```\n\nThen apply it, in the folder of the olobase repository:\n\n```bash\ndocker compose -f deploy/docker-compose.yml up -d\n```\n\nThis restarts only the containers whose settings changed. `docker compose\nrestart` is not enough: it keeps the old settings.\n\n- An empty value (`OLOBASE_LANGUAGES=`) means the default.\n- If a value is not valid, the server does not start and says why. Look at the\n  log: `docker compose -f deploy/docker-compose.yml logs olobase` shows, for\n  example, `configuration error: OLOBASE_SESSION_TTL: expected seconds, between 300 and 2592000 (30 days)`.\n- `deploy/.env` contains passwords and keys. Do not share it, and keep a copy\n  in your backup.\n\nWithout Docker, set the variables in the environment of the `olobase` process."
+ },
+ {
+  "path": "guide/operations/configuration#which-settings-matter-most",
+  "page": "Configuration",
+  "title": "Which settings matter most?",
+  "level": 2,
+  "text": "Most installations need only what the wizard asks. Decide on these **before you\nenter data**, because changing them later is hard:\n\n| Setting | Why |\n|---|---|\n| `OLOBASE_BASE_IRI` | Part of the address of every entity. |\n| `OLOBASE_TYPE_PROPERTY` | Schemas find items by this property. |\n| `OLOBASE_SUBTYPE_PROPERTY` | Schemas find subtypes by this property. |\n\nNever lose `OLOBASE_SECRET_KEY`. Everything else can be\nchanged at any time."
+ },
+ {
+  "path": "guide/operations/configuration#data-model",
+  "page": "Configuration",
+  "title": "Data model",
+  "level": 2,
+  "text": ""
+ },
+ {
+  "path": "guide/operations/configuration#olobase_base_iri",
+  "page": "Configuration",
+  "title": "OLOBASE_BASE_IRI",
+  "level": 3,
+  "text": "**Default:** `http://localhost:8080`\n\nThe beginning of every address (IRI) in the RDF data. With\n\n```bash\nOLOBASE_BASE_IRI=https://data.example.org\n```\n\nthe item E42 is `https://data.example.org/entity/E42` in SPARQL results and\nexports. Use an address that you will keep for years, ideally the one where the\nAPI is reachable. Other people may store these addresses.\n\n**Changing it later** gives every entity a new address: links from outside and\nsaved SPARQL queries with full addresses stop working. Your data in PostgreSQL\nis not affected, but QLever still holds the old addresses. Empty it and\nfill it again."
+ },
+ {
+  "path": "guide/operations/configuration#olobase_type_property",
+  "page": "Configuration",
+  "title": "OLOBASE_TYPE_PROPERTY",
+  "level": 3,
+  "text": "**Default:** `instance_of`\n\nThe key of the property that says **what an item is**. For example, this\nstatement says that Berlin is a city:\n\n| Item | Property | Value |\n|---|---|---|\n| Berlin | `instance_of` | city |\n\nOlobase uses this property wherever the type of an item matters:\n\n- Schemas find their items by it:\n  the schema \"City\" applies to all items with `instance_of` city. The panel\n  then shows the right form and warnings.\n- In the panel's query builder, **Items of type** uses it.\n- `GET /entities` and `GET /search` filter by it (`type=E5`) and count the\n  types of the results.\n\nThe default suits most projects. Choose another key if your team or your\nexisting data already uses a different word:\n\n```bash\nOLOBASE_TYPE_PROPERTY=is_a\n```\n\nGood to know:\n\n- Write the **key** of the property, not its ID (`P1`) or its label. Keys have\n  lower-case letters, digits and `_`, and start with a letter.\n- You do not have to create the property. If it does not exist, the first\n  schema or the first item that uses it creates it (unless\n  `OLOBASE_CREATE_PROPERTIES` is `false`; then\n  create it yourself first).\n- If you create it yourself, its datatype must be `item`.\n- The **label** can be anything, in every language: \"is a\", \"ist ein\", \"türü\".\n  To show another word to people, change the label, not this setting.\n\n**Changing it later** does not change your data. Items and schemas keep the old\nproperty. Until you add the new property to them, no schema applies to your\nitems and filtering by type finds nothing. Setting the old key again restores\neverything. So choose it before you enter data."
+ },
+ {
+  "path": "guide/operations/configuration#olobase_subtype_property",
+  "page": "Configuration",
+  "title": "OLOBASE_SUBTYPE_PROPERTY",
+  "level": 3,
+  "text": "**Default:** `subclass_of`\n\nThe key of the property that says **a type is a kind of another type**:\n\n| Item | Property | Value |\n|---|---|---|\n| concert | `subclass_of` | event |\n\nA schema for events with **Include subtypes** then applies to concerts too. See\nSubtypes. If you never use subtypes, this\nsetting has no effect.\n\n```bash\nOLOBASE_SUBTYPE_PROPERTY=kind_of\n```\n\nThe two properties answer different questions. The type property is on the\nsingle thing (\"*this evening's show* is a concert\"), the subtype property is on\nthe type (\"*every concert* is an event\"). Use a different key for each.\n\nThe same rules apply as for the type property: write the key, use the datatype\n`item`, and choose it before you enter data."
+ },
+ {
+  "path": "guide/operations/configuration#olobase_create_properties",
+  "page": "Configuration",
+  "title": "OLOBASE_CREATE_PROPERTIES",
+  "level": 3,
+  "text": "**Default:** `true`\n\nWhether an unknown property key in a write\ncreates the property.\n\n- `true` is practical at the start and for imports: write `\"birth_date\"`, and\n  the property is there.\n- `false` rejects unknown keys (`property_not_found`). Use it once your\n  properties are settled: a typing mistake such as `brith_date` then gives an\n  error instead of a new property. Properties can still be created on purpose.\n\nYou can switch at any time."
+ },
+ {
+  "path": "guide/operations/configuration#olobase_languages",
+  "page": "Configuration",
+  "title": "OLOBASE_LANGUAGES",
+  "level": 3,
+  "text": "**Default:** empty (every language is accepted)\n\nThe languages in which labels, descriptions, aliases and texts may be written,\nas comma-separated BCP 47\ntags:\n\n```bash\nOLOBASE_LANGUAGES=en,de,tr\n```\n\nOnly exactly these tags are accepted: with `en`, a label in `en-GB` is an\nerror. Add `en-GB` to the list if you need it.\n\n**Adding** a language later is no problem. After **removing** one, its texts\nstay and can be read, but an entity that has them can only be saved again\nwithout them."
+ },
+ {
+  "path": "guide/operations/configuration#olobase_fallback",
+  "page": "Configuration",
+  "title": "OLOBASE_FALLBACK",
+  "level": 3,
+  "text": "**Default:** `en`\n\nWhich language to show when a label is missing in the language someone asked\nfor. Several languages are tried in order:\n\n```bash\nOLOBASE_FALLBACK=en,de\n```\n\nSomebody who reads in Turkish then sees the Turkish label; if there is none,\nthe English one, then the German one, then any other. See\nLanguages. The first language is also the one in\nwhich automatically created properties get their label.\n\nYou can change it at any time."
+ },
+ {
+  "path": "guide/operations/configuration#server-and-addresses",
+  "page": "Configuration",
+  "title": "Server and addresses",
+  "level": 2,
+  "text": ""
+ },
+ {
+  "path": "guide/operations/configuration#database_url",
+  "page": "Configuration",
+  "title": "DATABASE_URL",
+  "level": 3,
+  "text": "**Required.** The PostgreSQL connection:\n`postgres://user:password@host:5432/database`. Docker Compose sets it for its\nown PostgreSQL container."
+ },
+ {
+  "path": "guide/operations/configuration#olobase_listen",
+  "page": "Configuration",
+  "title": "OLOBASE_LISTEN",
+  "level": 3,
+  "text": "**Default:** `0.0.0.0:8080`\n\nThe address and port the server listens on. With Docker Compose this is inside\nthe container; to change the port on your machine, use\n`OLOBASE_PORT` instead."
+ },
+ {
+  "path": "guide/operations/configuration#olobase_public_url",
+  "page": "Configuration",
+  "title": "OLOBASE_PUBLIC_URL",
+  "level": 3,
+  "text": "**Default:** taken from the request (`http://` and the `Host` header)\n\nThe address of the **API** as browsers reach it, with the path if it has one:\n\n```bash\nOLOBASE_PUBLIC_URL=https://data.example.org\n```\n\nSign-in providers send people back to\n`<OLOBASE_PUBLIC_URL>/auth/oidc/callback`. Set it if the API is reached with\nhttps; otherwise the provider refuses the sign-in because the address does not\nmatch. If you change it, register the new callback address at every provider.\n\nIt often has the same value as `OLOBASE_BASE_IRI`, but it has another job: this\none may change when your server moves, the base IRI should not."
+ },
+ {
+  "path": "guide/operations/configuration#olobase_cors_origins",
+  "page": "Configuration",
+  "title": "OLOBASE_CORS_ORIGINS",
+  "level": 3,
+  "text": "**Default:** empty (none)\n\nWeb pages from other addresses may not call the API from the browser, unless\nthey are listed here. The control panel is such a page when it has its own\naddress or port:\n\n```bash\nOLOBASE_CORS_ORIGINS=https://panel.example.org,http://localhost:8081\n```\n\nThe wizard enters the panel's address. If the panel says that it cannot reach\nthe server although the server is running, check this setting first. `*` allows\nevery page; see the security notes."
+ },
+ {
+  "path": "guide/operations/configuration#olobase_trusted_proxies",
+  "page": "Configuration",
+  "title": "OLOBASE_TRUSTED_PROXIES",
+  "level": 3,
+  "text": "**Default:** empty (none)\n\nThe addresses or networks of your reverse proxy, comma-separated:\n\n```bash\nOLOBASE_TRUSTED_PROXIES=10.0.0.0/8,::1\n```\n\nBehind a proxy, every request seems to come from the proxy. If you list it\nhere, Olobase reads the visitor's address from the `X-Forwarded-For` header.\nWithout it, the login protection treats all visitors as\none: somebody else's wrong passwords could lock you out. See\nBehind a reverse proxy.\n\nList only your own proxies: whoever is in the list can claim any address."
+ },
+ {
+  "path": "guide/operations/configuration#sign-in-and-security",
+  "page": "Configuration",
+  "title": "Sign-in and security",
+  "level": 2,
+  "text": ""
+ },
+ {
+  "path": "guide/operations/configuration#olobase_admin_password_hash",
+  "page": "Configuration",
+  "title": "OLOBASE_ADMIN_PASSWORD_HASH",
+  "level": 3,
+  "text": "**Default:** unset (no admin login)\n\nThe admin's password as an argon2id hash,\nnever the password itself. The wizard sets it. To choose a new one, run:\n\n```bash\n./setup.sh admin-password\n```\n\nA password changed in the panel\nis used instead, until this hash changes. If you enter a hash by hand, put it\nin single quotes, because it contains `$` signs."
+ },
+ {
+  "path": "guide/operations/configuration#olobase_admin_name",
+  "page": "Configuration",
+  "title": "OLOBASE_ADMIN_NAME",
+  "level": 3,
+  "text": "**Default:** `admin`\n\nThe name shown in the history for changes made by the admin. The user name for\nsigning in stays `admin`."
+ },
+ {
+  "path": "guide/operations/configuration#olobase_session_secret",
+  "page": "Configuration",
+  "title": "OLOBASE_SESSION_SECRET",
+  "level": 3,
+  "text": "**Required with the admin password**, at least 32 characters. The wizard\ncreates it.\n\nSigns the sessions of everybody who signs in, the admin and\nmembers alike. Create one\nwith `openssl rand -hex 32`. If you run several servers, all need the same\nvalue.\n\n**Changing it** signs everybody out; nothing else is lost.\n`./setup.sh sign-out-everywhere` does this for you."
+ },
+ {
+  "path": "guide/operations/configuration#olobase_session_ttl",
+  "page": "Configuration",
+  "title": "OLOBASE_SESSION_TTL",
+  "level": 3,
+  "text": "**Default:** `7200` (2 hours). **Allowed:** 300 (5 minutes) to 2592000 (30 days)\n\nHow long a session lasts, in seconds. After that, people sign in again. For a\nworking day:\n\n```bash\nOLOBASE_SESSION_TTL=28800\n```\n\nLonger is more convenient, shorter is safer on shared computers. A change\napplies to new sign-ins."
+ },
+ {
+  "path": "guide/operations/configuration#olobase_secret_key",
+  "page": "Configuration",
+  "title": "OLOBASE_SECRET_KEY",
+  "level": 3,
+  "text": "**Default:** unset. At least 32 characters. The wizard creates it.\n\nEncrypts secrets before they are stored in the database: the client secrets of\nsign-in providers and people's API keys for\nlanguage models. Without it, neither can be stored.\n\n:::warning Keep this key\nIf it is lost or changed, the stored secrets cannot be read any more and have to\nbe entered again. Your entities are not affected. Keep a copy of `deploy/.env`\nin a safe place.\n:::"
+ },
+ {
+  "path": "guide/operations/configuration#login-protection",
+  "page": "Configuration",
+  "title": "Login protection",
+  "level": 3,
+  "text": "These limit attempts to guess the admin password. They count per visitor's\naddress:\n\n| Variable | Default | Allowed | Meaning |\n|---|---|---|---|\n| `OLOBASE_LOGIN_MAX_FAILURES` | `5` | 1 to 100 | Wrong passwords in a row before the address is locked out. |\n| `OLOBASE_LOGIN_LOCKOUT` | `300` | 10 to 86400 | How long the lockout lasts, in seconds. |\n| `OLOBASE_LOGIN_RATE` | `10` | 1 to 600 | Attempts per minute, right or wrong. |\n\nWith the defaults, five wrong passwords in a row mean five minutes of waiting.\nBehind a reverse proxy, set\n`OLOBASE_TRUSTED_PROXIES` too."
+ },
+ {
+  "path": "guide/operations/configuration#olobase_tokens",
+  "page": "Configuration",
+  "title": "OLOBASE_TOKENS",
+  "level": 3,
+  "text": "**Default:** empty\n\nFixed access tokens for scripts, comma-separated. `olobase new-token import-bot`\nprints a token and the entry for this list:\n\n```bash\nOLOBASE_TOKENS=import-bot=sha256:7218…\n```\n\nThe name before `=` appears in the history. The short form `name=token` stores\nthe token readable and is meant for development only.\n\nAPI keys, created in the control panel, are the\neasier way: they need no restart."
+ },
+ {
+  "path": "guide/operations/configuration#sparql",
+  "page": "Configuration",
+  "title": "SPARQL",
+  "level": 2,
+  "text": ""
+ },
+ {
+  "path": "guide/operations/configuration#olobase_qlever_url",
+  "page": "Configuration",
+  "title": "OLOBASE_QLEVER_URL",
+  "level": 3,
+  "text": "**Default:** unset (no SPARQL)\n\nThe address of the QLever server that answers SPARQL queries. Docker Compose\nsets it to `http://qlever:7019`. Without it, everything except `/sparql` works."
+ },
+ {
+  "path": "guide/operations/configuration#olobase_qlever_token",
+  "page": "Configuration",
+  "title": "OLOBASE_QLEVER_TOKEN",
+  "level": 3,
+  "text": "**Default:** unset (this process does not update QLever)\n\nThe password for writing to QLever. A process that has it also runs the\nsync worker, which copies every change from PostgreSQL\nto QLever. The wizard creates it; Docker Compose gives the same value to\nQLever."
+ },
+ {
+  "path": "guide/operations/configuration#olobase_sparql_timeout",
+  "page": "Configuration",
+  "title": "OLOBASE_SPARQL_TIMEOUT",
+  "level": 3,
+  "text": "**Default:** `60`\n\nHow many seconds `/sparql` waits for QLever: for the start of the answer, and\nthen for each further piece of the result. A large download may therefore take\nlonger in total. Raise it if heavy queries are cut off:\n\n```bash\nOLOBASE_SPARQL_TIMEOUT=300\n```\n\nA reverse proxy may have its own time limit; raise that too."
+ },
+ {
+  "path": "guide/operations/configuration#search",
+  "page": "Configuration",
+  "title": "Search",
+  "level": 2,
+  "text": "Search engines compares the engines and shows how to\nswitch."
+ },
+ {
+  "path": "guide/operations/configuration#olobase_search",
+  "page": "Configuration",
+  "title": "OLOBASE_SEARCH",
+  "level": 3,
+  "text": "**Default:** `postgres`\n\n`postgres`, `qlever` (experimental) or `opensearch`. PostgreSQL needs nothing\nelse. The other two need a service of their own and the settings below:\n\n| Variable | `qlever` | `opensearch` |\n|---|---|---|\n| `OLOBASE_SEARCH_URL` | required, e.g. `http://qlever-search:7019` | required, e.g. `http://opensearch:9200` |\n| `OLOBASE_SEARCH_KEY` | required: its access token | `user:password`, if the cluster asks for one |\n| `OLOBASE_SEARCH_INDEX` | `olobase` | `olobase` |\n\n`OLOBASE_SEARCH_INDEX` is the name of the index: lower-case letters, digits,\n`-` and `_`. Change it only if several installations share one search service;\neach then needs its own name."
+ },
+ {
+  "path": "guide/operations/configuration#olobase_search_timeout",
+  "page": "Configuration",
+  "title": "OLOBASE_SEARCH_TIMEOUT",
+  "level": 3,
+  "text": "**Default:** `10`. **Allowed:** 1 to 3600\n\nHow many seconds one search in PostgreSQL may take before it is stopped. See\nTime limit. It has no effect on the other\nengines."
+ },
+ {
+  "path": "guide/operations/configuration#language-models",
+  "page": "Configuration",
+  "title": "Language models",
+  "level": 2,
+  "text": ""
+ },
+ {
+  "path": "guide/operations/configuration#olobase_ai_hourly",
+  "page": "Configuration",
+  "title": "OLOBASE_AI_HOURLY",
+  "level": 3,
+  "text": "**Default:** `60`. **Allowed:** 1 to 10000\n\nHow many requests each user may send to language models\nper hour. It protects against surprising costs; set a spending limit at the\nprovider as well. With several servers, each one counts for itself."
+ },
+ {
+  "path": "guide/operations/configuration#logs",
+  "page": "Configuration",
+  "title": "Logs",
+  "level": 2,
+  "text": ""
+ },
+ {
+  "path": "guide/operations/configuration#rust_log",
+  "page": "Configuration",
+  "title": "RUST_LOG",
+  "level": 3,
+  "text": "**Default:** `info,sqlx=warn`\n\nHow much the server writes to its log: `error`, `warn`, `info`, `debug` or\n`trace`, from little to a lot. To look for a problem in Olobase only:\n\n```bash\nRUST_LOG=info,sqlx=warn,olobase_server=debug\n```\n\nSee the full syntax."
  },
  {
   "path": "guide/operations/configuration#control-panel",
   "page": "Configuration",
   "title": "Control panel",
   "level": 2,
-  "text": "The panel's container (the `panel` service in docker compose) reads these:\n\n| Variable | Default | |\n|---|---|---|\n| `OLOBASE_API_URL` | `http://localhost:8080` | The API address as browsers reach it. |\n| `OLOBASE_PANEL_PATH` | none | The path of the panel's address, if it has one: `/olobase/` for `https://example.org/olobase/`. Leave it empty when the panel has its own (sub)domain or port. See Under a path of your site. |\n| `OLOBASE_MAP_TILES` | OpenStreetMap | Map tiles of the coordinate picker: a URL template with `{z}`, `{x}`, `{y}` (and optionally `{s}`), e.g. from your own tile server or a commercial provider; `off` hides the map. |\n| `OLOBASE_MAP_ATTRIBUTION` | the OpenStreetMap notice | Attribution shown on the map (HTML allowed). Set it when you change the tiles; most providers require one. |\n| `OLOBASE_FEEDBACK_URL` | the Olobase project | Where the panel's **Feedback** entry in the menu sends messages; `off` hides it. |\n\nThe map loads tiles only when someone opens it, straight from the browser to\nthe tile server. OpenStreetMap's own tiles are fine for occasional editing;\nfor heavy use read its tile usage policy\nand use your own tiles or a provider.\n\n**Feedback** sends a message by email to the makers of Olobase, through\n`feedback.olobase.org`. It contains what the person writes, a screenshot if\nthey add one, the path of the page (such as `/entity/E1`), the panel version\nand the browser's name. Nothing is sent before they press **Send**. Set it to\n`off` if screenshots of your data must not leave your organisation, or to the\naddress of your own copy\nof the service."
+  "text": "The panel's container (the `panel` service in Docker Compose) reads these."
+ },
+ {
+  "path": "guide/operations/configuration#olobase_api_url",
+  "page": "Configuration",
+  "title": "OLOBASE_API_URL",
+  "level": 3,
+  "text": "**Default:** `http://localhost:8080`\n\nThe address of the API as **browsers** reach it. The panel runs in the browser\nof each visitor, so `localhost` works only on the machine itself. For everybody\nelse, use the public address:\n\n```bash\nOLOBASE_API_URL=https://data.example.org\n```"
+ },
+ {
+  "path": "guide/operations/configuration#olobase_panel_path",
+  "page": "Configuration",
+  "title": "OLOBASE_PANEL_PATH",
+  "level": 3,
+  "text": "**Default:** none\n\nThe path of the panel's address, if it has one: `/olobase/` for\n`https://example.org/olobase/`. Leave it empty when the panel has its own\n(sub)domain or port. See\nUnder a path of your site."
+ },
+ {
+  "path": "guide/operations/configuration#olobase_map_tiles",
+  "page": "Configuration",
+  "title": "OLOBASE_MAP_TILES",
+  "level": 3,
+  "text": "**Default:** OpenStreetMap\n\nThe map in the coordinate picker: a URL with `{z}`, `{x}`, `{y}` (and optionally\n`{s}`), from your own tile server or a provider. `off` hides the map.\n\n```bash\nOLOBASE_MAP_TILES=https://tiles.example.org/{z}/{x}/{y}.png\nOLOBASE_MAP_ATTRIBUTION=\"© Example Maps\"\n```\n\n`OLOBASE_MAP_ATTRIBUTION` is the notice shown on the map (HTML allowed). Set it\nwhen you change the tiles; most providers require one.\n\nThe map loads tiles only when someone opens it, straight from the browser to\nthe tile server. OpenStreetMap's own tiles are fine for occasional editing;\nfor heavy use read its tile usage policy\nand use your own tiles or a provider."
+ },
+ {
+  "path": "guide/operations/configuration#olobase_feedback_url",
+  "page": "Configuration",
+  "title": "OLOBASE_FEEDBACK_URL",
+  "level": 3,
+  "text": "**Default:** the Olobase project\n\nWhere the panel's **Feedback** entry in the menu sends messages; `off` hides it.\n\n**Feedback** sends a message by email to the makers of Olobase, through\n`feedback.olobase.org`. It contains what the person writes, a screenshot if\nthey add one, the path of the page (such as `/entity/E1`), the panel version\nand the browser's name. Nothing is sent before they press **Send**. Set it to\n`off` if screenshots of your data must not leave your organisation, or to the\naddress of your own copy\nof the service."
+ },
+ {
+  "path": "guide/operations/configuration#docker-compose",
+  "page": "Configuration",
+  "title": "Docker Compose",
+  "level": 2,
+  "text": "These are read by `deploy/docker-compose.yml` only."
+ },
+ {
+  "path": "guide/operations/configuration#ports",
+  "page": "Configuration",
+  "title": "Ports",
+  "level": 3,
+  "text": "| Variable | Default | Meaning |\n|---|---|---|\n| `OLOBASE_PORT` | `8080` | Port of the API on your machine. |\n| `OLOBASE_BIND` | `127.0.0.1` | Who can connect: `127.0.0.1` is this machine only, `0.0.0.0` the network. Keep `127.0.0.1` behind a reverse proxy. |\n| `PANEL_PORT` | `8081` | Port of the panel on your machine. |\n| `PANEL_BIND` | `127.0.0.1` | The same as `OLOBASE_BIND`, for the panel. |\n| `POSTGRES_HOST_PORT` | `55432` | PostgreSQL, from this machine only. |\n| `QLEVER_HOST_PORT` | `7019` | QLever, from this machine only. |\n| `QLEVER_SEARCH_HOST_PORT` | `7020` | The QLever for search, from this machine only. |\n| `OPENSEARCH_HOST_PORT` | `9200` | OpenSearch, from this machine only. |\n\nIf you change a port that is part of an address, change the address too:\n`OLOBASE_API_URL`, `OLOBASE_PUBLIC_URL` or `OLOBASE_CORS_ORIGINS`."
+ },
+ {
+  "path": "guide/operations/configuration#memory",
+  "page": "Configuration",
+  "title": "Memory",
+  "level": 3,
+  "text": "| Variable | Default | Meaning |\n|---|---|---|\n| `QLEVER_MEMORY` | `2G` | Memory QLever may use for queries. Raise it if large queries fail for lack of memory. |\n| `QLEVER_SEARCH_MEMORY` | `2G` | The same for the QLever for search. |\n| `OPENSEARCH_HEAP` | `1g` | Memory of OpenSearch. |"
+ },
+ {
+  "path": "guide/operations/configuration#other",
+  "page": "Configuration",
+  "title": "Other",
+  "level": 3,
+  "text": "| Variable | Default | Meaning |\n|---|---|---|\n| `POSTGRES_PASSWORD` | set by the wizard | Password of the database. PostgreSQL reads it only when it starts for the first time: changing it here later locks Olobase out of its database. |\n| `COMPOSE_PROFILES` | set by the wizard | Optional containers to start: `panel`, `qlever-search`, `opensearch`, comma-separated. |\n| `COMPOSE_PROJECT_NAME` | set by the wizard | Name before the containers and volumes. Do not change it: Docker would start with new, empty volumes. |\n| `PANEL_SOURCE` | the released version on GitHub | Where to build the panel from, with `up --build` only: for example a local copy, `../../olobase-panel`. |"
  },
  {
   "path": "guide/operations/configuration#commands",
