@@ -11,6 +11,9 @@
 #   docker compose -f deploy/docker-compose.yml up -d            # everything
 #   docker compose -f deploy/docker-compose.yml up -d postgres qlever
 #
+# The images of olobase and the panel are downloaded ready-made. To build them
+# from the source instead, add --build.
+#
 # OpenSearch or QLever as the search engine (optional; PostgreSQL
 # search needs no extra service): set OLOBASE_SEARCH, OLOBASE_SEARCH_URL and
 # OLOBASE_SEARCH_KEY in deploy/.env (setup.sh does) and add the profile,
@@ -25,8 +28,9 @@ name: ${COMPOSE_PROJECT_NAME:-olobase}
 
 services:
   olobase:
+    image: ghcr.io/olobase/olobase:0.4.1
+    pull_policy: missing
     build: ..
-    image: olobase:local
     restart: unless-stopped
     depends_on:
       postgres:
@@ -76,12 +80,13 @@ services:
 
   # The control panel (github.com/olobase/olobase-panel), a static web app
   # that talks to the API from the browser. Optional: the `panel` profile
-  # (setup.sh sets COMPOSE_PROFILES=panel). PANEL_SOURCE can point to a local
-  # checkout instead, e.g. ../../olobase-panel.
+  # (setup.sh sets COMPOSE_PROFILES=panel). For --build, PANEL_SOURCE can point
+  # to a local checkout, e.g. ../../olobase-panel.
   panel:
     profiles: [panel]
-    build: ${PANEL_SOURCE:-https://github.com/olobase/olobase-panel.git#v0.4.0}
-    image: olobase-panel:local
+    image: ghcr.io/olobase/olobase-panel:0.4.1
+    pull_policy: missing
+    build: ${PANEL_SOURCE:-https://github.com/olobase/olobase-panel.git#v0.4.1}
     restart: unless-stopped
     environment:
       # The API address as browsers reach it.

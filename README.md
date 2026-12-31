@@ -11,7 +11,8 @@ is a wiki-like control panel built on the public API.
 
 **[Live demo](https://demo.olobase.org)**: composers, their works and the places
 where these were first performed. Browse and run SPARQL queries without an
-account; to edit, sign in with GitHub, Google or ORCID and wait for approval.
+account; to edit, sign in with GitHub, Google or ORCID. The sample data is put
+back every night.
 Its API is at <https://demo-api.olobase.org>.
 
 ## What you get

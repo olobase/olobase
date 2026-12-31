@@ -1,0 +1,70 @@
+# Builds the Docker image of a release when its tag (v1.2.3) is pushed:
+#
+#   ghcr.io/olobase/olobase:1.2.3, :1.2 and :latest, for amd64 and arm64
+#
+# Only Docker's own commands and one action of GitHub, pinned to a commit.
+name: Images
+
+on:
+  push:
+    tags: ['v[0-9]*']
+
+permissions:
+  contents: read
+  packages: write
+
+env:
+  IMAGE: ghcr.io/olobase/olobase
+
+jobs:
+  build:
+    strategy:
+      matrix:
+        include:
+          - { arch: amd64, runner: ubuntu-24.04 }
+          - { arch: arm64, runner: ubuntu-24.04-arm }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: The tag is the version in the files
+        run: |
+          version=${GITHUB_REF_NAME#v}
+          grep -qx "version = \"$version\"" Cargo.toml
+          grep -q "image: ghcr.io/olobase/olobase:$version$" deploy/docker-compose.yml
+          grep -q "image: ghcr.io/olobase/olobase-panel:$version$" deploy/docker-compose.yml
+          grep -q "olobase-panel.git#v$version}" deploy/docker-compose.yml
+      - name: Build and push
+        env:
+          TOKEN: ${{ github.token }}
+        run: |
+          echo "$TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker build -t "$IMAGE:${GITHUB_REF_NAME#v}-${{ matrix.arch }}" \
+            --label "org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY" \
+            --label "org.opencontainers.image.version=${GITHUB_REF_NAME#v}" \
+            --label "org.opencontainers.image.revision=$GITHUB_SHA" \
+            --label "org.opencontainers.image.licenses=Apache-2.0" \
+            --label "org.opencontainers.image.description=Self-hosted knowledge graph server: REST API and SPARQL" .
+          docker push "$IMAGE:${GITHUB_REF_NAME#v}-${{ matrix.arch }}"
+
+  publish:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: One name for both architectures
+        env:
+          TOKEN: ${{ github.token }}
+        run: |
+          version=${GITHUB_REF_NAME#v}
+          tags="$version ${version%.*}"
+          # Not for a fix of an older version.
+          newest=$(git ls-remote --tags --refs "https://github.com/$GITHUB_REPOSITORY.git" 'v[0-9]*' | sed 's|.*/v||' | sort -V | tail -1)
+          if [ "$version" = "$newest" ]; then tags="$tags latest"; fi
+
+          echo "$TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          for tag in $tags; do
+            docker buildx imagetools create -t "$IMAGE:$tag" "$IMAGE:$version-amd64" "$IMAGE:$version-arm64"
+          done

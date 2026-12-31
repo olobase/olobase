@@ -3,8 +3,8 @@
 #
 #   ./setup.sh
 #
-# Asks a few questions, writes deploy/.env with fresh secrets, builds the
-# olobase image and starts olobase + PostgreSQL + QLever with docker compose.
+# Asks a few questions, writes deploy/.env with fresh secrets, downloads
+# the olobase image and starts olobase + PostgreSQL + QLever with docker compose.
 # Run it once per installation; afterwards use docker compose directly.
 #
 #   ./setup.sh admin-password        sets or changes the admin password
@@ -252,13 +252,20 @@ ask_number LOGIN_LOCKOUT_MINUTES "Lockout length in minutes" 5 1 1440
 ask_number OLOBASE_LOGIN_RATE "Login attempts allowed per minute" 10 1 600
 echo
 
-# ---- build and hash -------------------------------------------------------
+# ---- image and hash -------------------------------------------------------
 
-bold "Building the olobase image (the first build takes a few minutes)"
-COMPOSE_PROJECT_NAME=$PROJECT "${COMPOSE[@]}" build olobase
+# The ready-made image of this version, or, if it cannot be downloaded, one
+# built here from the source.
+get_image() {
+  COMPOSE_PROJECT_NAME=$PROJECT "${COMPOSE[@]}" --profile panel pull "$1" && return
+  info "The image cannot be downloaded: building it here (this can take several minutes)."
+  COMPOSE_PROJECT_NAME=$PROJECT "${COMPOSE[@]}" --profile panel build "$1"
+}
+bold "Downloading the olobase image"
+get_image olobase
 if $INSTALL_PANEL; then
-  bold "Building the control panel image"
-  COMPOSE_PROJECT_NAME=$PROJECT "${COMPOSE[@]}" --profile panel build panel
+  bold "Downloading the control panel image"
+  get_image panel
 fi
 HASH=$(printf '%s\n' "$OLOBASE_ADMIN_PASSWORD" \
   | COMPOSE_PROJECT_NAME=$PROJECT "${COMPOSE[@]}" run --rm --no-deps -T olobase admin-password)
