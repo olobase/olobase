@@ -80,7 +80,7 @@ services:
   # checkout instead, e.g. ../../olobase-panel.
   panel:
     profiles: [panel]
-    build: ${PANEL_SOURCE:-https://github.com/olobase/olobase-panel.git#main}
+    build: ${PANEL_SOURCE:-https://github.com/olobase/olobase-panel.git#v0.4.0}
     image: olobase-panel:local
     restart: unless-stopped
     environment:

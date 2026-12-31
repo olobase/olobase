@@ -128,9 +128,9 @@ The user guide and the API reference are at
 ## Status
 
 Olobase is in early development: the API and the RDF vocabulary may still
-change. v0.1 (headless core), v0.2 (control panel) and v0.3 (search at scale,
-performance, help with SPARQL) are released. v0.4 is about working together:
-roles, approval and watchlists. The
+change. v0.1 (headless core), v0.2 (control panel), v0.3 (search at scale,
+performance, help with SPARQL) and v0.4 (schemas, help on every page) are
+released. v0.5 is about working together: shared queries and roles. The
 [release notes](https://docs.olobase.org/guide/release-notes)
 list what changed.
 

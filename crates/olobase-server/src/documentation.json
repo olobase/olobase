@@ -571,7 +571,7 @@
   "page": "Backup and restore",
   "title": "Restore on a new machine",
   "level": 2,
-  "text": "1. Get the same version of Olobase, and put the saved settings back:\n\n   ```bash\n   git clone https://github.com/olobase/olobase.git && cd olobase\n   git checkout v0.3.3        # the version you wrote down\n   cp /path/to/olobase-2026-12-30.env deploy/.env\n   ```\n\n2. Start PostgreSQL alone, and load the backup into the empty database:\n\n   ```bash\n   docker compose -f deploy/docker-compose.yml up -d --wait postgres\n   docker compose -f deploy/docker-compose.yml exec -T postgres \\\n     pg_restore -U olobase -d olobase --exit-on-error \\\n     < /path/to/olobase-2026-12-30.dump\n   ```\n\n3. Tell Olobase to fill QLever from the start, then start everything:\n\n   ```bash\n   docker compose -f deploy/docker-compose.yml \\\n     run --rm --no-deps olobase sync-reset 0\n   docker compose -f deploy/docker-compose.yml up -d\n   ```\n\nSPARQL is complete when `sync_lag` in `GET /health` is `0`. With a search\nengine other than PostgreSQL, also run\n`olobase search reindex`.\n\nA newer version of Olobase can read the backup too: it updates the database when it\nstarts. An older one cannot."
+  "text": "1. Get the same version of Olobase, and put the saved settings back:\n\n   ```bash\n   git clone https://github.com/olobase/olobase.git && cd olobase\n   git checkout v0.4.0        # the version you wrote down\n   cp /path/to/olobase-2026-12-30.env deploy/.env\n   ```\n\n2. Start PostgreSQL alone, and load the backup into the empty database:\n\n   ```bash\n   docker compose -f deploy/docker-compose.yml up -d --wait postgres\n   docker compose -f deploy/docker-compose.yml exec -T postgres \\\n     pg_restore -U olobase -d olobase --exit-on-error \\\n     < /path/to/olobase-2026-12-30.dump\n   ```\n\n3. Tell Olobase to fill QLever from the start, then start everything:\n\n   ```bash\n   docker compose -f deploy/docker-compose.yml \\\n     run --rm --no-deps olobase sync-reset 0\n   docker compose -f deploy/docker-compose.yml up -d\n   ```\n\nSPARQL is complete when `sync_lag` in `GET /health` is `0`. With a search\nengine other than PostgreSQL, also run\n`olobase search reindex`.\n\nA newer version of Olobase can read the backup too: it updates the database when it\nstarts. An older one cannot."
  },
  {
   "path": "guide/operations/backup#go-back-to-a-backup-in-the-same-place",
@@ -1015,11 +1015,11 @@
   "text": "What changed in each Olobase release, and how to upgrade."
  },
  {
-  "path": "guide/release-notes#040--working-together",
+  "path": "guide/release-notes#040--schemas-and-help-on-every-page",
   "page": "Release notes",
-  "title": "0.4.0 · Working together",
+  "title": "0.4.0 · Schemas and help on every page",
   "level": 2,
-  "text": ":::note[In development]\n\nVersion 0.4.0 is not released yet. This is what it will contain so far.\n\n:::"
+  "text": ""
  },
  {
   "path": "guide/release-notes#schemas",
@@ -1033,7 +1033,14 @@
   "page": "Release notes",
   "title": "Control panel",
   "level": 3,
-  "text": "- **Ask AI on every page:** a chat beside the page answers questions about it, in\n  your language. It takes the place of the **Feedback** button at the bottom right;\n  **Feedback** stays in the menu. The open page is sent to the AI provider with your\n  question; you can switch that off. For questions that go further, the model reads\n  this documentation, and the answer links to what it read. See Ask about the page.\n- **Help in the forms:** a **?** next to a term, such as *Source expected* or\n  *Rank*, explains it in two sentences, with an example and a link to this\n  guide.\n- **Clearer warnings:** what a schema expects is one list on the item's page, with\n  the names of the properties instead of only their IDs.\n- The sections of the forms for items, properties and schemas stand apart, each\n  in its own frame. On a phone, the languages are listed below each other.\n- The theme (light, dark, auto) can be chosen under **Profile** too, and is saved\n  with your account: it is the same on every computer you sign in on. API:\n  Your preferences.\n- **+ Qualifier** and **+ Reference** are always visible in the form, not only\n  under the mouse."
+  "text": "- **Ask AI on every page:** a chat beside the page answers questions about it, in\n  your language. It takes the place of the **Feedback** button at the bottom right;\n  **Feedback** stays in the menu. The open page is sent to the AI provider with your\n  question; you can switch that off. For questions that go further, the model reads\n  this documentation, and the answer links to what it read. See Ask about the page.\n- **Help in the forms:** a **?** next to a term, such as *Source expected* or\n  *Rank*, explains it in two sentences, with an example and a link to this\n  guide.\n- **Clearer warnings:** what a schema expects is one list on the item's page, with\n  the names of the properties instead of only their IDs.\n- The sections of the forms for items, properties and schemas stand apart, each\n  in its own frame. On a phone, the languages are listed below each other.\n- The theme (light, dark, auto) can be chosen under **Profile** too, and is saved\n  with your account: it is the same on every computer you sign in on. API:\n  Your preferences.\n- **+ Qualifier** and **+ Reference** are always visible in the form, not only\n  under the mouse.\n\n- The main menu has icons, and **Feedback** sends a message, with a screenshot if\n  you like, to the makers of Olobase. Point it to your own address or switch it off with\n  `OLOBASE_FEEDBACK_URL`."
+ },
+ {
+  "path": "guide/release-notes#query",
+  "page": "Release notes",
+  "title": "Query",
+  "level": 3,
+  "text": "- **The form reads queries:** paste or write a query, and the query builder fills\n  its form from it, as far as the form can show it.\n- **Property keys** (`instance_of` beside `obd:P1`) are shown from the start. The switch\n  is next to the tabs."
  },
  {
   "path": "guide/release-notes#fixed",
@@ -1054,7 +1061,7 @@
   "page": "Release notes",
   "title": "Upgrading from 0.3",
   "level": 3,
-  "text": "- The first start builds an index over all items: a few seconds per million.\n  The server answers when it is done."
+  "text": "In the folder of your installation, after a\nbackup:\n\n```bash\ngit fetch --tags\ngit checkout v0.4.0\ndocker compose -f deploy/docker-compose.yml up -d --build\n```\n\n- The first start builds an index over all items: a few seconds per million.\n  The server answers when it is done.\n- If you build the panel yourself, use its tag `v0.4.0`."
  },
  {
   "path": "guide/release-notes#033",
