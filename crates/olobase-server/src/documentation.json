@@ -578,7 +578,7 @@
   "page": "Backup and restore",
   "title": "Restore on a new machine",
   "level": 2,
-  "text": "1. Get the same version of Olobase, and put the saved settings back:\n\n   ```bash\n   git clone https://github.com/olobase/olobase.git && cd olobase\n   git checkout v0.4.2        # the version you wrote down\n   cp /path/to/olobase-2026-12-30.env deploy/.env\n   ```\n\n2. Start PostgreSQL alone, and load the backup into the empty database:\n\n   ```bash\n   docker compose -f deploy/docker-compose.yml up -d --wait postgres\n   docker compose -f deploy/docker-compose.yml exec -T postgres \\\n     pg_restore -U olobase -d olobase --exit-on-error \\\n     < /path/to/olobase-2026-12-30.dump\n   ```\n\n3. Tell Olobase to fill QLever from the start, then start everything:\n\n   ```bash\n   docker compose -f deploy/docker-compose.yml \\\n     run --rm --no-deps olobase sync-reset 0\n   docker compose -f deploy/docker-compose.yml up -d\n   ```\n\nSPARQL is complete when `sync_lag` in `GET /health` is `0`. With a search\nengine other than PostgreSQL, also run\n`olobase search reindex`.\n\nA newer version of Olobase can read the backup too: it updates the database when it\nstarts. An older one cannot."
+  "text": "1. Get the same version of Olobase, and put the saved settings back:\n\n   ```bash\n   git clone https://github.com/olobase/olobase.git && cd olobase\n   git checkout v0.4.3        # the version you wrote down\n   cp /path/to/olobase-2026-12-30.env deploy/.env\n   ```\n\n2. Start PostgreSQL alone, and load the backup into the empty database:\n\n   ```bash\n   docker compose -f deploy/docker-compose.yml up -d --wait postgres\n   docker compose -f deploy/docker-compose.yml exec -T postgres \\\n     pg_restore -U olobase -d olobase --exit-on-error \\\n     < /path/to/olobase-2026-12-30.dump\n   ```\n\n3. Tell Olobase to fill QLever from the start, then start everything:\n\n   ```bash\n   docker compose -f deploy/docker-compose.yml \\\n     run --rm --no-deps olobase sync-reset 0\n   docker compose -f deploy/docker-compose.yml up -d\n   ```\n\nSPARQL is complete when `sync_lag` in `GET /health` is `0`. With a search\nengine other than PostgreSQL, also run\n`olobase search reindex`.\n\nA newer version of Olobase can read the backup too: it updates the database when it\nstarts. An older one cannot."
  },
  {
   "path": "guide/operations/backup#go-back-to-a-backup-in-the-same-place",
@@ -1314,6 +1314,20 @@
   "title": "Release notes",
   "level": 1,
   "text": "What changed in each Olobase release, and how to upgrade."
+ },
+ {
+  "path": "guide/release-notes#043",
+  "page": "Release notes",
+  "title": "0.4.3",
+  "level": 2,
+  "text": "- **More settings work with Docker Compose.** These were documented, but had no\n  effect in `deploy/.env`: `OLOBASE_TYPE_PROPERTY`, `OLOBASE_SUBTYPE_PROPERTY`,\n  `OLOBASE_CREATE_PROPERTIES`, `OLOBASE_SESSION_TTL`, `OLOBASE_SPARQL_TIMEOUT` and\n  `OLOBASE_SEARCH_INDEX`.\n- **Schema form:** **Applies to** shows the type property of your installation\n  (normally `instance_of`) instead of asking you to type it.\n- **Pickers** that add to a list, such as the types of a schema, are empty again\n  after each choice.\n- **Sign-in providers:** the browser no longer suggests your user name for the\n  **Client ID**.\n- `GET /supertypes` also returns the key of the type\n  property (`type_property`).\n- Configuration explains every setting in\n  detail, and which ones to choose before you enter data."
+ },
+ {
+  "path": "guide/release-notes#upgrading-from-042",
+  "page": "Release notes",
+  "title": "Upgrading from 0.4.2",
+  "level": 3,
+  "text": "In the folder of your installation:\n\n```bash\ngit fetch --tags\ngit checkout v0.4.3\ndocker compose -f deploy/docker-compose.yml up -d\n```\n\nIf you once added one of the settings above to `deploy/.env`, it takes effect\nnow. Check the file before you upgrade: another `OLOBASE_TYPE_PROPERTY` than the\none your data uses would hide your schemas."
  },
  {
   "path": "guide/release-notes#042",

@@ -28,7 +28,7 @@ name: ${COMPOSE_PROJECT_NAME:-olobase}
 
 services:
   olobase:
-    image: ghcr.io/olobase/olobase:0.4.2
+    image: ghcr.io/olobase/olobase:0.4.3
     pull_policy: missing
     build: ..
     restart: unless-stopped
@@ -92,9 +92,9 @@ services:
   # to a local checkout, e.g. ../../olobase-panel.
   panel:
     profiles: [panel]
-    image: ghcr.io/olobase/olobase-panel:0.4.2
+    image: ghcr.io/olobase/olobase-panel:0.4.3
     pull_policy: missing
-    build: ${PANEL_SOURCE:-https://github.com/olobase/olobase-panel.git#v0.4.2}
+    build: ${PANEL_SOURCE:-https://github.com/olobase/olobase-panel.git#v0.4.3}
     restart: unless-stopped
     environment:
       # The API address as browsers reach it.
