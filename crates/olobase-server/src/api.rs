@@ -2268,7 +2268,12 @@ async fn supertypes(
         let types = ids.iter().filter_map(|i| i.parse().ok()).collect();
         out = store::supertypes_of(&state.pool, p, types).await?;
     }
-    Ok(Json(json!({ "property": state.catalog.subtype_key(), "supertypes": out })).into_response())
+    Ok(Json(json!({
+        "property": state.catalog.subtype_key(),
+        "type_property": state.catalog.type_key(),
+        "supertypes": out,
+    }))
+    .into_response())
 }
 
 #[derive(Deserialize)]

@@ -123,7 +123,7 @@ async fn schemas_with_subtypes() {
     assert_eq!(s, StatusCode::OK);
     assert_eq!(
         b,
-        json!({ "property": "subclass_of", "supertypes": { "E3": ["E1", "E2"], "E5": ["E4"] } })
+        json!({ "property": "subclass_of", "type_property": "instance_of", "supertypes": { "E3": ["E1", "E2"], "E5": ["E4"] } })
     );
     assert_eq!(
         app.get("/supertypes?ids=P1").await.0,

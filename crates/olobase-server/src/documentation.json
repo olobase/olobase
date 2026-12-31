@@ -2111,7 +2111,7 @@
   "page": "Search",
   "title": "Supertypes",
   "level": 2,
-  "text": "GET `/supertypes?ids=E3,E5`\n\nWhat types are subtypes of, directly or\nnot. The control panel uses it to find the schemas for an item.\n\n```json\n{ \"property\": \"subclass_of\", \"supertypes\": { \"E3\": [\"E1\", \"E2\"] } }\n```\n\n`property` is the key of the subtype property of this installation. Types\nwithout supertypes are left out. At most 500 `ids`."
+  "text": "GET `/supertypes?ids=E3,E5`\n\nWhat types are subtypes of, directly or\nnot. The control panel uses it to find the schemas for an item.\n\n```json\n{ \"property\": \"subclass_of\", \"type_property\": \"instance_of\", \"supertypes\": { \"E3\": [\"E1\", \"E2\"] } }\n```\n\n`property` is the key of the subtype property of this installation,\n`type_property` that of the type property, which schemas use in `applies_to`\nand `target`. Types without supertypes are left out. At most 500 `ids`."
  },
  {
   "path": "api/search#errors",

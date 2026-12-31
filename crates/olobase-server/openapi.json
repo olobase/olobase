@@ -1859,6 +1859,11 @@
                       "description": "Key of the subtype property.",
                       "example": "subclass_of"
                     },
+                    "type_property": {
+                      "type": "string",
+                      "description": "Key of the type property (`OLOBASE_TYPE_PROPERTY`): the one `applies_to` and `target` of schemas use.",
+                      "example": "instance_of"
+                    },
                     "supertypes": {
                       "type": "object",
                       "additionalProperties": {
@@ -1874,6 +1879,7 @@
                   },
                   "required": [
                     "property",
+                    "type_property",
                     "supertypes"
                   ],
                   "additionalProperties": false
